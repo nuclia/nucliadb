@@ -40,7 +40,6 @@ pub struct ParagraphSearchRequest {
     pub only_faceted: bool,
     pub advanced_query: Option<String>,
     pub min_score: f32,
-    pub security: Option<nidx_protos::utils::Security>,
 
     pub filtering_formula: Option<BooleanExpression<String>>,
     /// Whether to do an OR/AND between prefilter results and filtering_formula

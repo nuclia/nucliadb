@@ -233,7 +233,6 @@ fn compute_paragraphs_request(
         only_faceted: search_request.only_faceted,
         advanced_query: search_request.advanced_query.clone(),
         min_score: search_request.min_score_bm25,
-        security: search_request.security.clone(),
         filtering_formula: search_request
             .paragraph_filter
             .clone()
