@@ -36,7 +36,10 @@ pub struct ParagraphSearchRequest {
     pub order: Option<nidx_protos::OrderBy>,
     pub faceted: Option<nidx_protos::Faceted>,
     pub top_k: usize,
-    pub with_duplicates: bool,
+
+    /// Skip paragraphs from the same field that have exactly the same text
+    pub skip_duplicates: bool,
+
     pub only_faceted: bool,
     pub advanced_query: Option<String>,
     pub min_score: f32,

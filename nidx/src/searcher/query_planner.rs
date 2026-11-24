@@ -229,7 +229,7 @@ fn compute_paragraphs_request(
         order: search_request.order,
         faceted: search_request.faceted.clone(),
         top_k,
-        with_duplicates: search_request.with_duplicates,
+        skip_duplicates: !search_request.with_duplicates,
         only_faceted: search_request.only_faceted,
         advanced_query: search_request.advanced_query.clone(),
         min_score: search_request.min_score_bm25,

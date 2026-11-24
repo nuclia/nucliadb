@@ -215,7 +215,7 @@ pub fn search_query(
         fuzzy_subqueries.push((Occur::Must, query));
     }
 
-    if !request.with_duplicates {
+    if request.skip_duplicates {
         let term = Term::from_field_u64(schema.repeated_in_field, 0);
         let term_query = TermQuery::new(term, IndexRecordOption::Basic);
         fuzzy_subqueries.push((Occur::Must, Box::new(term_query.clone())));
