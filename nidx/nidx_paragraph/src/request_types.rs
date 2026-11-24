@@ -32,7 +32,6 @@ pub struct SearchAfter {
 
 #[derive(Clone, Default)]
 pub struct ParagraphSearchRequest {
-    pub uuid: String,
     pub body: String,
     pub order: Option<nidx_protos::OrderBy>,
     pub faceted: Option<nidx_protos::Faceted>,

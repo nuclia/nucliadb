@@ -224,7 +224,6 @@ fn compute_paragraphs_request(
     };
 
     Ok(Some(ParagraphSearchRequest {
-        uuid: "".to_string(),
         body: search_request.body.clone(),
         order: search_request.order,
         faceted: search_request.faceted.clone(),

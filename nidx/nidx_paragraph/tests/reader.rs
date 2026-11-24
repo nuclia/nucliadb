@@ -43,7 +43,7 @@ struct Field<'a> {
     labels: Vec<String>,
 }
 
-fn create_resource(shard_id: String) -> (String, Resource) {
+fn create_resource(shard_id: String) -> Resource {
     let rid = "f56c58ac-b4f9-4d61-a077-ffccaadd0001".to_string();
     let fields = vec![
         Field {
@@ -68,7 +68,7 @@ fn create_resource(shard_id: String) -> (String, Resource) {
     create_resource_with_fields(shard_id, rid, fields)
 }
 
-fn create_tricky_resource(shard_id: String) -> (String, Resource) {
+fn create_tricky_resource(shard_id: String) -> Resource {
     let rid = "c0ab922f-d739-8a68-b49e-fad80278cbb0".to_string();
     let fields = vec![
         Field {
@@ -90,7 +90,7 @@ fn create_tricky_resource(shard_id: String) -> (String, Resource) {
     create_resource_with_fields(shard_id, rid, fields)
 }
 
-fn create_resource_with_fields(shard_id: String, rid: String, fields: Vec<Field>) -> (String, Resource) {
+fn create_resource_with_fields(shard_id: String, rid: String, fields: Vec<Field>) -> Resource {
     let resource_id = ResourceId {
         shard_id: shard_id.clone(),
         uuid: rid.clone(),
@@ -150,7 +150,7 @@ fn create_resource_with_fields(shard_id: String, rid: String, fields: Vec<Field>
         );
     }
 
-    let resource = Resource {
+    Resource {
         shard_id,
         resource: Some(resource_id),
         metadata: Some(metadata),
@@ -158,21 +158,16 @@ fn create_resource_with_fields(shard_id: String, rid: String, fields: Vec<Field>
         status: ResourceStatus::Processed as i32,
         paragraphs: field_paragraphs,
         ..Default::default()
-    };
-
-    (rid, resource)
+    }
 }
 
 #[test]
 fn test_total_number_of_results() -> anyhow::Result<()> {
     let shard_id = "shard1".to_string();
-    let (rid, resource) = create_resource(shard_id.clone());
+    let resource = create_resource(shard_id.clone());
     let paragraph_reader_service = test_reader(&resource);
 
-    let mut request = ParagraphSearchRequest {
-        uuid: rid,
-        ..Default::default()
-    };
+    let mut request = ParagraphSearchRequest { ..Default::default() };
 
     request.result_per_page = 20;
     let result = paragraph_reader_service
@@ -194,12 +189,11 @@ fn test_total_number_of_results() -> anyhow::Result<()> {
 #[test]
 fn test_filtering_formula() -> anyhow::Result<()> {
     let shard_id = "shard1".to_string();
-    let (rid, resource) = create_resource(shard_id.clone());
+    let resource = create_resource(shard_id.clone());
     let paragraph_reader_service = test_reader(&resource);
 
     // Only one paragraph matches
     let mut request = ParagraphSearchRequest {
-        uuid: rid,
         body: "".to_string(),
         faceted: None,
         order: None,
@@ -247,12 +241,11 @@ fn test_filtering_formula() -> anyhow::Result<()> {
 #[test]
 fn test_keyword_and_fuzzy_queries() -> anyhow::Result<()> {
     let shard_id = "shard1".to_string();
-    let (rid, resource) = create_resource(shard_id.clone());
+    let resource = create_resource(shard_id.clone());
     let paragraph_reader_service = test_reader(&resource);
 
     let paragraph_search = |query: &str| {
         let request = ParagraphSearchRequest {
-            uuid: rid.clone(),
             body: query.to_string(),
             faceted: None,
             order: None,
@@ -315,11 +308,10 @@ fn test_keyword_and_fuzzy_queries() -> anyhow::Result<()> {
 #[test]
 fn test_min_score_filter() -> anyhow::Result<()> {
     let shard_id = "shard1".to_string();
-    let (rid, resource) = create_resource(shard_id.clone());
+    let resource = create_resource(shard_id.clone());
     let paragraph_reader_service = test_reader(&resource);
 
     let mut request = ParagraphSearchRequest {
-        uuid: rid,
         result_per_page: 20,
         ..Default::default()
     };
@@ -344,7 +336,7 @@ fn test_min_score_filter() -> anyhow::Result<()> {
 #[test]
 fn test_faceted_search() -> anyhow::Result<()> {
     let shard_id = "shard1".to_string();
-    let (rid, resource) = create_resource(shard_id.clone());
+    let resource = create_resource(shard_id.clone());
     let paragraph_reader_service = test_reader(&resource);
     let faceted = Faceted {
         labels: vec!["".to_string(), "/l".to_string(), "/e".to_string(), "/c".to_string()],
@@ -352,7 +344,6 @@ fn test_faceted_search() -> anyhow::Result<()> {
 
     // Filter with facets and order
     let request = ParagraphSearchRequest {
-        uuid: rid,
         faceted: Some(faceted.clone()),
         result_per_page: 20,
         ..Default::default()
@@ -372,7 +363,7 @@ fn test_faceted_search() -> anyhow::Result<()> {
 #[test]
 fn test_order_by() -> anyhow::Result<()> {
     let shard_id = "shard1".to_string();
-    let (_, resource) = create_resource(shard_id.clone());
+    let resource = create_resource(shard_id.clone());
     let paragraph_reader_service = test_reader(&resource);
 
     let order = OrderBy {
@@ -384,7 +375,6 @@ fn test_order_by() -> anyhow::Result<()> {
 
     // Use a sort order
     let request = ParagraphSearchRequest {
-        uuid: "".to_string(),
         body: "this is the".to_string(),
         order: Some(order),
         result_per_page: 20,
@@ -402,7 +392,7 @@ fn test_order_by() -> anyhow::Result<()> {
 #[test]
 fn test_paragraph_streaming() {
     let shard_id = "shard1".to_string();
-    let (_, resource) = create_resource(shard_id.clone());
+    let resource = create_resource(shard_id.clone());
     let paragraph_reader_service = test_reader(&resource);
 
     let request = StreamRequest {
@@ -423,12 +413,11 @@ fn test_query_parsing() -> anyhow::Result<()> {
     // https://github.com/nuclia/nucliadb/pull/3216
     //
     let shard_id = "shard1".to_string();
-    let (rid, resource) = create_resource(shard_id.clone());
+    let resource = create_resource(shard_id.clone());
     let paragraph_reader_service = test_reader(&resource);
 
     // Only one paragraph  matches
     let mut search = ParagraphSearchRequest {
-        uuid: rid,
         body: "".to_string(),
         faceted: None,
         order: None,
@@ -451,11 +440,10 @@ fn test_query_parsing() -> anyhow::Result<()> {
 #[test]
 fn test_query_parsing_weird_stuff() -> anyhow::Result<()> {
     let shard_id = "shard1".to_string();
-    let (rid, resource) = create_tricky_resource(shard_id.clone());
+    let resource = create_tricky_resource(shard_id.clone());
     let paragraph_reader_service = test_reader(&resource);
 
     let mut search = ParagraphSearchRequest {
-        uuid: rid,
         body: "".to_string(),
         faceted: None,
         order: None,
