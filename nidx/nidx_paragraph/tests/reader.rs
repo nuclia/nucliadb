@@ -169,14 +169,14 @@ fn test_total_number_of_results() -> anyhow::Result<()> {
 
     let mut request = ParagraphSearchRequest { ..Default::default() };
 
-    request.result_per_page = 20;
+    request.top_k = 20;
     let result = paragraph_reader_service
         .search(&request, &PrefilterResult::All)
         .unwrap();
     assert_eq!(result.total, 4);
     assert_eq!(result.results.len(), 4);
 
-    request.result_per_page = 0;
+    request.top_k = 0;
     let result = paragraph_reader_service
         .search(&request, &PrefilterResult::All)
         .unwrap();
@@ -197,7 +197,7 @@ fn test_filtering_formula() -> anyhow::Result<()> {
         body: "".to_string(),
         faceted: None,
         order: None,
-        result_per_page: 20,
+        top_k: 20,
         only_faceted: false,
         ..Default::default()
     };
@@ -249,7 +249,7 @@ fn test_keyword_and_fuzzy_queries() -> anyhow::Result<()> {
             body: query.to_string(),
             faceted: None,
             order: None,
-            result_per_page: 20,
+            top_k: 20,
             only_faceted: false,
             ..Default::default()
         };
@@ -312,7 +312,7 @@ fn test_min_score_filter() -> anyhow::Result<()> {
     let paragraph_reader_service = test_reader(&resource);
 
     let mut request = ParagraphSearchRequest {
-        result_per_page: 20,
+        top_k: 20,
         ..Default::default()
     };
 
@@ -345,7 +345,7 @@ fn test_faceted_search() -> anyhow::Result<()> {
     // Filter with facets and order
     let request = ParagraphSearchRequest {
         faceted: Some(faceted.clone()),
-        result_per_page: 20,
+        top_k: 20,
         ..Default::default()
     };
     let result = paragraph_reader_service
@@ -377,7 +377,7 @@ fn test_order_by() -> anyhow::Result<()> {
     let request = ParagraphSearchRequest {
         body: "this is the".to_string(),
         order: Some(order),
-        result_per_page: 20,
+        top_k: 20,
         only_faceted: false,
         ..Default::default()
     };
@@ -421,7 +421,7 @@ fn test_query_parsing() -> anyhow::Result<()> {
         body: "".to_string(),
         faceted: None,
         order: None,
-        result_per_page: 20,
+        top_k: 20,
         only_faceted: false,
         ..Default::default()
     };
@@ -447,7 +447,7 @@ fn test_query_parsing_weird_stuff() -> anyhow::Result<()> {
         body: "".to_string(),
         faceted: None,
         order: None,
-        result_per_page: 20,
+        top_k: 20,
         only_faceted: false,
         ..Default::default()
     };
