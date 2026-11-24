@@ -70,7 +70,7 @@ impl TermCollector {
     }
 }
 
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct SharedTermC(Arc<Mutex<TermCollector>>);
 impl SharedTermC {
     pub fn from(termc: TermCollector) -> SharedTermC {
