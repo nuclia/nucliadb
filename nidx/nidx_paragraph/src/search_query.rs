@@ -31,7 +31,7 @@ use crate::schema::ParagraphSchema;
 use crate::set_query::SetQuery;
 
 // Used to identify the terms matched by tantivy
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct TermCollector {
     exact_terms: HashSet<String>,
     fuzzy_terms: HashMap<DocId, Vec<(Arc<InvertedIndexReader>, u64)>>,
