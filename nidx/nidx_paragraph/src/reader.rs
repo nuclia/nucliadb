@@ -121,12 +121,10 @@ impl ParagraphReaderService {
             text,
             only_faceted: request.only_faceted,
         };
-        // println!("Regular search with query: {:#?}", keyword_query);
         let mut response = searcher.do_search(termc.clone(), keyword_query, self, request.min_score)?;
         debug!("Keyword search took {:?}", time_tracker.checkpoint());
 
         if response.results.is_empty() && request.result_per_page > 0 && request.min_score == 0 as f32 {
-            // println!("Fuzzy search with query: {:#?}", fuzzy_query);
             let fuzzied = searcher.do_search(termc, fuzzy_query, self, request.min_score)?;
             response = fuzzied;
             debug!("Fallback fuzzy query took {:?}", time_tracker.checkpoint());
