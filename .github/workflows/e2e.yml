@@ -39,6 +39,15 @@ jobs:
           sudo microk8s status --wait-ready
           for addon in dns rbac hostpath-storage registry helm storage; do
             sudo microk8s enable "$addon"
+            case "$addon" in
+              hostpath-storage)
+                sudo microk8s kubectl rollout status deployment/hostpath-provisioner -n kube-system --timeout=15m
+                ;;
+              registry)
+                sudo microk8s kubectl wait --for=jsonpath='{.status.phase}'=Bound pvc/registry-claim -n container-registry --timeout=15m
+                ;;
+            esac
+            sudo microk8s status --wait-ready
           done
           mkdir -p "$HOME/.kube"
           sudo microk8s kubectl config view --raw | tee "$HOME/.kube/config" > /dev/null
