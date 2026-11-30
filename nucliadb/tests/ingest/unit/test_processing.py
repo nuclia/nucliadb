@@ -19,19 +19,22 @@
 #
 import base64
 import json
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
 from nucliadb.ingest.processing import (
     DummyProcessingEngine,
+    ProcessingDriverType,
     ProcessingEngine,
     PushPayload,
+    to_processing_driver_type,
 )
 from nucliadb.models.internal.processing import ClassificationLabel
 from nucliadb_models import File, FileField
 from nucliadb_protos.resources_pb2 import CloudFile
 from nucliadb_utils.exceptions import LimitsExceededError, SendToProcessError
+from nucliadb_utils.settings import FileBackendConfig
 from tests.utils.aiohttp_session import get_mocked_session
 
 TEST_FILE = FileField(password="mypassword", file=File(filename="myfile.pdf", payload=""))
@@ -184,3 +187,23 @@ def test_encode_classif_labels(engine):
     obj = json.loads(base64.b64decode(encoded).decode())
     ClassificationLabel.model_validate(obj[0])
     ClassificationLabel.model_validate(obj[1])
+
+
+@pytest.mark.parametrize(
+    "file_backend,driver,value",
+    [
+        (FileBackendConfig.GCS, ProcessingDriverType.GCS, 0),
+        (FileBackendConfig.S3, ProcessingDriverType.S3, 1),
+        (FileBackendConfig.AZURE, ProcessingDriverType.AZURE, 4),
+        (FileBackendConfig.LOCAL, ProcessingDriverType.LOCAL, 2),
+    ],
+)
+def test_to_processing_driver_type(file_backend, driver, value):
+    with patch("nucliadb.ingest.processing.is_onprem_nucliadb", return_value=False):
+        assert to_processing_driver_type(file_backend) == driver
+    assert driver.value == value
+
+
+def test_to_processing_driver_type_onprem():
+    with patch("nucliadb.ingest.processing.is_onprem_nucliadb", return_value=True):
+        assert to_processing_driver_type(FileBackendConfig.AZURE) == ProcessingDriverType.LOCAL
