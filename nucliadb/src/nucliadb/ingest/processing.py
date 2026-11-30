@@ -106,6 +106,7 @@ class ProcessingDriverType(Enum):
     GCS = 0
     S3 = 1
     LOCAL = 2
+    AZURE = 4
 
 
 def to_processing_driver_type(file_backend_driver: FileBackendConfig) -> ProcessingDriverType:
@@ -122,6 +123,7 @@ def to_processing_driver_type(file_backend_driver: FileBackendConfig) -> Process
         return {
             FileBackendConfig.GCS: ProcessingDriverType.GCS,
             FileBackendConfig.S3: ProcessingDriverType.S3,
+            FileBackendConfig.AZURE: ProcessingDriverType.AZURE,
         }[file_backend_driver]
     except KeyError:
         logger.error(
