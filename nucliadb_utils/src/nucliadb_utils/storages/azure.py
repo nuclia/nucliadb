@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 from collections.abc import AsyncGenerator, AsyncIterator
@@ -33,6 +34,9 @@ from nucliadb_utils.storages.utils import ObjectInfo, ObjectMetadata, Range
 logger = logging.getLogger(__name__)
 
 ops_observer = metrics.Observer("azure_ops", labels={"type": ""})
+
+COPY_POLL_SECONDS = 1.0
+COPY_TIMEOUT_SECONDS = 3600
 
 
 class AzureStorageField(StorageField):
@@ -336,8 +340,22 @@ class AzureObjectStore(ObjectStore):
         destination_blob_client = self.service_client.get_blob_client(
             destination_bucket, destination_key
         )
-        result = await destination_blob_client.start_copy_from_url(origin_url, requires_sync=True)
-        assert result["copy_status"] == "success"
+        # The asynchronous Copy Blob authorizes the source with the caller's own access when both
+        # blobs are in the same account. The synchronous Copy Blob From URL would need a separate
+        # source token with Entra ID and is limited to 256 MiB.
+        result = await destination_blob_client.start_copy_from_url(origin_url)
+        status = result["copy_status"]
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + COPY_TIMEOUT_SECONDS
+        while status == "pending":
+            if loop.time() > deadline:
+                await destination_blob_client.abort_copy(str(result["copy_id"]))
+                raise TimeoutError(f"Copy of {origin_bucket}/{origin_key} did not finish in time")
+            await asyncio.sleep(COPY_POLL_SECONDS)
+            properties = await destination_blob_client.get_blob_properties()
+            status = properties.copy.status
+        if status != "success":
+            raise RuntimeError(f"Copy of {origin_bucket}/{origin_key} failed: {status}")
 
     @ops_observer.wrap({"type": "delete"})
     async def delete(self, bucket: str, key: str) -> None:
