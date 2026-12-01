@@ -93,7 +93,9 @@ async def test_predict_proxy_sends_authenticated_account(endpoint, payload):
             )
 
     assert response.status_code == 200
-    assert engine.session.post.call_args.kwargs["url"] == f"http://predict/api/internal/predict/{endpoint}"
+    assert (
+        engine.session.post.call_args.kwargs["url"] == f"http://predict/api/internal/predict/{endpoint}"
+    )
     assert engine.session.post.call_args.kwargs["json"] == payload
     assert engine.session.post.call_args.kwargs["headers"] == {
         "X-STF-KBID": kbid,
