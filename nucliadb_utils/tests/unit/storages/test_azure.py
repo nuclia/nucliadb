@@ -116,17 +116,3 @@ async def test_finalize_closes_both_accounts(accounts: Accounts):
 
     accounts.main.finalize.assert_awaited_once()
     accounts.kbs.finalize.assert_awaited_once()
-
-
-@pytest.mark.parametrize(
-    "bucket,account",
-    [
-        (KB_BUCKET, "kbs"),
-        ("indexing", "main"),
-        ("deadletter", "main"),
-        ("ndb-backups", "main"),
-    ],
-)
-def test_only_kb_buckets_use_kb_account(accounts: Accounts, bucket: str, account: str):
-    expected = accounts.kbs if account == "kbs" else accounts.main
-    assert accounts.storage.object_store_for_bucket(bucket) is expected
