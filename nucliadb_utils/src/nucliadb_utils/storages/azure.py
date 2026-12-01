@@ -34,6 +34,8 @@ logger = logging.getLogger(__name__)
 
 ops_observer = metrics.Observer("azure_ops", labels={"type": ""})
 
+KB_BUCKET_PREFIX = "nucliadb-"
+
 
 class AzureStorageField(StorageField):
     storage: AzureStorage
@@ -176,10 +178,12 @@ class AzureStorage(Storage):
         self.indexing_bucket = indexing_bucket
 
     def object_store_for_bucket(self, bucket_name: str) -> AzureObjectStore:
-        if bucket_name in [self.indexing_bucket, self.deadletter_bucket]:
-            return self.object_store
-        else:
+        # Only the knowledge box containers live in the KB account. Indexing, dead letter and
+        # backups stay in the main one.
+        if bucket_name.startswith(KB_BUCKET_PREFIX):
             return self.kb_object_store
+        else:
+            return self.object_store
 
     def object_store_for_buckets(self, origin_bucket: str, destination_bucket: str) -> AzureObjectStore:
         object_store = self.object_store_for_bucket(origin_bucket)
@@ -219,7 +223,7 @@ class AzureStorage(Storage):
         await self.object_store_for_bucket(bucket_name).bucket_create(bucket_name)
 
     def get_bucket_name(self, kbid: str):
-        return f"nucliadb-{kbid}"
+        return f"{KB_BUCKET_PREFIX}{kbid}"
 
     async def create_kb(self, kbid: str) -> bool:
         bucket_name = self.get_bucket_name(kbid)
