@@ -45,9 +45,8 @@ class AzureStorageField(StorageField):
         origin_bucket_name: str,
         destination_bucket_name: str,
     ):
-        await self.storage.object_store.move(
-            origin_bucket_name, origin_uri, destination_bucket_name, destination_uri
-        )
+        object_store = self.storage.object_store_for_buckets(origin_bucket_name, destination_bucket_name)
+        await object_store.move(origin_bucket_name, origin_uri, destination_bucket_name, destination_uri)
 
     async def copy(
         self,
@@ -56,9 +55,8 @@ class AzureStorageField(StorageField):
         origin_bucket_name: str,
         destination_bucket_name: str,
     ):
-        await self.storage.object_store.copy(
-            origin_bucket_name, origin_uri, destination_bucket_name, destination_uri
-        )
+        object_store = self.storage.object_store_for_buckets(origin_bucket_name, destination_bucket_name)
+        await object_store.copy(origin_bucket_name, origin_uri, destination_bucket_name, destination_uri)
 
     async def iter_data(self, range: Range | None = None) -> AsyncGenerator[bytes]:
         if self.field is not None:
@@ -67,7 +65,9 @@ class AzureStorageField(StorageField):
         else:
             bucket = self.bucket
             key = self.key
-        async for chunk in self.storage.object_store.download_stream(bucket, key, range):
+        async for chunk in self.storage.object_store_for_bucket(bucket).download_stream(
+            bucket, key, range
+        ):
             yield chunk
 
     async def start(self, cf: CloudFile) -> CloudFile:
@@ -100,7 +100,7 @@ class AzureStorageField(StorageField):
                 source=CloudFile.AZURE,
             )
             upload_uri = self.key
-        await self.storage.object_store.upload_multipart_start(
+        await self.storage.object_store_for_bucket(self.bucket).upload_multipart_start(
             self.bucket,
             upload_uri,
             ObjectMetadata(
@@ -116,9 +116,9 @@ class AzureStorageField(StorageField):
     async def append(self, cf: CloudFile, iterable: AsyncIterator) -> int:
         if self.field is None:
             raise AttributeError()
-        return await self.storage.object_store.upload_multipart_append(
-            self.field.bucket_name, self.field.upload_uri, iterable
-        )
+        return await self.storage.object_store_for_bucket(
+            self.field.bucket_name
+        ).upload_multipart_append(self.field.bucket_name, self.field.upload_uri, iterable)
 
     async def finish(self):
         assert self.field
@@ -140,7 +140,7 @@ class AzureStorageField(StorageField):
         else:
             return None
         try:
-            return await self.storage.object_store.get_metadata(bucket, key)
+            return await self.storage.object_store_for_bucket(bucket).get_metadata(bucket, key)
         except KeyError:
             return None
 
@@ -181,6 +181,14 @@ class AzureStorage(Storage):
         else:
             return self.kb_object_store
 
+    def object_store_for_buckets(self, origin_bucket: str, destination_bucket: str) -> AzureObjectStore:
+        object_store = self.object_store_for_bucket(origin_bucket)
+        if object_store is not self.object_store_for_bucket(destination_bucket):
+            raise ValueError(
+                f"Cannot copy between {origin_bucket} and {destination_bucket}: they are in different storage accounts"
+            )
+        return object_store
+
     async def initialize(self, service_name: str | None = None):
         await self.object_store.initialize()
         await self.kb_object_store.initialize()
@@ -197,6 +205,7 @@ class AzureStorage(Storage):
 
     async def finalize(self):
         await self.object_store.finalize()
+        await self.kb_object_store.finalize()
 
     async def delete_upload(self, uri: str, bucket_name: str):
         try:
