@@ -46,6 +46,7 @@ from nucliadb.search.predict import (
     NUCLIA_LEARNING_MODEL_HEADER,
     AnswerStatusCode,
     PredictEngine,
+    ProxiedPredictAPIError,
 )
 from nucliadb.search.search.metrics import PredictChatMetrics
 from nucliadb.search.utilities import get_predict
@@ -64,6 +65,7 @@ class PredictProxiedEndpoints(str, Enum):
 
     TOKENS = "tokens"
     CHAT = "chat"
+    DECISIONS = "decisions"
     REPHRASE = "rephrase"
     RUN_AGENTS_TEXT = "run-agents-text"
     SUMMARIZE = "summarize"
@@ -110,6 +112,8 @@ async def predict_proxy(
         validate_json_payload(json_payload, endpoint)
 
     predict: PredictEngine = get_predict()
+    if endpoint == PredictProxiedEndpoints.DECISIONS and predict.onprem:
+        raise ProxiedPredictAPIError(status=404, detail="KB-scoped Decisions requires Nuclia Cloud")
     predict_headers = predict.get_predict_headers(kbid)
     user_headers = {k: v for k, v in headers.items() if k.capitalize() in ALLOWED_HEADERS}
 
