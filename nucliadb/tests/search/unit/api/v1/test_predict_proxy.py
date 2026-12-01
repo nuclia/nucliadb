@@ -61,6 +61,20 @@ MODULE = "nucliadb.search.api.v1.predict_proxy"
                 ],
             },
         ),
+        (
+            "decisions/systemone",
+            {
+                "model": "progress-decision-1.0",
+                "state": {"question": "Where is my order?"},
+                "questions": {
+                    "route": {
+                        "type": "choice",
+                        "instructions": "Select the matching category.",
+                        "criteria": {"orders": "Order questions", "fallback": "Other questions"},
+                    }
+                },
+            },
+        ),
     ],
 )
 async def test_predict_proxy_sends_authenticated_account(endpoint, payload):
@@ -104,8 +118,9 @@ async def test_predict_proxy_sends_authenticated_account(endpoint, payload):
     }
 
 
+@pytest.mark.parametrize("endpoint", ["decisions", "decisions/systemone"])
 @pytest.mark.parametrize("method,expected_status", [("GET", 405), ("POST", 404)])
-async def test_decisions_proxy_does_not_call_predict_onprem(method, expected_status):
+async def test_decisions_proxy_does_not_call_predict_onprem(endpoint, method, expected_status):
     from nucliadb.search.app import application
 
     engine = predict.DummyPredictEngine()
@@ -119,7 +134,7 @@ async def test_decisions_proxy_does_not_call_predict_onprem(method, expected_sta
         ) as client:
             response = await client.request(
                 method,
-                "/api/v1/kb/bc717c30-010f-490f-ad22-b8ecbbeb4587/predict/decisions",
+                f"/api/v1/kb/bc717c30-010f-490f-ad22-b8ecbbeb4587/predict/{endpoint}",
                 headers={"X-NUCLIADB-ROLES": "READER"},
             )
 

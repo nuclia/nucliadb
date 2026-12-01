@@ -72,6 +72,45 @@ async def predict_proxy_endpoint(
     if endpoint == PredictProxiedEndpoints.DECISIONS and request.method != "POST":
         raise HTTPException(status_code=405, detail="Method Not Allowed", headers={"Allow": "POST"})
 
+    return await _proxy_predict_request(
+        request, kbid, endpoint, x_nucliadb_user, x_ndb_client, x_forwarded_for
+    )
+
+
+@api.post(
+    path=f"/{KB_PREFIX}/{{kbid}}/predict/decisions/systemone",
+    status_code=200,
+    summary="Evaluate decisions using the System One contract",
+    response_model=None,
+    tags=["Search"],
+)
+@requires(NucliaDBRoles.READER)
+@version(1)
+async def predict_systemone_decisions(
+    request: Request,
+    kbid: str,
+    x_nucliadb_user: str = Header(""),
+    x_ndb_client: NucliaDBClientType = Header(NucliaDBClientType.API),
+    x_forwarded_for: str = Header(""),
+) -> Response | StreamingResponse | HTTPClientError:
+    return await _proxy_predict_request(
+        request,
+        kbid,
+        PredictProxiedEndpoints.DECISIONS_SYSTEMONE,
+        x_nucliadb_user,
+        x_ndb_client,
+        x_forwarded_for,
+    )
+
+
+async def _proxy_predict_request(
+    request: Request,
+    kbid: str,
+    endpoint: PredictProxiedEndpoints,
+    user_id: str,
+    client_type: NucliaDBClientType,
+    origin: str,
+) -> Response | StreamingResponse | HTTPClientError:
     try:
         json_payload = await request.json()
     except json.JSONDecodeError:
@@ -85,9 +124,9 @@ async def predict_proxy_endpoint(
             params=request.query_params,
             json_payload=json_payload,
             headers=dict(request.headers),
-            user_id=x_nucliadb_user,
-            client_type=x_ndb_client,
-            origin=x_forwarded_for,
+            user_id=user_id,
+            client_type=client_type,
+            origin=origin,
         )
 
         return response
