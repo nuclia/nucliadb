@@ -35,7 +35,10 @@ logger = logging.getLogger(__name__)
 
 ops_observer = metrics.Observer("azure_ops", labels={"type": ""})
 
-COPY_POLL_SECONDS = 1.0
+# Copies within one account usually finish at once. The others are checked after 0.2 s, then
+# twice as long each time, up to 1 s.
+COPY_POLL_INITIAL_SECONDS = 0.2
+COPY_POLL_MAX_SECONDS = 1.0
 COPY_TIMEOUT_SECONDS = 3600
 
 
@@ -347,11 +350,13 @@ class AzureObjectStore(ObjectStore):
         status = result["copy_status"]
         loop = asyncio.get_running_loop()
         deadline = loop.time() + COPY_TIMEOUT_SECONDS
+        delay = COPY_POLL_INITIAL_SECONDS
         while status == "pending":
             if loop.time() > deadline:
                 await destination_blob_client.abort_copy(str(result["copy_id"]))
                 raise TimeoutError(f"Copy of {origin_bucket}/{origin_key} did not finish in time")
-            await asyncio.sleep(COPY_POLL_SECONDS)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, COPY_POLL_MAX_SECONDS)
             properties = await destination_blob_client.get_blob_properties()
             status = properties.copy.status
         if status != "success":

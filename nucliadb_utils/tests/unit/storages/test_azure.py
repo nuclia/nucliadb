@@ -134,36 +134,50 @@ def copy_store() -> tuple[AzureObjectStore, MagicMock]:
     return store, destination
 
 
-async def test_copy_waits_for_the_asynchronous_copy(copy_store, monkeypatch):
+@pytest.fixture
+def sleeps(monkeypatch) -> AsyncMock:
+    sleep = AsyncMock()
+    monkeypatch.setattr(azure.asyncio, "sleep", sleep)
+    return sleep
+
+
+async def test_copy_that_finishes_at_once_does_not_wait(copy_store, sleeps):
     store, destination = copy_store
-    monkeypatch.setattr(azure, "COPY_POLL_SECONDS", 0)
-    destination.get_blob_properties = AsyncMock(
-        side_effect=[
-            MagicMock(copy=MagicMock(status="pending")),
-            MagicMock(copy=MagicMock(status="success")),
-        ]
-    )
+    destination.start_copy_from_url.return_value = {"copy_status": "success", "copy_id": "c1"}
+    destination.get_blob_properties = AsyncMock()
 
     await store.copy(KB_BUCKET, "a", KB_BUCKET, "b")
 
     destination.start_copy_from_url.assert_awaited_once_with(
         "https://kbs.blob.core.windows.net/nucliadb-kbid/a"
     )
-    assert destination.get_blob_properties.await_count == 2
+    sleeps.assert_not_awaited()
+    destination.get_blob_properties.assert_not_awaited()
 
 
-async def test_copy_raises_when_the_copy_fails(copy_store, monkeypatch):
+async def test_copy_checks_a_pending_copy_with_backoff(copy_store, sleeps):
     store, destination = copy_store
-    monkeypatch.setattr(azure, "COPY_POLL_SECONDS", 0)
+    pending = MagicMock(copy=MagicMock(status="pending"))
+    destination.get_blob_properties = AsyncMock(
+        side_effect=[pending, pending, pending, pending, MagicMock(copy=MagicMock(status="success"))]
+    )
+
+    await store.copy(KB_BUCKET, "a", KB_BUCKET, "b")
+
+    assert [call.args[0] for call in sleeps.await_args_list] == [0.2, 0.4, 0.8, 1.0, 1.0]
+    assert destination.get_blob_properties.await_count == 5
+
+
+async def test_copy_raises_when_the_copy_fails(copy_store, sleeps):
+    store, destination = copy_store
     destination.get_blob_properties = AsyncMock(return_value=MagicMock(copy=MagicMock(status="failed")))
 
     with pytest.raises(RuntimeError):
         await store.copy(KB_BUCKET, "a", KB_BUCKET, "b")
 
 
-async def test_copy_aborts_after_the_timeout(copy_store, monkeypatch):
+async def test_copy_aborts_after_the_timeout(copy_store, sleeps, monkeypatch):
     store, destination = copy_store
-    monkeypatch.setattr(azure, "COPY_POLL_SECONDS", 0)
     monkeypatch.setattr(azure, "COPY_TIMEOUT_SECONDS", -1)
 
     with pytest.raises(TimeoutError):
