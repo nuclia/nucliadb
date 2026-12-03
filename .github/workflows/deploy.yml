@@ -110,7 +110,7 @@ jobs:
         id: version_step
         run: |-
           VERSION=`cat VERSION`
-          VERSION_SHA=$VERSION-${{ steps.env-vars.outputs.short_sha }}
+          VERSION_SHA=$VERSION-ref${{ steps.env-vars.outputs.short_sha }}
           echo "version_number=$VERSION_SHA" >> $GITHUB_OUTPUT
 
       - name: Build and push helm chart
@@ -183,7 +183,7 @@ jobs:
         id: version_step
         run: |-
           VERSION=`cat VERSION`
-          VERSION_SHA=$VERSION-${{ steps.env-vars.outputs.short_sha }}
+          VERSION_SHA=$VERSION-ref${{ steps.env-vars.outputs.short_sha }}
           echo "version_number=$VERSION_SHA" >> $GITHUB_OUTPUT
 
       - name: Build and push helm chart
@@ -250,7 +250,7 @@ jobs:
         id: version_step
         run: |-
           VERSION=`cat VERSION`
-          VERSION_SHA=$VERSION-${{ steps.env-vars.outputs.short_sha }}
+          VERSION_SHA=$VERSION-ref${{ steps.env-vars.outputs.short_sha }}
           echo "version_number=$VERSION_SHA" >> $GITHUB_OUTPUT
 
       - name: Build and push helm chart

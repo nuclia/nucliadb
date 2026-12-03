@@ -90,8 +90,8 @@ impl RAMHnsw {
             self.layers.push(RAMLayer::new());
         }
 
-        for layer in 0..=top_layer {
-            self.layers[layer].add_node(node)
+        for layer in self.layers.iter_mut().take(top_layer + 1) {
+            layer.add_node(node);
         }
     }
 
