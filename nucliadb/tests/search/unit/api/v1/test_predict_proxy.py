@@ -22,22 +22,65 @@ from unittest import mock
 from unittest.mock import Mock
 
 import pytest
-from httpx import ASGITransport, AsyncClient
 from starlette.requests import Request
 
 from nucliadb.models.responses import HTTPClientError
 from nucliadb.search import predict
 from nucliadb.search.api.v1.predict_proxy import predict_proxy_endpoint
+from nucliadb.search.app import application
 from nucliadb.search.search.predict_proxy import PredictProxiedEndpoints
+from nucliadb_models.resource import NucliaDBRoles
 from nucliadb_utils.exceptions import LimitsExceededError
+from tests.ndbfixtures.utils import create_api_client_factory
 from tests.utils.aiohttp_session import get_mocked_session
 
 MODULE = "nucliadb.search.api.v1.predict_proxy"
+make_client = create_api_client_factory(application)
 
 
-async def test_remi_proxy_sends_authenticated_account():
-    from nucliadb.search.app import application
-
+@pytest.mark.parametrize(
+    "endpoint,payload",
+    [
+        (
+            "remi",
+            {
+                "user_id": "test-user",
+                "question": "What is the capital of France?",
+                "answer": "Paris.",
+                "contexts": ["Paris is the capital of France."],
+            },
+        ),
+        (
+            "decisions",
+            {
+                "model": "gpt-6-luna-decisions",
+                "input": "Where is my order?",
+                "questions": [
+                    {
+                        "type": "choice",
+                        "instructions": "Select the matching category.",
+                        "choices": [{"value": "orders"}, {"value": "FALLBACK"}],
+                    }
+                ],
+            },
+        ),
+        (
+            "decisions/systemone",
+            {
+                "model": "progress-decision-1.0",
+                "state": {"question": "Where is my order?"},
+                "questions": {
+                    "route": {
+                        "type": "choice",
+                        "instructions": "Select the matching category.",
+                        "criteria": {"orders": "Order questions", "fallback": "Other questions"},
+                    }
+                },
+            },
+        ),
+    ],
+)
+async def test_predict_proxy_sends_authenticated_account(endpoint, payload):
     kbid = "bc717c30-010f-490f-ad22-b8ecbbeb4587"
     engine = predict.PredictEngine(cluster_url="http://predict", onprem=False)
     engine.session = get_mocked_session(
@@ -51,30 +94,60 @@ async def test_remi_proxy_sends_authenticated_account():
         mock.patch("nucliadb.search.search.predict_proxy.exists_kb", return_value=True),
         mock.patch("nucliadb.search.search.predict_proxy.get_predict", return_value=engine),
     ):
-        async with AsyncClient(
-            transport=ASGITransport(app=application), base_url="http://test"
+        async with make_client(
+            roles=[NucliaDBRoles.READER],
+            extra_headers={
+                "X-NUCLIADB-ACCOUNT": "authenticated-account",
+                "X-STF-ACCOUNT": "untrusted-account",
+            },
         ) as client:
             response = await client.post(
-                f"/api/v1/kb/{kbid}/predict/remi",
-                headers={
-                    "X-NUCLIADB-ROLES": "READER",
-                    "X-NUCLIADB-ACCOUNT": "authenticated-account",
-                    "X-STF-ACCOUNT": "untrusted-account",
-                },
-                json={
-                    "user_id": "test-user",
-                    "question": "What is the capital of France?",
-                    "answer": "Paris.",
-                    "contexts": ["Paris is the capital of France."],
-                },
+                f"/kb/{kbid}/predict/{endpoint}",
+                json=payload,
             )
 
     assert response.status_code == 200
+    assert (
+        engine.session.post.call_args.kwargs["url"] == f"http://predict/api/internal/predict/{endpoint}"
+    )
+    assert engine.session.post.call_args.kwargs["json"] == payload
     assert engine.session.post.call_args.kwargs["headers"] == {
         "X-STF-KBID": kbid,
         "X-STF-ACCOUNT": "authenticated-account",
         "accept": "*/*",
     }
+
+
+@pytest.mark.parametrize("endpoint", ["decisions", "decisions/systemone"])
+@pytest.mark.parametrize("method,expected_status", [("GET", 405), ("POST", 404)])
+async def test_decisions_proxy_does_not_call_predict_onprem(endpoint, method, expected_status):
+    engine = predict.DummyPredictEngine()
+    with (
+        mock.patch("nucliadb.search.search.predict_proxy.exists_kb", return_value=True),
+        mock.patch("nucliadb.search.search.predict_proxy.get_predict", return_value=engine),
+        mock.patch.object(engine, "make_request") as make_request,
+    ):
+        async with make_client(roles=[NucliaDBRoles.READER]) as client:
+            response = await client.request(
+                method,
+                f"/kb/bc717c30-010f-490f-ad22-b8ecbbeb4587/predict/{endpoint}",
+            )
+
+    assert response.status_code == expected_status
+    if method == "GET":
+        assert response.headers["Allow"] == "POST"
+    make_request.assert_not_called()
+
+
+async def test_predict_proxy_rejects_unknown_nested_endpoint(predict_proxy):
+    async with make_client(roles=[NucliaDBRoles.READER]) as client:
+        response = await client.post(
+            "/kb/bc717c30-010f-490f-ad22-b8ecbbeb4587/predict/decisions/unknown"
+        )
+
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["path", "endpoint"]
+    predict_proxy.assert_not_called()
 
 
 class DummyTestRequest(Request):

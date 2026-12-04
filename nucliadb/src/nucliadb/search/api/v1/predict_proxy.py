@@ -20,7 +20,7 @@
 import json
 
 import pydantic
-from fastapi import Header, Request
+from fastapi import Header, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from fastapi_versioning import version
 
@@ -44,7 +44,7 @@ DESCRIPTION = (
 
 
 @api.get(
-    path=f"/{KB_PREFIX}/{{kbid}}/predict/{{endpoint}}",
+    path=f"/{KB_PREFIX}/{{kbid}}/predict/{{endpoint:path}}",
     status_code=200,
     summary="Predict API Proxy",
     description=DESCRIPTION,
@@ -52,7 +52,7 @@ DESCRIPTION = (
     tags=["Search"],
 )
 @api.post(
-    path=f"/{KB_PREFIX}/{{kbid}}/predict/{{endpoint}}",
+    path=f"/{KB_PREFIX}/{{kbid}}/predict/{{endpoint:path}}",
     status_code=200,
     summary="Predict API Proxy",
     description=DESCRIPTION,
@@ -69,6 +69,12 @@ async def predict_proxy_endpoint(
     x_ndb_client: NucliaDBClientType = Header(NucliaDBClientType.API),
     x_forwarded_for: str = Header(""),
 ) -> Response | StreamingResponse | HTTPClientError:
+    if request.method != "POST" and endpoint in (
+        PredictProxiedEndpoints.DECISIONS,
+        PredictProxiedEndpoints.DECISIONS_SYSTEMONE,
+    ):
+        raise HTTPException(status_code=405, detail="Method Not Allowed", headers={"Allow": "POST"})
+
     try:
         json_payload = await request.json()
     except json.JSONDecodeError:

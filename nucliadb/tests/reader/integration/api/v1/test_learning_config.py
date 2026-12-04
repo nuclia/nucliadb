@@ -133,3 +133,13 @@ async def test_api_restricted_for_hosted(nucliadb_reader: AsyncClient, hosted_nu
     # Check that getting the creation schema does not work for hosted nucliadb
     resp = await nucliadb_reader.get("/nua/schema")
     assert resp.status_code == 404
+
+
+@pytest.mark.deploy_modes("component")
+async def test_kb_decision_models_proxy(
+    nucliadb_reader: AsyncClient, knowledgebox, learning_config_proxy_mock, hosted_nucliadb
+):
+    response = await nucliadb_reader.get(f"/kb/{knowledgebox}/decision_models")
+
+    assert response.status_code == 200
+    assert learning_config_proxy_mock.calls[-1][1:] == ("GET", f"/decision_models/{knowledgebox}", None)

@@ -172,6 +172,21 @@ async def get_models_group_by_providers(
 
 
 @api.get(
+    path=f"/{KB_PREFIX}/{{kbid}}/decision_models",
+    status_code=200,
+    summary="Available decision models for a knowledge box",
+    response_model=None,
+    tags=["Models"],
+)
+@requires_one([NucliaDBRoles.READER, NucliaDBRoles.MANAGER])
+@version(1)
+async def get_decision_models(request: Request, kbid: str):
+    if is_onprem_nucliadb():
+        return HTTPClientError(status_code=404, detail="KB-scoped decision models require Nuclia Cloud")
+    return await learning_config_proxy(request, "GET", f"/decision_models/{kbid}")
+
+
+@api.get(
     path=f"/nua/schema",
     status_code=200,
     summary="Learning configuration schema for Knowledge Box creation",
