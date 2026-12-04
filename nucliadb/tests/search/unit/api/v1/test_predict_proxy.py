@@ -22,17 +22,20 @@ from unittest import mock
 from unittest.mock import Mock
 
 import pytest
-from httpx import ASGITransport, AsyncClient
 from starlette.requests import Request
 
 from nucliadb.models.responses import HTTPClientError
 from nucliadb.search import predict
 from nucliadb.search.api.v1.predict_proxy import predict_proxy_endpoint
+from nucliadb.search.app import application
 from nucliadb.search.search.predict_proxy import PredictProxiedEndpoints
+from nucliadb_models.resource import NucliaDBRoles
 from nucliadb_utils.exceptions import LimitsExceededError
+from tests.ndbfixtures.utils import create_api_client_factory
 from tests.utils.aiohttp_session import get_mocked_session
 
 MODULE = "nucliadb.search.api.v1.predict_proxy"
+make_client = create_api_client_factory(application)
 
 
 @pytest.mark.parametrize(
@@ -78,8 +81,6 @@ MODULE = "nucliadb.search.api.v1.predict_proxy"
     ],
 )
 async def test_predict_proxy_sends_authenticated_account(endpoint, payload):
-    from nucliadb.search.app import application
-
     kbid = "bc717c30-010f-490f-ad22-b8ecbbeb4587"
     engine = predict.PredictEngine(cluster_url="http://predict", onprem=False)
     engine.session = get_mocked_session(
@@ -93,16 +94,15 @@ async def test_predict_proxy_sends_authenticated_account(endpoint, payload):
         mock.patch("nucliadb.search.search.predict_proxy.exists_kb", return_value=True),
         mock.patch("nucliadb.search.search.predict_proxy.get_predict", return_value=engine),
     ):
-        async with AsyncClient(
-            transport=ASGITransport(app=application), base_url="http://test"
+        async with make_client(
+            roles=[NucliaDBRoles.READER],
+            extra_headers={
+                "X-NUCLIADB-ACCOUNT": "authenticated-account",
+                "X-STF-ACCOUNT": "untrusted-account",
+            },
         ) as client:
             response = await client.post(
-                f"/api/v1/kb/{kbid}/predict/{endpoint}",
-                headers={
-                    "X-NUCLIADB-ROLES": "READER",
-                    "X-NUCLIADB-ACCOUNT": "authenticated-account",
-                    "X-STF-ACCOUNT": "untrusted-account",
-                },
+                f"/kb/{kbid}/predict/{endpoint}",
                 json=payload,
             )
 
@@ -121,25 +121,33 @@ async def test_predict_proxy_sends_authenticated_account(endpoint, payload):
 @pytest.mark.parametrize("endpoint", ["decisions", "decisions/systemone"])
 @pytest.mark.parametrize("method,expected_status", [("GET", 405), ("POST", 404)])
 async def test_decisions_proxy_does_not_call_predict_onprem(endpoint, method, expected_status):
-    from nucliadb.search.app import application
-
     engine = predict.DummyPredictEngine()
     with (
         mock.patch("nucliadb.search.search.predict_proxy.exists_kb", return_value=True),
         mock.patch("nucliadb.search.search.predict_proxy.get_predict", return_value=engine),
         mock.patch.object(engine, "make_request") as make_request,
     ):
-        async with AsyncClient(
-            transport=ASGITransport(app=application), base_url="http://test"
-        ) as client:
+        async with make_client(roles=[NucliaDBRoles.READER]) as client:
             response = await client.request(
                 method,
-                f"/api/v1/kb/bc717c30-010f-490f-ad22-b8ecbbeb4587/predict/{endpoint}",
-                headers={"X-NUCLIADB-ROLES": "READER"},
+                f"/kb/bc717c30-010f-490f-ad22-b8ecbbeb4587/predict/{endpoint}",
             )
 
     assert response.status_code == expected_status
+    if method == "GET":
+        assert response.headers["Allow"] == "POST"
     make_request.assert_not_called()
+
+
+async def test_predict_proxy_rejects_unknown_nested_endpoint(predict_proxy):
+    async with make_client(roles=[NucliaDBRoles.READER]) as client:
+        response = await client.post(
+            "/kb/bc717c30-010f-490f-ad22-b8ecbbeb4587/predict/decisions/unknown"
+        )
+
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["path", "endpoint"]
+    predict_proxy.assert_not_called()
 
 
 class DummyTestRequest(Request):
