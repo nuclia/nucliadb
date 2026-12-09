@@ -60,6 +60,10 @@ from .utils import _test_model_deprecation_migration
         (56, "chatgpt-azure-o3", "chatgpt-azure-5.6-sol"),
         (56, "chatgpt-azure-o4-mini", "chatgpt-azure-5.6-terra"),
         (57, "gcp-claude-4-5-sonnet", "gcp-claude-5-5-sonnet"),
+        (58, "chatgpt-5", "chatgpt-5.6-terra"),
+        (58, "chatgpt-5-mini", "chatgpt-5.6-luna"),
+        (58, "chatgpt-5-nano", "chatgpt-5.6-luna"),
+        (58, "chatgpt-o3", "chatgpt-5.6-sol"),
     ],
 )
 async def test_model_deprecation_migration(
