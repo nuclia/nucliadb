@@ -22,7 +22,12 @@ import pytest
 from httpx import AsyncClient
 
 from nucliadb.ingest.orm.resource import Resource
-from nucliadb.reader.api.v1.download import is_inline_safe, parse_media_range, safe_http_header_encode
+from nucliadb.reader.api.v1.download import (
+    inline_content_type,
+    is_inline_safe,
+    parse_media_range,
+    safe_http_header_encode,
+)
 from nucliadb.reader.api.v1.router import KB_PREFIX, RESOURCE_PREFIX, RSLUG_PREFIX
 from nucliadb_protos.resources_pb2 import FieldType
 from tests.ndbfixtures.ingest import INGEST_TESTS_DIR, TEST_CLOUDFILE, THUMBNAIL
@@ -251,10 +256,32 @@ async def test_resource_download_field_file_content_disposition(
         ("application/octet-stream", False),
         ("text/plain+blankline; p=x, text/html; p=+blankline", False),
         ("image/png, text/html", False),
+        ("audio/mpeg+aitable+xml; p=+aitable", False),
+        ("video/mp4+xml", False),
+        ("audio/svg+xml", False),
+        ("audio/x-wav", True),
     ],
 )
 def test_is_inline_safe(content_type, expected):
     assert is_inline_safe(content_type) is expected
+
+
+@pytest.mark.parametrize(
+    "content_type,expected",
+    [
+        ("application/pdf+aitable", "application/pdf"),
+        ("IMAGE/PNG", "image/png"),
+        ("image/png; name=x", "image/png"),
+        ("video/mp4; codecs=avc1", "video/mp4"),
+        ("text/plain+blankline", "text/plain"),
+        ("text/plain; charset=utf-8", "text/plain; charset=utf-8"),
+        ('text/plain; format=flowed; charset="UTF-8"', "text/plain; charset=UTF-8"),
+        ("text/plain; charset=<script>", "text/plain"),
+        ("text/html", None),
+    ],
+)
+def test_inline_content_type(content_type, expected):
+    assert inline_content_type(content_type) == expected
 
 
 @pytest.mark.parametrize("text", ["ÇŞĞIİÖÜ"])

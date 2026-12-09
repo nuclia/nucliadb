@@ -17,6 +17,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 #
+import re
 import urllib.parse
 from typing import Annotated
 
@@ -98,7 +99,6 @@ async def _download_extract_file(
     rslug: str | None = None,
     range_request: str | None = None,
 ) -> Response:
-
     rid = await _get_resource_uuid_from_params(kbid, rid, rslug)
 
     storage = await get_storage(service_name=SERVICE_NAME)
@@ -253,20 +253,46 @@ INLINE_SAFE_CONTENT_TYPES = frozenset(
         "image/avif",
     }
 )
-INLINE_SAFE_CONTENT_TYPE_PREFIXES = ("audio/", "video/")
+INLINE_SAFE_MEDIA_TYPES = frozenset({"audio", "video"})
+# Plain audio/video subtypes only: no "+" so structured-syntax suffixes such as "+xml" never match.
+_MEDIA_SUBTYPE = re.compile(r"[a-z0-9][a-z0-9.\-]*")
+_CHARSET = re.compile(r"[A-Za-z0-9._\-]+")
 
 
-def is_inline_safe(content_type: str) -> bool:
+def inline_content_type(content_type: str) -> str | None:
+    """
+    Return the Content-Type to send when serving a file inline, or None when the file must be
+    sent as an attachment.
+
+    The returned value is rebuilt from the allowlist rather than copied from the stored
+    metadata, so nothing else in the stored value (MIME lists, "+xml" suffixes, extra
+    parameters) ever reaches the browser for an inline response.
+    """
     # Browsers read a comma-separated Content-Type as a list and use the last valid entry,
-    # so "text/plain; p=x, text/html" would render as HTML. Never serve such values inline.
+    # so "text/plain; p=x, text/html" would render as HTML.
     if "," in content_type:
-        return False
-    base = content_type.split(";")[0].strip().lower()
+        return None
+    base, _, params = content_type.partition(";")
+    base = base.strip().lower()
     for feature_suffix in PROCESSING_FEATURE_CONTENT_TYPE_SUFFIXES:
         if base.endswith(feature_suffix):
             base = base[: -len(feature_suffix)]
             break
-    return base in INLINE_SAFE_CONTENT_TYPES or base.startswith(INLINE_SAFE_CONTENT_TYPE_PREFIXES)
+    if base not in INLINE_SAFE_CONTENT_TYPES:
+        media_type, _, subtype = base.partition("/")
+        if media_type not in INLINE_SAFE_MEDIA_TYPES or not _MEDIA_SUBTYPE.fullmatch(subtype):
+            return None
+    if base == "text/plain":
+        for param in params.split(";"):
+            name, _, value = param.partition("=")
+            value = value.strip().strip('"')
+            if name.strip().lower() == "charset" and _CHARSET.fullmatch(value):
+                return f"{base}; charset={value}"
+    return base
+
+
+def is_inline_safe(content_type: str) -> bool:
+    return inline_content_type(content_type) is not None
 
 
 async def download_api(sf: StorageField, range_request: str | None = None, inline: bool = False):
@@ -281,8 +307,12 @@ async def download_api(sf: StorageField, range_request: str | None = None, inlin
 
     status_code = 200
 
-    serve_inline = inline and is_inline_safe(content_type)
-    content_disposition = "inline" if serve_inline else f'attachment; filename="{filename}"'
+    safe_inline_type = inline_content_type(content_type) if inline else None
+    if safe_inline_type is not None:
+        content_type = safe_inline_type
+        content_disposition = "inline"
+    else:
+        content_disposition = f'attachment; filename="{filename}"'
     extra_headers = {
         "Accept-Ranges": "bytes",
         "Content-Type": content_type,
