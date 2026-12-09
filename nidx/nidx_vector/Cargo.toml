@@ -16,7 +16,7 @@ libc = "0.2.153"
 lazy_static = "1.4.0"
 nidx_protos = { version = "0.1.0", path = "../nidx_protos" }
 tracing = "0.1.40"
-serde = { version = "1.0.210", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 anyhow = "1.0.89"
 rustc-hash = "2.1"
 stream-vbyte = "0.4.1"

@@ -23,13 +23,13 @@ members = [
 ]
 
 [dependencies]
-anyhow = "1.0.89"
-async-nats = { version = "0.50", default-features = false, features = ["server_2_10", "server_2_11", "server_2_12", "server_2_14", "service", "aws-lc-rs", "jetstream", "nkeys", "crypto", "object-store", "kv", "websockets", "nuid"] }
+anyhow = "1.0.105"
+async-nats = { version = "0.53", default-features = false, features = ["server_2_10", "server_2_11", "server_2_12", "server_2_14", "service", "aws-lc-rs", "jetstream", "nkeys", "crypto", "object-store", "kv", "websockets", "nuid"] }
 base64 = "0.22.1"
 futures = "0.3.31"
 nidx_vector = { version = "0.1.0", path = "nidx_vector" }
 object_store = { version = "0.14", features = ["gcp", "aws", "azure"] }
-serde = "1.0.210"
+serde = "1.0.230"
 serde_json = "1.0.132"
 sqlx = { version = "0.8.2", features = ["postgres", "uuid", "runtime-tokio", "time", "tls-rustls-aws-lc-rs"] }
 tar = "0.4.45"
