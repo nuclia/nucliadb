@@ -22,7 +22,7 @@ import pytest
 from httpx import AsyncClient
 
 from nucliadb.ingest.orm.resource import Resource
-from nucliadb.reader.api.v1.download import parse_media_range, safe_http_header_encode
+from nucliadb.reader.api.v1.download import is_inline_safe, parse_media_range, safe_http_header_encode
 from nucliadb.reader.api.v1.router import KB_PREFIX, RESOURCE_PREFIX, RSLUG_PREFIX
 from nucliadb_protos.resources_pb2 import FieldType
 from tests.ndbfixtures.ingest import INGEST_TESTS_DIR, TEST_CLOUDFILE, THUMBNAIL
@@ -222,9 +222,37 @@ async def test_resource_download_field_file_content_disposition(
     assert resp.status_code == 200
     assert resp.headers["Content-Disposition"].startswith("attachment; filename=")
 
+    assert resp.headers["X-Content-Type-Options"] == "nosniff"
+
+    # The test file is application/octet-stream, which is not safe to render inline
     resp = await nucliadb_reader.get(f"{download_url}?inline=true")
     assert resp.status_code == 200
-    assert resp.headers["Content-Disposition"] == "inline"
+    assert resp.headers["Content-Disposition"].startswith("attachment; filename=")
+    assert resp.headers["X-Content-Type-Options"] == "nosniff"
+
+
+@pytest.mark.parametrize(
+    "content_type,expected",
+    [
+        ("application/pdf", True),
+        ("application/pdf+aitable", True),
+        ("text/plain; charset=utf-8", True),
+        ("text/plain+blankline", True),
+        ("IMAGE/PNG", True),
+        ("image/jpeg", True),
+        ("audio/mpeg", True),
+        ("video/mp4", True),
+        ("text/html", False),
+        ("text/html; charset=utf-8", False),
+        ("image/svg+xml", False),
+        ("application/xhtml+xml", False),
+        ("text/xml", False),
+        ("application/javascript", False),
+        ("application/octet-stream", False),
+    ],
+)
+def test_is_inline_safe(content_type, expected):
+    assert is_inline_safe(content_type) is expected
 
 
 @pytest.mark.parametrize("text", ["ÇŞĞIİÖÜ"])

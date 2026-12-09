@@ -31,6 +31,7 @@ from nucliadb.common.ids import FIELD_TYPE_PB_TO_STR
 from nucliadb.common.models_utils import to_proto
 from nucliadb.reader import RANGE_HEADER, SERVICE_NAME, logger
 from nucliadb_models.common import FieldTypeName
+from nucliadb_models.content_types import PROCESSING_FEATURE_CONTENT_TYPE_SUFFIXES
 from nucliadb_models.resource import NucliaDBRoles
 from nucliadb_utils.authentication import requires_one
 from nucliadb_utils.storages.storage import ObjectMetadata, Range, StorageField
@@ -239,6 +240,31 @@ async def _download_field_conversation_attachment(
     return await download_api(sf, range_request)
 
 
+# Content types that browsers display without executing scripts. Only these may be served
+# inline; anything else (HTML, SVG, XML, JavaScript, ...) is always sent as an attachment.
+INLINE_SAFE_CONTENT_TYPES = frozenset(
+    {
+        "application/pdf",
+        "text/plain",
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+        "image/avif",
+    }
+)
+INLINE_SAFE_CONTENT_TYPE_PREFIXES = ("audio/", "video/")
+
+
+def is_inline_safe(content_type: str) -> bool:
+    base = content_type.split(";")[0].strip().lower()
+    for feature_suffix in PROCESSING_FEATURE_CONTENT_TYPE_SUFFIXES:
+        if base.endswith(feature_suffix):
+            base = base[: -len(feature_suffix)]
+            break
+    return base in INLINE_SAFE_CONTENT_TYPES or base.startswith(INLINE_SAFE_CONTENT_TYPE_PREFIXES)
+
+
 async def download_api(sf: StorageField, range_request: str | None = None, inline: bool = False):
     metadata: ObjectMetadata | None = await sf.exists()
     if metadata is None:
@@ -251,11 +277,13 @@ async def download_api(sf: StorageField, range_request: str | None = None, inlin
 
     status_code = 200
 
-    content_disposition = "inline" if inline else f'attachment; filename="{filename}"'
+    serve_inline = inline and is_inline_safe(content_type)
+    content_disposition = "inline" if serve_inline else f'attachment; filename="{filename}"'
     extra_headers = {
         "Accept-Ranges": "bytes",
         "Content-Type": content_type,
         "Content-Disposition": content_disposition,
+        "X-Content-Type-Options": "nosniff",
     }
 
     range = Range()
