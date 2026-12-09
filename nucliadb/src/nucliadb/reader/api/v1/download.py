@@ -257,6 +257,10 @@ INLINE_SAFE_CONTENT_TYPE_PREFIXES = ("audio/", "video/")
 
 
 def is_inline_safe(content_type: str) -> bool:
+    # Browsers read a comma-separated Content-Type as a list and use the last valid entry,
+    # so "text/plain; p=x, text/html" would render as HTML. Never serve such values inline.
+    if "," in content_type:
+        return False
     base = content_type.split(";")[0].strip().lower()
     for feature_suffix in PROCESSING_FEATURE_CONTENT_TYPE_SUFFIXES:
         if base.endswith(feature_suffix):

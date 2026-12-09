@@ -249,6 +249,8 @@ async def test_resource_download_field_file_content_disposition(
         ("text/xml", False),
         ("application/javascript", False),
         ("application/octet-stream", False),
+        ("text/plain+blankline; p=x, text/html; p=+blankline", False),
+        ("image/png, text/html", False),
     ],
 )
 def test_is_inline_safe(content_type, expected):
