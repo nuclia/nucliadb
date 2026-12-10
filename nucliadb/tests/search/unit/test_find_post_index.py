@@ -138,7 +138,9 @@ async def test_find_post_index_search(expected_find_response: dict[str, Any], pr
             related=None,
         )
 
-    async def fake_reranking(kbid: str, item: RerankModel) -> RerankResponse:
+    async def fake_reranking(
+        kbid: str, item: RerankModel, timeout: float | None = None
+    ) -> RerankResponse:
         return RerankResponse(
             context_scores={
                 "rid-2/f/field-b/subfield-y/0-17": 10,
