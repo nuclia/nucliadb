@@ -18,11 +18,11 @@
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 #
 
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, Mock, patch
 
 import pytest
 
-from nucliadb.search.predict import ProxiedPredictAPIError, SendToPredictError
+from nucliadb.search.predict import PredictTimeoutError, ProxiedPredictAPIError, SendToPredictError
 from nucliadb.search.search.rerankers import (
     PredictReranker,
     RankedItem,
@@ -135,9 +135,12 @@ async def test_predict_reranker_dont_call_predict_with_empty_results():
     predict = AsyncMock()
     predict.rerank.return_value = RerankResponse(context_scores={"id": 10})
 
-    with patch(
-        "nucliadb.search.search.rerankers.get_predict", new=Mock(return_value=predict)
-    ) as get_predict:
+    with (
+        patch(
+            "nucliadb.search.search.rerankers.get_predict", new=Mock(return_value=predict)
+        ) as get_predict,
+        patch("nucliadb.search.search.rerankers.settings.predict_reranker_timeout", 1.5),
+    ):
         reranker = PredictReranker(window=20)
 
         await reranker.rerank(items=[], options=Mock())
@@ -148,6 +151,7 @@ async def test_predict_reranker_dont_call_predict_with_empty_results():
             options=RerankingOptions(kbid="kbid", query="my query"),
         )
         assert get_predict.call_count == 1
+        predict.rerank.assert_awaited_once_with("kbid", ANY, timeout=1.5)
 
         assert len(reranked) == 1
         assert reranked[0].id == "id"
@@ -155,7 +159,9 @@ async def test_predict_reranker_dont_call_predict_with_empty_results():
         assert reranked[0].score_type == SCORE_TYPE.RERANKER
 
 
-@pytest.mark.parametrize("error", [SendToPredictError(), ProxiedPredictAPIError(status=500)])
+@pytest.mark.parametrize(
+    "error", [SendToPredictError(), ProxiedPredictAPIError(status=500), PredictTimeoutError()]
+)
 async def test_predict_reranker_handles_predict_failures(
     error: Exception,
 ):
