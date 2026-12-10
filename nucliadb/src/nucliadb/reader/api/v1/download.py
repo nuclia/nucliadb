@@ -17,6 +17,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 #
+import re
 import urllib.parse
 from typing import Annotated
 
@@ -31,6 +32,7 @@ from nucliadb.common.ids import FIELD_TYPE_PB_TO_STR
 from nucliadb.common.models_utils import to_proto
 from nucliadb.reader import RANGE_HEADER, SERVICE_NAME, logger
 from nucliadb_models.common import FieldTypeName
+from nucliadb_models.content_types import PROCESSING_FEATURE_CONTENT_TYPE_SUFFIXES
 from nucliadb_models.resource import NucliaDBRoles
 from nucliadb_utils.authentication import requires_one
 from nucliadb_utils.storages.storage import ObjectMetadata, Range, StorageField
@@ -97,7 +99,6 @@ async def _download_extract_file(
     rslug: str | None = None,
     range_request: str | None = None,
 ) -> Response:
-
     rid = await _get_resource_uuid_from_params(kbid, rid, rslug)
 
     storage = await get_storage(service_name=SERVICE_NAME)
@@ -239,6 +240,57 @@ async def _download_field_conversation_attachment(
     return await download_api(sf, range_request)
 
 
+# Content types that browsers display without executing scripts. Only these may be served
+# inline; anything else (HTML, SVG, XML, JavaScript, ...) is always sent as an attachment.
+INLINE_SAFE_CONTENT_TYPES = frozenset(
+    {
+        "application/pdf",
+        "text/plain",
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+        "image/avif",
+    }
+)
+INLINE_SAFE_MEDIA_TYPES = frozenset({"audio", "video"})
+# Plain audio/video subtypes only: no "+" so structured-syntax suffixes such as "+xml" never match.
+_MEDIA_SUBTYPE = re.compile(r"[a-z0-9][a-z0-9.\-]*")
+_CHARSET = re.compile(r"[A-Za-z0-9._\-]+")
+
+
+def inline_content_type(content_type: str) -> str | None:
+    """
+    Return the Content-Type to send when serving a file inline, or None when the file must be
+    sent as an attachment.
+
+    The returned value is rebuilt from the allowlist rather than copied from the stored
+    metadata, so nothing else in the stored value (MIME lists, "+xml" suffixes, extra
+    parameters) ever reaches the browser for an inline response.
+    """
+    # Browsers read a comma-separated Content-Type as a list and use the last valid entry,
+    # so "text/plain; p=x, text/html" would render as HTML.
+    if "," in content_type:
+        return None
+    base, _, params = content_type.partition(";")
+    base = base.strip().lower()
+    for feature_suffix in PROCESSING_FEATURE_CONTENT_TYPE_SUFFIXES:
+        if base.endswith(feature_suffix):
+            base = base[: -len(feature_suffix)]
+            break
+    if base not in INLINE_SAFE_CONTENT_TYPES:
+        media_type, _, subtype = base.partition("/")
+        if media_type not in INLINE_SAFE_MEDIA_TYPES or not _MEDIA_SUBTYPE.fullmatch(subtype):
+            return None
+    if base == "text/plain":
+        for param in params.split(";"):
+            name, _, value = param.partition("=")
+            value = value.strip().strip('"')
+            if name.strip().lower() == "charset" and _CHARSET.fullmatch(value):
+                return f"{base}; charset={value}"
+    return base
+
+
 async def download_api(sf: StorageField, range_request: str | None = None, inline: bool = False):
     metadata: ObjectMetadata | None = await sf.exists()
     if metadata is None:
@@ -251,11 +303,17 @@ async def download_api(sf: StorageField, range_request: str | None = None, inlin
 
     status_code = 200
 
-    content_disposition = "inline" if inline else f'attachment; filename="{filename}"'
+    safe_inline_type = inline_content_type(content_type) if inline else None
+    if safe_inline_type is not None:
+        content_type = safe_inline_type
+        content_disposition = "inline"
+    else:
+        content_disposition = f'attachment; filename="{filename}"'
     extra_headers = {
         "Accept-Ranges": "bytes",
         "Content-Type": content_type,
         "Content-Disposition": content_disposition,
+        "X-Content-Type-Options": "nosniff",
     }
 
     range = Range()

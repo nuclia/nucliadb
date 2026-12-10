@@ -22,7 +22,11 @@ import pytest
 from httpx import AsyncClient
 
 from nucliadb.ingest.orm.resource import Resource
-from nucliadb.reader.api.v1.download import parse_media_range, safe_http_header_encode
+from nucliadb.reader.api.v1.download import (
+    inline_content_type,
+    parse_media_range,
+    safe_http_header_encode,
+)
 from nucliadb.reader.api.v1.router import KB_PREFIX, RESOURCE_PREFIX, RSLUG_PREFIX
 from nucliadb_protos.resources_pb2 import FieldType
 from tests.ndbfixtures.ingest import INGEST_TESTS_DIR, TEST_CLOUDFILE, THUMBNAIL
@@ -222,9 +226,61 @@ async def test_resource_download_field_file_content_disposition(
     assert resp.status_code == 200
     assert resp.headers["Content-Disposition"].startswith("attachment; filename=")
 
+    assert resp.headers["X-Content-Type-Options"] == "nosniff"
+
+    # The test file is application/octet-stream, which is not safe to render inline
     resp = await nucliadb_reader.get(f"{download_url}?inline=true")
     assert resp.status_code == 200
-    assert resp.headers["Content-Disposition"] == "inline"
+    assert resp.headers["Content-Disposition"].startswith("attachment; filename=")
+    assert resp.headers["X-Content-Type-Options"] == "nosniff"
+
+
+@pytest.mark.parametrize(
+    "content_type,expected",
+    [
+        ("application/pdf", True),
+        ("application/pdf+aitable", True),
+        ("text/plain; charset=utf-8", True),
+        ("text/plain+blankline", True),
+        ("IMAGE/PNG", True),
+        ("image/jpeg", True),
+        ("audio/mpeg", True),
+        ("video/mp4", True),
+        ("text/html", False),
+        ("text/html; charset=utf-8", False),
+        ("image/svg+xml", False),
+        ("application/xhtml+xml", False),
+        ("text/xml", False),
+        ("application/javascript", False),
+        ("application/octet-stream", False),
+        ("text/plain+blankline; p=x, text/html; p=+blankline", False),
+        ("image/png, text/html", False),
+        ("audio/mpeg+aitable+xml; p=+aitable", False),
+        ("video/mp4+xml", False),
+        ("audio/svg+xml", False),
+        ("audio/x-wav", True),
+    ],
+)
+def test_inline_content_type_allowed(content_type, expected):
+    assert (inline_content_type(content_type) is not None) is expected
+
+
+@pytest.mark.parametrize(
+    "content_type,expected",
+    [
+        ("application/pdf+aitable", "application/pdf"),
+        ("IMAGE/PNG", "image/png"),
+        ("image/png; name=x", "image/png"),
+        ("video/mp4; codecs=avc1", "video/mp4"),
+        ("text/plain+blankline", "text/plain"),
+        ("text/plain; charset=utf-8", "text/plain; charset=utf-8"),
+        ('text/plain; format=flowed; charset="UTF-8"', "text/plain; charset=UTF-8"),
+        ("text/plain; charset=<script>", "text/plain"),
+        ("text/html", None),
+    ],
+)
+def test_inline_content_type(content_type, expected):
+    assert inline_content_type(content_type) == expected
 
 
 @pytest.mark.parametrize("text", ["ÇŞĞIİÖÜ"])
