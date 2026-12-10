@@ -23,7 +23,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import assert_never
 
-from nucliadb.search.predict import PredictTimeoutError, ProxiedPredictAPIError, SendToPredictError
+from nucliadb.search.predict import ProxiedPredictAPIError, SendToPredictError
 from nucliadb.search.search.query_parser import models as parser_models
 from nucliadb.search.settings import settings
 from nucliadb.search.utilities import get_predict
@@ -152,7 +152,7 @@ class PredictReranker(Reranker):
             response = await predict.rerank(
                 options.kbid, request, timeout=settings.predict_reranker_timeout
             )
-        except (SendToPredictError, ProxiedPredictAPIError, PredictTimeoutError):
+        except (SendToPredictError, ProxiedPredictAPIError):
             logger.info("Predict reranker failed, falling back to original order", exc_info=True)
             # predict failed, we can't rerank
             reranked = [

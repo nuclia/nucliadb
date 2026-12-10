@@ -22,7 +22,7 @@ from unittest.mock import ANY, AsyncMock, Mock, patch
 
 import pytest
 
-from nucliadb.search.predict import PredictTimeoutError, ProxiedPredictAPIError, SendToPredictError
+from nucliadb.search.predict import ProxiedPredictAPIError, SendToPredictError
 from nucliadb.search.search.rerankers import (
     PredictReranker,
     RankedItem,
@@ -159,9 +159,7 @@ async def test_predict_reranker_dont_call_predict_with_empty_results():
         assert reranked[0].score_type == SCORE_TYPE.RERANKER
 
 
-@pytest.mark.parametrize(
-    "error", [SendToPredictError(), ProxiedPredictAPIError(status=500), PredictTimeoutError()]
-)
+@pytest.mark.parametrize("error", [SendToPredictError(), ProxiedPredictAPIError(status=500)])
 async def test_predict_reranker_handles_predict_failures(
     error: Exception,
 ):
