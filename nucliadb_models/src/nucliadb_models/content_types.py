@@ -115,7 +115,10 @@ def valid(content_type: str) -> bool:
     """
     for feature_suffix in PROCESSING_FEATURE_CONTENT_TYPE_SUFFIXES:
         if content_type.endswith(feature_suffix):
-            content_type = content_type.split(feature_suffix)[0]
+            # Remove only the trailing suffix. Splitting on the suffix would keep whatever comes
+            # before its first occurrence, so "audio/mpeg+aitable+xml; p=+aitable" would be
+            # validated as "audio/mpeg".
+            content_type = content_type[: -len(feature_suffix)]
             break
     in_standard = mimetypes.guess_extension(content_type, strict=False) is not None
     return in_standard or content_type.lower() in EXTRA_VALID_CONTENT_TYPES_LOWER
