@@ -576,6 +576,10 @@ def test_valid_content_types(content_type):
         "multipart/form-data;boundary=--------------------------472719318099714047986957",
         "application/pdf+aitablexxx",
         "text/plain+blanklinesss",
+        # The processing suffix must only be stripped from the end of the value
+        "audio/mpeg+aitable+xml; p=+aitable",
+        "text/plain+blankline; p=x, text/html; p=+blankline",
+        "text/plain+blankline+blankline",
     ],
 )
 def test_invalid_content_types(content_type):
