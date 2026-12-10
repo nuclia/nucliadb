@@ -456,26 +456,19 @@ class PredictEngine:
         return SummarizedResponse.model_validate(data)
 
     @predict_observer.wrap({"type": "rerank"})
-    async def rerank(self, kbid: str, item: RerankModel, timeout: float | None = None) -> RerankResponse:
-        """
-        :param timeout: total request timeout in seconds. If not set, the session's
-            default timeout is used. Raises PredictTimeoutError when exceeded.
-        """
+    async def rerank(self, kbid: str, item: RerankModel, timeout: float = 60) -> RerankResponse:
         try:
             self.check_nua_key_is_configured_for_onprem()
         except NUAKeyMissingError:
             error = "Nuclia Service account is not defined. Rerank operation could not be performed"
             logger.warning(error)
             raise SendToPredictError(error)
-        request_args = {}
-        if timeout is not None:
-            request_args["timeout"] = aiohttp.ClientTimeout(total=timeout)
         resp = await self.make_request(
             "POST",
             url=self.get_predict_url(RERANK, kbid),
             json=item.model_dump(),
             headers=self.get_predict_headers(kbid),
-            **request_args,
+            timeout=aiohttp.ClientTimeout(total=timeout),
         )
         await self.check_response(kbid, resp, expected_status=200)
         data = await resp.json()
@@ -634,7 +627,7 @@ class DummyPredictEngine(PredictEngine):
             response.resources[rid] = SummarizedResource(summary="\n\n".join(rsummary), tokens=10)
         return response
 
-    async def rerank(self, kbid: str, item: RerankModel, timeout: float | None = None) -> RerankResponse:
+    async def rerank(self, kbid: str, item: RerankModel, timeout: float = 60) -> RerankResponse:
         self.calls.append(("rerank", (kbid, item)))
         # as we don't have information about the retrieval scores, return a
         # random score given by the dict iteration
