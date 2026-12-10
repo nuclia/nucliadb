@@ -14,6 +14,7 @@
 //
 
 mod fuzzy_query;
+mod lpg;
 mod query_io;
 mod query_parser;
 mod reader;
@@ -84,6 +85,20 @@ impl ParagraphIndexer {
         let mut indexer = TantivyIndexer::new(output_dir.to_path_buf(), field_schema.schema.clone())?;
 
         index_paragraphs(&mut indexer, resource, field_schema)?;
+        indexer.finalize()
+    }
+
+    #[instrument(name = "paragraph::index_resources", skip_all)]
+    pub fn index_resources(
+        &self,
+        output_dir: &Path,
+        resources: &[nidx_protos::Resource],
+    ) -> anyhow::Result<Option<TantivySegmentMetadata>> {
+        let schema = ParagraphSchema::new();
+        let mut indexer = TantivyIndexer::new(output_dir.to_path_buf(), schema.schema.clone())?;
+        for resource in resources.iter().filter(|resource| !resource.skip_paragraphs) {
+            index_paragraphs(&mut indexer, resource, schema.clone())?;
+        }
         indexer.finalize()
     }
 

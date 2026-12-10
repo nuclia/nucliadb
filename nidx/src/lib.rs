@@ -17,6 +17,7 @@ mod errors;
 pub mod grpc_server;
 mod import_export;
 pub mod indexer;
+mod lpg;
 pub mod metadata;
 pub mod metrics;
 pub mod scheduler;

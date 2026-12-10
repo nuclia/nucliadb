@@ -28,21 +28,29 @@ pub async fn create_shard(
     vector_configs: Vec<(String, VectorConfig)>,
     _features: HashSet<&str>,
 ) -> NidxResult<Shard> {
+    let mut tx = meta.transaction().await?;
+    let shard = create_shard_in_transaction(&mut tx, kbid, vector_configs).await?;
+    tx.commit().await?;
+    Ok(shard)
+}
+
+pub(super) async fn create_shard_in_transaction(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kbid: Uuid,
+    vector_configs: Vec<(String, VectorConfig)>,
+) -> NidxResult<Shard> {
     if vector_configs.is_empty() {
         return Err(NidxError::invalid("Can't create shard without a vector index"));
     }
 
-    let mut tx = meta.transaction().await?;
-    let shard = Shard::create(&mut *tx, kbid).await?;
-    Index::create(&mut *tx, shard.id, "text", IndexConfig::new_text()).await?;
-    Index::create(&mut *tx, shard.id, "paragraph", IndexConfig::new_paragraph()).await?;
-    Index::create(&mut *tx, shard.id, "relation", IndexConfig::new_relation()).await?;
-    Index::create(&mut *tx, shard.id, "json", IndexConfig::new_json()).await?;
+    let shard = Shard::create(&mut **tx, kbid).await?;
+    Index::create(&mut **tx, shard.id, "text", IndexConfig::new_text()).await?;
+    Index::create(&mut **tx, shard.id, "paragraph", IndexConfig::new_paragraph()).await?;
+    Index::create(&mut **tx, shard.id, "relation", IndexConfig::new_relation()).await?;
+    Index::create(&mut **tx, shard.id, "json", IndexConfig::new_json()).await?;
     for (vectorset_id, config) in vector_configs.into_iter() {
-        Index::create(&mut *tx, shard.id, &vectorset_id, config.into()).await?;
+        Index::create(&mut **tx, shard.id, &vectorset_id, config.into()).await?;
     }
-    tx.commit().await?;
-
     Ok(shard)
 }
 
@@ -51,20 +59,28 @@ pub async fn create_shard(
 /// Segment deletions will be purged eventually by the worker.
 pub async fn delete_shard(meta: &NidxMetadata, shard_id: Uuid) -> NidxResult<()> {
     let mut tx = meta.transaction().await?;
-    let shard = match Shard::get(&mut *tx, shard_id).await {
+    delete_shard_in_transaction(&mut tx, shard_id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(super) async fn delete_shard_in_transaction(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    shard_id: Uuid,
+) -> NidxResult<()> {
+    let shard = match Shard::get(&mut **tx, shard_id).await {
         Ok(shard) => shard,
         Err(sqlx::error::Error::RowNotFound) => return Ok(()),
         Err(e) => return Err(e.into()),
     };
 
-    for index in shard.indexes(&mut *tx).await?.into_iter() {
-        MergeJob::delete_many_by_index(&mut *tx, index.id).await?;
-        Segment::mark_delete_by_index(&mut *tx, index.id).await?;
-        index.mark_delete(&mut *tx).await?;
+    for index in shard.indexes(&mut **tx).await?.into_iter() {
+        MergeJob::delete_many_by_index(&mut **tx, index.id).await?;
+        Segment::mark_delete_by_index(&mut **tx, index.id).await?;
+        index.mark_delete(&mut **tx).await?;
     }
 
-    shard.mark_delete(&mut *tx).await?;
-    tx.commit().await?;
+    shard.mark_delete(&mut **tx).await?;
 
     Ok(())
 }

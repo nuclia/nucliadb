@@ -2578,6 +2578,7 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror 2.0.18",
+ "time",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -2641,6 +2642,7 @@ dependencies = [
  "tantivy-fst",
  "tempfile",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -5766,6 +5768,7 @@ dependencies = [
  "getrandom 0.4.2",
  "js-sys",
  "serde_core",
+ "sha1_smol",
  "wasm-bindgen",
 ]
 

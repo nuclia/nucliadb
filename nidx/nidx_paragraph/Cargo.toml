@@ -20,6 +20,7 @@ tantivy = "0.26"
 tantivy-common = "0.11.0"
 tantivy-fst = "0.5.0"
 tracing = "0.1.40"
+uuid = "1.10.0"
 
 [build-dependencies]
 

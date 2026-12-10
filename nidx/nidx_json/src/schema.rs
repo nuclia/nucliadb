@@ -25,6 +25,7 @@ pub struct JsonSchema {
     pub encoded_rid: Field, // Encoded as fast field for collector
 
     pub json: Field,
+    pub facets: Field,
 }
 
 impl JsonSchema {
@@ -40,6 +41,7 @@ impl JsonSchema {
         //       for numeric and string range predicates on JSON sub-paths)
         let json_options: JsonObjectOptions = (STORED | TEXT | FAST).into();
         let json = sb.add_json_field("json", json_options);
+        let facets = sb.add_facet_field("facets", ());
 
         let schema = sb.build();
 
@@ -48,6 +50,7 @@ impl JsonSchema {
             rid,
             encoded_rid,
             json,
+            facets,
         }
     }
 }

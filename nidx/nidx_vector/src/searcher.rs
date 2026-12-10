@@ -489,6 +489,20 @@ mod tests {
             .unwrap();
         assert_eq!(result.documents.len(), 4);
 
+        field_filter.field_id = None;
+        let result = searcher.search(&request, &PrefilterResult::Some(vec![field_filter.clone()]))?;
+        assert_eq!(result.documents.len(), 4);
+        let missing_resource = FieldId {
+            resource_id: uuid::Uuid::nil(),
+            field_id: None,
+        };
+        assert!(
+            searcher
+                .search(&request, &PrefilterResult::Some(vec![missing_resource]))?
+                .documents
+                .is_empty()
+        );
+
         field_filter.field_id = Some("/f/field2".to_string());
         let result = searcher
             .search(&request, &PrefilterResult::Some(vec![field_filter]))
