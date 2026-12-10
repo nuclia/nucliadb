@@ -21,25 +21,57 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import Literal, Protocol, TypeAlias
+from typing import Literal, TypeAlias
 from uuid import UUID, uuid4
 
 import grpc
 from nidx_protos import nidx_pb2, nidx_pb2_grpc
-from nidx_protos import nodereader_pb2 as reader
-from nidx_protos import noderesources_pb2 as resources
 from nidx_protos import nodewriter_pb2 as writer
 
 from nucliadb_protos import utils_pb2
 
+
+def _validate_taxonomy_path(path: str) -> None:
+    if (
+        not isinstance(path, str)
+        or not path.startswith("/")
+        or any(ord(char) < 32 or 127 <= ord(char) <= 159 or char == "\\" for char in path)
+        or (path != "/" and any(not segment for segment in path[1:].split("/")))
+    ):
+        raise ValueError(
+            "Taxonomy paths must be absolute, with nonempty segments "
+            "and no backslashes or control characters"
+        )
+
+
+@dataclass(frozen=True, init=False)
+class Taxonomy:
+    """One or more case-sensitive hierarchy paths, without a shared schema."""
+
+    paths: tuple[str, ...]
+
+    def __init__(self, paths: str | Sequence[str]) -> None:
+        values: tuple[str, ...]
+        if isinstance(paths, str):
+            values = (paths,)
+        elif isinstance(paths, Sequence) and not isinstance(paths, bytes):
+            values = tuple(paths)
+        else:
+            raise ValueError("Taxonomy requires a path or a sequence of paths")
+        for path in values:
+            _validate_taxonomy_path(path)
+        object.__setattr__(self, "paths", values)
+
+
 Scalar: TypeAlias = str | int | float | bool | None
-PropertyValue: TypeAlias = Scalar | datetime | list[str]
+PropertyValue: TypeAlias = Scalar | datetime | list[str] | Taxonomy
 Kind: TypeAlias = Literal["node", "edge"]
 Direction: TypeAlias = Literal["outgoing", "incoming", "both"]
 NodeFilterScope: TypeAlias = Literal["all", "intermediate"]
+FilterExpression: TypeAlias = Mapping[str, object]
 RPC_TIMEOUT = 60
 DEFAULT_VECTORSET = "lpg-property-v1"
 DEFAULT_VECTOR_DIMENSION = 3
@@ -62,6 +94,10 @@ def _scalar(value: Scalar) -> None:
 
 
 def _property_value(value: PropertyValue) -> None:
+    if isinstance(value, Taxonomy):
+        for path in value.paths:
+            _validate_taxonomy_path(path)
+        return
     if isinstance(value, datetime):
         return
     if isinstance(value, list):
@@ -133,10 +169,32 @@ class FindPage:
     next_page_token: str
 
 
+class BatchOperationError(RuntimeError):
+    """A batch stopped or skipped operations; ``results`` retains every status."""
+
+    def __init__(self, results: Sequence[nidx_pb2.LpgOperationResult]) -> None:
+        self.results = list(results)
+        failed = next(
+            (
+                (index, result)
+                for index, result in enumerate(results)
+                if result.status != nidx_pb2.LPG_OPERATION_STATUS_APPLIED
+            ),
+            None,
+        )
+        if failed is None:
+            raise ValueError("BatchOperationError requires a non-applied result")
+        index, result = failed
+        super().__init__(
+            f"NidxLPG batch operation {index} failed "
+            f"({result.error_code}): {result.error_message}"
+        )
+
+
 @dataclass(frozen=True)
 class PropertyFilter:
     key: str
-    op: Literal["eq", "range"]
+    op: Literal["eq", "range", "in"]
     value: Scalar | datetime = None
     lower: int | float | datetime | None = None
     upper: int | float | datetime | None = None
@@ -144,7 +202,12 @@ class PropertyFilter:
     def to_proto(self) -> nidx_pb2.LpgPropertyFilter:
         _validate_property_name(self.key)
         predicate = nidx_pb2.LpgPropertyFilter(property=self.key)
-        if self.op == "eq":
+        if self.op == "in":
+            if not isinstance(self.value, str):
+                raise ValueError("Taxonomy membership requires a path string")
+            _validate_taxonomy_path(self.value)
+            predicate.taxonomy_in = self.value
+        elif self.op == "eq":
             if isinstance(self.value, datetime):
                 predicate.datetime = self.value.isoformat()
                 return predicate
@@ -209,6 +272,111 @@ class PropertyFilter:
         else:
             raise ValueError(f"Unsupported property operator: {self.op}")
         return predicate
+
+
+def _to_filter_expression(
+    expression: object,
+    *,
+    depth: int = 0,
+    count: list[int] | None = None,
+) -> nidx_pb2.LpgFilterExpression:
+    if not isinstance(expression, Mapping):
+        raise ValueError("Filter expressions must be nonempty mappings")
+    values: dict[str, object] = {}
+    for key, value in expression.items():
+        if not isinstance(key, str):
+            raise ValueError("Filter expression keys must be strings")
+        values[key] = value
+    expression = values
+    if count is None:
+        count = [0]
+    if depth > 32 or count[0] >= 256:
+        raise ValueError("Filter expression exceeds complexity limits")
+    if not expression:
+        raise ValueError("Filter expressions must be nonempty mappings")
+    count[0] += 1
+    result = nidx_pb2.LpgFilterExpression()
+    if len(expression) == 1:
+        key, value = next(iter(expression.items()))
+        if key in ("and", "or"):
+            if not isinstance(value, Sequence) or isinstance(value, (str, bytes)) or not value:
+                raise ValueError(f"{key} requires a nonempty sequence of expressions")
+            operands = result.and_expr.operands if key == "and" else result.or_expr.operands
+            for child in value:
+                operands.add().CopyFrom(_to_filter_expression(child, depth=depth + 1, count=count))
+            return result
+        if key == "not":
+            result.not_expr.operand.CopyFrom(_to_filter_expression(value, depth=depth + 1, count=count))
+            return result
+        if key in ("label", "edge_type", "source", "target"):
+            if not isinstance(value, str):
+                raise ValueError(f"{key} must be a string")
+            _nonempty(value)
+            if key == "label":
+                result.label = value
+            elif key == "edge_type":
+                result.edge_type = value
+            elif key == "source":
+                result.source = value
+            else:
+                result.target = value
+            return result
+    if "property" not in expression or not isinstance(expression["property"], str):
+        raise ValueError("A filter leaf requires a property name and one operator")
+    property_name = expression["property"]
+    _validate_property_name(property_name)
+    if not property_name.strip():
+        raise ValueError("Property filter name must be nonempty")
+    operators = [name for name in ("eq", "gt", "gte", "lt", "lte", "under") if name in expression]
+    if len(operators) != 1 or len(expression) != 2:
+        raise ValueError("A property filter requires exactly one operator")
+    operator = operators[0]
+    value = expression[operator]
+    if operator == "eq":
+        result.property.CopyFrom(
+            PropertyFilter(property_name, "eq", value=_filter_scalar(value)).to_proto()
+        )
+    elif operator == "under":
+        if not isinstance(value, str):
+            raise ValueError("Taxonomy membership requires a path string")
+        result.property.CopyFrom(PropertyFilter(property_name, "in", value=value).to_proto())
+    else:
+        if isinstance(value, datetime):
+            comparison_value: PropertyValue = value
+        elif type(value) is int:
+            comparison_value = int(value)
+        elif type(value) is float and math.isfinite(value):
+            comparison_value = float(value)
+        else:
+            raise ValueError("Ordered comparisons require a number or datetime")
+        comparison_enum = nidx_pb2.LpgPropertyComparison.DESCRIPTOR.enum_types_by_name["Operator"]
+        operator_name = {
+            "gt": "LPG_GREATER_THAN",
+            "gte": "LPG_GREATER_THAN_OR_EQUAL",
+            "lt": "LPG_LESS_THAN",
+            "lte": "LPG_LESS_THAN_OR_EQUAL",
+        }[operator]
+        result.property.property = property_name
+        result.property.comparison.operator = comparison_enum.values_by_name[operator_name].number
+        result.property.comparison.value.CopyFrom(_to_lpg_property(comparison_value))
+    return result
+
+
+def _filter_scalar(value: object) -> Scalar | datetime:
+    if isinstance(value, datetime):
+        return value
+    if value is None:
+        return None
+    if type(value) is str:
+        return value
+    if type(value) is bool:
+        return value
+    if type(value) is int:
+        return value
+    if type(value) is float:
+        _scalar(value)
+        return value
+    raise ValueError("Equality filters require a scalar or datetime")
 
 
 @dataclass(frozen=True)
@@ -294,43 +462,29 @@ def _validate_embeddings(
     return vectors_by_property
 
 
-class NidxLpgClient(Protocol):
-    def LPGOperation(
-        self, request: nidx_pb2.LpgOperationRequest, timeout: float | None = None
-    ) -> nidx_pb2.LpgOperationResponse: ...
-
-    def GetRecords(
-        self, request: nidx_pb2.GetRecordsRequest, timeout: float | None = None
-    ) -> nidx_pb2.GetRecordsResponse: ...
-
-    def FindRecords(
-        self, request: nidx_pb2.FindRecordsRequest, timeout: float | None = None
-    ) -> nidx_pb2.FindRecordsResponse: ...
-
-    def Expand(
-        self, request: nidx_pb2.ExpandRequest, timeout: float | None = None
-    ) -> nidx_pb2.ExpandResponse: ...
-
-    def ShortestPath(
-        self, request: nidx_pb2.ShortestPathRequest, timeout: float | None = None
-    ) -> nidx_pb2.ShortestPathResponse: ...
-
-    def SearchChunks(
-        self, request: nidx_pb2.SearchChunksRequest, timeout: float | None = None
-    ) -> nidx_pb2.SearchChunksResponse: ...
-
-
 class NidxClient:
     """Connection to a trusted Nidx API listener with LPG enabled."""
 
     def __init__(self, address: str) -> None:
         _nonempty(address)
         self._channel = grpc.insecure_channel(address)
-        self.api = nidx_pb2_grpc.NidxApiStub(self._channel)
-        self.lpg_client: NidxLpgClient = nidx_pb2_grpc.NidxLPGStub(self._channel)
+        self.lpg_client: nidx_pb2_grpc.NidxLPGStub = nidx_pb2_grpc.NidxLPGStub(self._channel)
 
     def close(self) -> None:
         self._channel.close()
+
+    def list_graphs(
+        self, *, page_size: int = 100, page_token: str = ""
+    ) -> nidx_pb2.ListGraphsResponse:
+        """List active tenant graphs, ordered by UUID; follow next_page_token."""
+        if not 1 <= page_size <= 1000:
+            raise ValueError("Graph page size must be between 1 and 1000")
+        if page_token:
+            page_token = str(UUID(page_token))
+        return self.lpg_client.ListGraphs(
+            nidx_pb2.ListGraphsRequest(page_size=page_size, page_token=page_token),
+            timeout=RPC_TIMEOUT,
+        )
 
 
 def _lpg_kind(kind: Kind) -> nidx_pb2.LpgRecordKind.ValueType:
@@ -352,7 +506,9 @@ def _kind_name(value: nidx_pb2.LpgRecordKind.ValueType) -> Kind:
 def _to_lpg_property(value: PropertyValue) -> nidx_pb2.LpgProperty:
     _property_value(value)
     result = nidx_pb2.LpgProperty()
-    if isinstance(value, datetime):
+    if isinstance(value, Taxonomy):
+        result.taxonomy.CopyFrom(nidx_pb2.LpgTaxonomy(paths=value.paths))
+    elif isinstance(value, datetime):
         result.datetime = value.isoformat()
     elif isinstance(value, list):
         result.strings.CopyFrom(nidx_pb2.LpgStringList(values=value))
@@ -373,6 +529,8 @@ def _to_lpg_property(value: PropertyValue) -> nidx_pb2.LpgProperty:
 
 def _from_lpg_property(value: nidx_pb2.LpgProperty) -> PropertyValue:
     kind = value.WhichOneof("value")
+    if kind == "taxonomy":
+        return Taxonomy(value.taxonomy.paths)
     if kind == "datetime":
         try:
             return datetime.fromisoformat(value.datetime)
@@ -413,11 +571,11 @@ def _from_lpg_record(record: nidx_pb2.LpgRecord, tenant: str) -> Record:
     )
 
 
-class Graph:
-    """Python facade for an existing tenant-owned NidxLPG shard.
+class LPGraph:
+    """Python facade for a tenant's NidxLPG graph.
 
-    Use ``create`` to create a shard, or construct a Graph with an existing
-    shard ID. ``max_records`` bounds the list-returning enumeration helpers.
+    Use ``create`` to create a graph, or construct an LPGraph for an existing
+    tenant. ``max_records`` bounds the list-returning enumeration helpers.
     Search uses ``top_k``; ``find_page`` exposes independent pagination.
     """
 
@@ -425,16 +583,14 @@ class Graph:
         self,
         nidx: NidxClient,
         tenant: str,
-        shard_id: str,
         *,
         vectorset: str = DEFAULT_VECTORSET,
         vector_dimension: int = DEFAULT_VECTOR_DIMENSION,
         max_records: int = 1000,
     ) -> None:
         self.nidx = nidx
-        self.lpg: NidxLpgClient = nidx.lpg_client
+        self.lpg: nidx_pb2_grpc.NidxLPGStub = nidx.lpg_client
         self.tenant = str(UUID(tenant))
-        self.shard_id = str(UUID(shard_id))
         _nonempty(vectorset)
         if not 1 <= vector_dimension <= 4096:
             raise ValueError("vector_dimension must be between 1 and 4096")
@@ -443,18 +599,16 @@ class Graph:
         self.vectorset = vectorset
         self.vector_dimension = vector_dimension
         self.max_records = max_records
-        shard = nidx.api.GetShard(
-            reader.GetShardRequest(shard_id=resources.ShardId(id=self.shard_id)),
-            timeout=RPC_TIMEOUT,
-        )
-        if UUID(shard.metadata.kbid) != UUID(self.tenant):
-            raise ValueError("Shard does not belong to this tenant")
-        vectorsets = nidx.api.ListVectorSets(resources.ShardId(id=self.shard_id), timeout=RPC_TIMEOUT)
-        if self.vectorset not in vectorsets.vectorsets:
-            raise ValueError(f"Shard is missing LPG property vectorset {self.vectorset!r}")
-        self._wait(self._shard_visible, "shard indexes")
+        info = self.lpg.GetGraph(nidx_pb2.GraphRequest(tenant_id=self.tenant), timeout=RPC_TIMEOUT)
+        if info.tenant_id != self.tenant:
+            raise RuntimeError("NidxLPG returned a graph for a different tenant")
+        if self.vectorset not in info.vectorsets_configs:
+            raise ValueError(f"LPGraph is missing LPG property vectorset {self.vectorset!r}")
+        if info.vectorsets_configs[self.vectorset].vector_dimension != self.vector_dimension:
+            raise ValueError(f"LPGraph vectorset {self.vectorset!r} has a different vector dimension")
+        self._wait(self._graph_visible, "graph indexes")
 
-    def _shard_visible(self) -> bool:
+    def _graph_visible(self) -> bool:
         try:
             self._get_proto("node", "__lpg_readiness__")
         except grpc.RpcError as error:
@@ -472,15 +626,17 @@ class Graph:
         vectorset: str = DEFAULT_VECTORSET,
         vector_dimension: int = DEFAULT_VECTOR_DIMENSION,
         max_records: int = 1000,
-    ) -> Graph:
-        """Create a graph shard for the tenant with a cosine-similarity vectorset."""
+    ) -> LPGraph:
+        """Create the tenant's graph, or reopen it with the same configuration."""
         tenant = str(UUID(tenant))
         _nonempty(vectorset)
         if not 1 <= vector_dimension <= 4096:
             raise ValueError("vector_dimension must be between 1 and 4096")
-        created = nidx.api.NewShard(
-            writer.NewShardRequest(
-                kbid=tenant,
+        if not 1 <= max_records <= 100_000:
+            raise ValueError("max_records must be between 1 and 100000")
+        nidx.lpg_client.CreateGraph(
+            nidx_pb2.CreateGraphRequest(
+                tenant_id=tenant,
                 vectorsets_configs={
                     vectorset: writer.VectorIndexConfig(
                         similarity=utils_pb2.COSINE,
@@ -493,7 +649,6 @@ class Graph:
         return cls(
             nidx,
             tenant,
-            created.id,
             vectorset=vectorset,
             vector_dimension=vector_dimension,
             max_records=max_records,
@@ -507,7 +662,7 @@ class Graph:
 
     def _operation(self, operation: nidx_pb2.LpgOperation) -> nidx_pb2.LpgOperationResult:
         response = self.lpg.LPGOperation(
-            nidx_pb2.LpgOperationRequest(graph_id=self.shard_id, operations=[operation]),
+            nidx_pb2.LpgOperationRequest(tenant_id=self.tenant, operations=[operation]),
             timeout=RPC_TIMEOUT,
         )
         if len(response.results) != 1:
@@ -519,7 +674,7 @@ class Graph:
 
     def _get_proto(self, kind: Kind, id: str) -> nidx_pb2.LpgRecord | None:
         response = self.lpg.GetRecords(
-            nidx_pb2.GetRecordsRequest(graph_id=self.shard_id, keys=[self._key(kind, id)]),
+            nidx_pb2.GetRecordsRequest(tenant_id=self.tenant, keys=[self._key(kind, id)]),
             timeout=RPC_TIMEOUT,
         )
         if not response.records:
@@ -533,6 +688,34 @@ class Graph:
         """Return the node or edge with this ID, or None if it does not exist."""
         proto = self._get_proto(kind, external_id)
         return None if proto is None else _from_lpg_record(proto, self.tenant)
+
+    def get_node(self, id: str) -> Record | None:
+        """Return the node with this ID, or None if it does not exist."""
+        return self.get("node", id)
+
+    def get_edge(self, id: str) -> Record | None:
+        """Return the edge with this ID, or None if it does not exist."""
+        return self.get("edge", id)
+
+    def get_many(self, kind: Kind, ids: Sequence[str]) -> list[Record | None]:
+        """Return records in input order, using None for IDs that do not exist."""
+        if kind not in ("node", "edge"):
+            raise ValueError(f"Unknown record kind: {kind}")
+        keys = [self._key(kind, id) for id in _string_sequence(ids)]
+        if not keys:
+            return []
+        response = self.lpg.GetRecords(
+            nidx_pb2.GetRecordsRequest(tenant_id=self.tenant, keys=keys),
+            timeout=RPC_TIMEOUT,
+        )
+        requested = {key.id for key in keys}
+        records: dict[str, Record] = {}
+        for proto in response.records:
+            record = _from_lpg_record(proto, self.tenant)
+            if record.kind != kind or record.id not in requested:
+                raise RuntimeError("NidxLPG returned a record outside the requested keys")
+            records[record.id] = record
+        return [records.get(key.id) for key in keys]
 
     def _to_proto(
         self,
@@ -644,7 +827,12 @@ class Graph:
         *,
         page_size: int,
         page_token: str,
+        where: FilterExpression | None = None,
+        label: str | None = None,
+        source: str | None = None,
+        target: str | None = None,
         incident_node: str | None = None,
+        edge_type: str | None = None,
     ) -> FindPage:
         if kind not in ("node", "edge"):
             raise ValueError(f"Unknown record kind: {kind}")
@@ -653,14 +841,26 @@ class Graph:
         if not isinstance(page_token, str):
             raise ValueError("page_token must be a string")
         request = nidx_pb2.FindRecordsRequest(
-            graph_id=self.shard_id,
+            tenant_id=self.tenant,
             kind=_lpg_kind(kind),
             filters=[predicate.to_proto() for predicate in filters],
             page_size=page_size,
             page_token=page_token,
         )
-        if incident_node is not None:
-            request.incident_node = incident_node
+        if label is not None:
+            _nonempty(label)
+            request.label = label
+        for name, value in (
+            ("source", source),
+            ("target", target),
+            ("incident_node", incident_node),
+            ("edge_type", edge_type),
+        ):
+            if value is not None:
+                _nonempty(value)
+                setattr(request, name, value)
+        if where is not None:
+            request.expression.CopyFrom(_to_filter_expression(where))
         response = self.lpg.FindRecords(request, timeout=RPC_TIMEOUT)
         return FindPage(
             [_from_lpg_record(record, self.tenant) for record in response.records],
@@ -673,20 +873,42 @@ class Graph:
         *filters: PropertyFilter,
         page_size: int = 100,
         page_token: str = "",
+        where: FilterExpression | None = None,
+        label: str | None = None,
+        source: str | None = None,
+        target: str | None = None,
+        incident_node: str | None = None,
+        edge_type: str | None = None,
     ) -> FindPage:
         """Return one resource-ID-ordered page, independent of max_records.
 
         Pass next_page_token with the same kind/filters to continue. An empty
         next_page_token marks the end. Pages are not a snapshot of concurrent writes.
         """
-        return self._find_page(kind, filters, page_size=page_size, page_token=page_token)
+        return self._find_page(
+            kind,
+            filters,
+            page_size=page_size,
+            page_token=page_token,
+            where=where,
+            label=label,
+            source=source,
+            target=target,
+            incident_node=incident_node,
+            edge_type=edge_type,
+        )
 
     def _find(
         self,
         kind: Kind,
         filters: Sequence[PropertyFilter] = (),
         *,
+        where: FilterExpression | None = None,
+        label: str | None = None,
+        source: str | None = None,
+        target: str | None = None,
         incident_node: str | None = None,
+        edge_type: str | None = None,
     ) -> list[Record]:
         token = ""
         seen_tokens: set[str] = set()
@@ -698,7 +920,12 @@ class Graph:
                 filters,
                 page_size=page_size,
                 page_token=token,
+                where=where,
+                label=label,
+                source=source,
+                target=target,
                 incident_node=incident_node,
+                edge_type=edge_type,
             )
             records.extend(page.records)
             if len(records) > self.max_records:
@@ -710,7 +937,17 @@ class Graph:
                 raise RuntimeError("NidxLPG repeated a pagination token")
             seen_tokens.add(token)
 
-    def find(self, kind: Kind, *filters: PropertyFilter) -> list[Record]:
+    def find(
+        self,
+        kind: Kind,
+        *filters: PropertyFilter,
+        where: FilterExpression | None = None,
+        label: str | None = None,
+        source: str | None = None,
+        target: str | None = None,
+        incident_node: str | None = None,
+        edge_type: str | None = None,
+    ) -> list[Record]:
         """Return matching nodes or edges sorted by ID, applying all filters.
 
         Raise RuntimeError if the result exceeds ``max_records``.
@@ -718,7 +955,115 @@ class Graph:
         """
         if kind not in ("node", "edge"):
             raise ValueError(f"Unknown record kind: {kind}")
-        return self._find(kind, filters)
+        return self._find(
+            kind,
+            filters,
+            where=where,
+            label=label,
+            source=source,
+            target=target,
+            incident_node=incident_node,
+            edge_type=edge_type,
+        )
+
+    def find_nodes(
+        self,
+        *filters: PropertyFilter,
+        where: FilterExpression | None = None,
+        label: str | None = None,
+    ) -> list[Record]:
+        """Return nodes matching the property filters and optional label."""
+        return self.find("node", *filters, where=where, label=label)
+
+    def find_edges(
+        self,
+        *filters: PropertyFilter,
+        where: FilterExpression | None = None,
+        source: str | None = None,
+        target: str | None = None,
+        incident_node: str | None = None,
+        edge_type: str | None = None,
+    ) -> list[Record]:
+        """Return edges matching property and endpoint/type filters."""
+        return self.find(
+            "edge",
+            *filters,
+            where=where,
+            source=source,
+            target=target,
+            incident_node=incident_node,
+            edge_type=edge_type,
+        )
+
+    def _iter_records(
+        self,
+        kind: Kind,
+        filters: Sequence[PropertyFilter],
+        *,
+        page_size: int,
+        where: FilterExpression | None = None,
+        label: str | None = None,
+        source: str | None = None,
+        target: str | None = None,
+        incident_node: str | None = None,
+        edge_type: str | None = None,
+    ) -> Iterator[Record]:
+        token = ""
+        seen_tokens: set[str] = set()
+        while True:
+            page = self._find_page(
+                kind,
+                filters,
+                page_size=page_size,
+                page_token=token,
+                where=where,
+                label=label,
+                source=source,
+                target=target,
+                incident_node=incident_node,
+                edge_type=edge_type,
+            )
+            yield from page.records
+            token = page.next_page_token
+            if not token:
+                return
+            if token in seen_tokens:
+                raise RuntimeError("NidxLPG repeated a pagination token")
+            seen_tokens.add(token)
+
+    def iter_nodes(
+        self,
+        *filters: PropertyFilter,
+        where: FilterExpression | None = None,
+        label: str | None = None,
+        page_size: int = 100,
+    ) -> Iterator[Record]:
+        """Iterate matching nodes using backend pagination."""
+        yield from self._iter_records(
+            "node", filters, where=where, label=label, page_size=page_size
+        )
+
+    def iter_edges(
+        self,
+        *filters: PropertyFilter,
+        where: FilterExpression | None = None,
+        source: str | None = None,
+        target: str | None = None,
+        incident_node: str | None = None,
+        edge_type: str | None = None,
+        page_size: int = 100,
+    ) -> Iterator[Record]:
+        """Iterate matching edges using backend pagination."""
+        yield from self._iter_records(
+            "edge",
+            filters,
+            where=where,
+            source=source,
+            target=target,
+            incident_node=incident_node,
+            edge_type=edge_type,
+            page_size=page_size,
+        )
 
     def topology(self, *filters: PropertyFilter) -> list[Record]:
         """Return edges sorted by ID, applying filters to edge properties."""
@@ -731,8 +1076,10 @@ class Graph:
         direction: Direction,
         edge_types: Sequence[str] = (),
         edge_filters: Sequence[PropertyFilter] = (),
+        edge_where: FilterExpression | None = None,
         neighbor_label: str | None = None,
         neighbor_filters: Sequence[PropertyFilter] = (),
+        neighbor_where: FilterExpression | None = None,
         candidate_limit: int = 1000,
         max_results: int = 1000,
     ) -> Expansion:
@@ -741,9 +1088,8 @@ class Graph:
         Optional filters restrict edges and neighbors. The result contains
         start-node, edge, and neighbor bindings and the examined edge count.
         """
-        response = self.lpg.Expand(
-            nidx_pb2.ExpandRequest(
-                graph_id=self.shard_id,
+        request = nidx_pb2.ExpandRequest(
+                tenant_id=self.tenant,
                 node_ids=_string_sequence(node_ids),
                 direction=_lpg_direction(direction),
                 edge_types=_string_sequence(edge_types),
@@ -752,9 +1098,12 @@ class Graph:
                 neighbor_filters=[predicate.to_proto() for predicate in neighbor_filters],
                 candidate_limit=candidate_limit,
                 max_results=max_results,
-            ),
-            timeout=RPC_TIMEOUT,
-        )
+            )
+        if edge_where is not None:
+            request.edge_expression.CopyFrom(_to_filter_expression(edge_where))
+        if neighbor_where is not None:
+            request.neighbor_expression.CopyFrom(_to_filter_expression(neighbor_where))
+        response = self.lpg.Expand(request, timeout=RPC_TIMEOUT)
         edges = [_from_lpg_record(record, self.tenant) for record in response.edges]
         neighbors = [_from_lpg_record(record, self.tenant) for record in response.neighbors]
         matches = []
@@ -778,8 +1127,10 @@ class Graph:
         direction: Direction,
         edge_types: Sequence[str] = (),
         edge_filters: Sequence[PropertyFilter] = (),
+        edge_where: FilterExpression | None = None,
         node_label: str | None = None,
         node_filters: Sequence[PropertyFilter] = (),
+        node_where: FilterExpression | None = None,
         node_filter_scope: NodeFilterScope = "all",
         max_hops: int = 6,
         max_visited_nodes: int = 1000,
@@ -798,9 +1149,8 @@ class Graph:
             scope = nidx_pb2.LPG_INTERMEDIATE_NODES
         else:
             raise ValueError(f"Unknown node filter scope: {node_filter_scope!r}")
-        response = self.lpg.ShortestPath(
-            nidx_pb2.ShortestPathRequest(
-                graph_id=self.shard_id,
+        request = nidx_pb2.ShortestPathRequest(
+                tenant_id=self.tenant,
                 source=source,
                 target=target,
                 direction=_lpg_direction(direction),
@@ -812,9 +1162,12 @@ class Graph:
                 max_hops=max_hops,
                 max_visited_nodes=max_visited_nodes,
                 max_examined_edges=max_examined_edges,
-            ),
-            timeout=RPC_TIMEOUT,
-        )
+            )
+        if edge_where is not None:
+            request.edge_expression.CopyFrom(_to_filter_expression(edge_where))
+        if node_where is not None:
+            request.node_expression.CopyFrom(_to_filter_expression(node_where))
+        response = self.lpg.ShortestPath(request, timeout=RPC_TIMEOUT)
         if not response.found:
             return None
         nodes = [_from_lpg_record(record, self.tenant) for record in response.nodes]
@@ -826,24 +1179,79 @@ class Graph:
     def search(
         self,
         *,
+        kind: Kind,
         text: str | None = None,
         vector: Sequence[float] | None = None,
-        kind: Kind | None = None,
-        text_property: str | None = None,
         filters: Sequence[PropertyFilter] = (),
+        where: FilterExpression | None = None,
         top_k: int = 10,
         rrf_k: int = 60,
         min_score_semantic: float = 0.0,
         min_score_keyword: float = 0.0,
     ) -> list[SearchHit]:
-        """Search text chunks using text, a vector, or both.
+        """Search all text properties of nodes or edges matching record filters."""
+        return self._search_chunks(
+            kind=kind,
+            text=text,
+            vector=vector,
+            text_property=None,
+            filters=filters,
+            where=where,
+            top_k=top_k,
+            rrf_k=rrf_k,
+            min_score_semantic=min_score_semantic,
+            min_score_keyword=min_score_keyword,
+        )
 
-        Hybrid search combines text and vector rankings with reciprocal rank
-        fusion. Optional kind, property, and record filters restrict results.
-        Minimum scores filter semantic and keyword candidates before fusion,
-        not the final reciprocal-rank score. Both default to zero.
-        Return up to top_k hits, independent of max_records and the total
-        matching chunks. Hybrid fusion uses bounded internal ranked windows.
+    def search_property(
+        self,
+        *,
+        kind: Kind,
+        text_property: str,
+        text: str | None = None,
+        vector: Sequence[float] | None = None,
+        filters: Sequence[PropertyFilter] = (),
+        where: FilterExpression | None = None,
+        top_k: int = 10,
+        rrf_k: int = 60,
+        min_score_semantic: float = 0.0,
+        min_score_keyword: float = 0.0,
+    ) -> list[SearchHit]:
+        """Search one named text property, optionally filtering its owning records."""
+        _validate_property_name(text_property)
+        if not text_property.strip():
+            raise ValueError("Search property must be nonempty")
+        return self._search_chunks(
+            kind=kind,
+            text=text,
+            vector=vector,
+            text_property=text_property,
+            filters=filters,
+            where=where,
+            top_k=top_k,
+            rrf_k=rrf_k,
+            min_score_semantic=min_score_semantic,
+            min_score_keyword=min_score_keyword,
+        )
+
+    def _search_chunks(
+        self,
+        *,
+        kind: Kind,
+        text: str | None,
+        vector: Sequence[float] | None,
+        text_property: str | None,
+        filters: Sequence[PropertyFilter],
+        where: FilterExpression | None,
+        top_k: int,
+        rrf_k: int,
+        min_score_semantic: float,
+        min_score_keyword: float,
+    ) -> list[SearchHit]:
+        """Apply modality thresholds before bounded RRF, then return up to top_k chunks.
+
+        Limits are independent of max_records. A hybrid chunk can qualify through
+        either modality; thresholds are not applied to the final fused score.
         """
         if (text is None or not text.strip()) and vector is None:
             raise ValueError("Provide nonempty text, an embedding, or both")
@@ -856,10 +1264,8 @@ class Graph:
                 raise ValueError("Query vector values must be finite numbers")
             if not any(value != 0 for value in vector):
                 raise ValueError("Zero vectors are not supported with cosine similarity")
-        if kind is not None and kind not in ("node", "edge"):
+        if kind not in ("node", "edge"):
             raise ValueError(f"Unknown record kind: {kind}")
-        if text_property is not None:
-            _validate_property_name(text_property)
         if type(top_k) is not int or not 1 <= top_k <= MAX_SEARCH_RESULTS:
             raise ValueError(f"top_k must be between 1 and {MAX_SEARCH_RESULTS}")
         if rrf_k < 1:
@@ -872,7 +1278,8 @@ class Graph:
                 raise ValueError(f"{name} must be a finite number")
 
         request = nidx_pb2.SearchChunksRequest(
-            graph_id=self.shard_id,
+            tenant_id=self.tenant,
+            kind=_lpg_kind(kind),
             vector=list(vector) if vector is not None else [],
             filters=[predicate.to_proto() for predicate in filters],
             top_k=top_k,
@@ -881,12 +1288,12 @@ class Graph:
             min_score_semantic=min_score_semantic,
             min_score_keyword=min_score_keyword,
         )
+        if where is not None:
+            request.expression.CopyFrom(_to_filter_expression(where))
         if text_property is not None:
             request.property = text_property
         if text is not None:
             request.text = text
-        if kind is not None:
-            request.kind = _lpg_kind(kind)
         response = self.lpg.SearchChunks(request, timeout=RPC_TIMEOUT)
         hits = []
         for hit in response.hits:
@@ -965,6 +1372,110 @@ class Graph:
         self._wait(lambda: self.get(kind, id) == record, f"text properties for {kind}/{id}")
         return record
 
+    def update_node(
+        self,
+        id: str,
+        *,
+        set: Mapping[str, PropertyValue] | None = None,
+        unset: Sequence[str] = (),
+    ) -> Record:
+        """Set complete node property values and/or remove named properties."""
+        return self._update_properties("node", id, set=set, unset=unset)
+
+    def update_edge(
+        self,
+        id: str,
+        *,
+        set: Mapping[str, PropertyValue] | None = None,
+        unset: Sequence[str] = (),
+    ) -> Record:
+        """Set complete edge property values and/or remove named properties."""
+        return self._update_properties("edge", id, set=set, unset=unset)
+
+    def _update_properties(
+        self,
+        kind: Kind,
+        id: str,
+        *,
+        set: Mapping[str, PropertyValue] | None,
+        unset: Sequence[str],
+    ) -> Record:
+        if set is not None and not isinstance(set, Mapping):
+            raise ValueError("set must map property names to complete values")
+        set_values = dict(set or {})
+        for name, value in set_values.items():
+            _validate_property_name(name)
+            _property_value(value)
+        unset_keys = _string_sequence(unset)
+        if len(set_values) + len(unset_keys) == 0:
+            raise ValueError("Provide properties to set or unset")
+        unset_key_set = frozenset(unset_keys)
+        if len(unset_key_set) != len(unset_keys):
+            raise ValueError("unset property names must be unique")
+        if set_values.keys() & unset_key_set:
+            raise ValueError("A property cannot be both set and unset")
+        update = nidx_pb2.LpgPropertyUpdate(key=self._key(kind, id), unset_keys=unset_keys)
+        for name, value in set_values.items():
+            update.set_values[name].CopyFrom(_to_lpg_property(value))
+        result = self._operation(nidx_pb2.LpgOperation(patch_properties=update))
+        if not result.HasField("record"):
+            raise RuntimeError("NidxLPG returned no record after a property patch")
+        record = _from_lpg_record(result.record, self.tenant)
+        self._wait(lambda: self.get(kind, id) == record, f"properties for {kind}/{id}")
+        return record
+
+    def write_batch(
+        self, operations: Sequence[nidx_pb2.LpgOperation]
+    ) -> list[nidx_pb2.LpgOperationResult]:
+        """Apply up to 1000 ordered mutations; this is acknowledged, not atomic."""
+        if isinstance(operations, (str, bytes)) or not 1 <= len(operations) <= 1000:
+            raise ValueError("operations must contain between 1 and 1000 mutations")
+        response = self.lpg.LPGOperation(
+            nidx_pb2.LpgOperationRequest(tenant_id=self.tenant, operations=operations),
+            timeout=RPC_TIMEOUT,
+        )
+        return self._check_batch_results(response, len(operations))
+
+    def bulk_load(
+        self,
+        records: Sequence[Record],
+        *,
+        endpoint_labels: Mapping[str, Sequence[str]] | None = None,
+        embeddings: Mapping[tuple[Kind, str], Mapping[str, Sequence[Sequence[float]]]] | None = None,
+    ) -> list[nidx_pb2.LpgOperationResult]:
+        """Bulk-upsert records with endpoint-label references, without atomicity."""
+        if isinstance(records, (str, bytes)) or not 1 <= len(records) <= 1000:
+            raise ValueError("records must contain between 1 and 1000 items")
+        record_keys = {(record.kind, record.id) for record in records}
+        if len(record_keys) != len(records):
+            raise ValueError("bulk-load records must have unique kind and ID pairs")
+        if embeddings is not None and not embeddings.keys() <= record_keys:
+            raise ValueError("Embeddings supplied for a record outside the bulk load")
+        request = nidx_pb2.BulkLoadRequest(
+            tenant_id=self.tenant,
+            records=[
+                self._to_proto(record, (embeddings or {}).get((record.kind, record.id)))
+                for record in records
+            ],
+        )
+        for node_id, labels in (endpoint_labels or {}).items():
+            _nonempty(node_id)
+            request.endpoint_labels[node_id].values.extend(_string_sequence(labels))
+        response = self.lpg.BulkLoad(request, timeout=RPC_TIMEOUT)
+        return self._check_batch_results(response, len(records))
+
+    @staticmethod
+    def _check_batch_results(
+        response: nidx_pb2.LpgOperationResponse,
+        expected_count: int,
+    ) -> list[nidx_pb2.LpgOperationResult]:
+        if len(response.results) != expected_count:
+            raise RuntimeError("NidxLPG returned an invalid batch operation result count")
+        results = list(response.results)
+        if any(result.status != nidx_pb2.LPG_OPERATION_STATUS_APPLIED for result in results):
+            raise BatchOperationError(results)
+        return results
+
     def delete_edge(self, id: str) -> None:
         """Delete an edge by ID; deleting a missing edge is a no-op."""
         self._delete("edge", id)
@@ -977,9 +1488,13 @@ class Graph:
         record = self.get("node", id)
         if record is None:
             return
-        incident_edges = self._find("edge", incident_node=id)
-        if incident_edges:
-            raise ValueError("Node has incident edges; delete them first")
+
+        def no_incident_edges() -> bool:
+            if self._find("edge", incident_node=id):
+                raise ValueError("Node has incident edges; delete them first")
+            return True
+
+        self._wait(no_incident_edges, f"incident edges for node/{id}")
         self._operation(nidx_pb2.LpgOperation(delete_node=nidx_pb2.LpgNodeDeletion(id=id)))
         self._wait(lambda: self.get("node", id) is None, f"deletion node/{id}")
 
@@ -990,9 +1505,17 @@ class Graph:
     @staticmethod
     def _wait(check: Callable[[], bool], description: str, timeout: float = 15) -> None:
         deadline = time.monotonic() + timeout
+        last_error: grpc.RpcError | None = None
         while True:
-            if check():
-                return
+            try:
+                if check():
+                    return
+            except grpc.RpcError as error:
+                if error.code() != grpc.StatusCode.UNAVAILABLE:
+                    raise
+                last_error = error
             if time.monotonic() >= deadline:
-                raise TimeoutError(f"Timed out waiting for NidxLPG visibility: {description}")
+                raise TimeoutError(
+                    f"Timed out waiting for NidxLPG visibility: {description}"
+                ) from last_error
             time.sleep(0.05)

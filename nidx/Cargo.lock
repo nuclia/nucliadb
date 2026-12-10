@@ -2642,6 +2642,7 @@ dependencies = [
  "tantivy-fst",
  "tempfile",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

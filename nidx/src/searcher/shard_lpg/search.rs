@@ -7,54 +7,120 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use nidx_json::{JsonSearcher, search::JsonSearchRequest};
+use nidx_paragraph::ParagraphSearcher;
 use nidx_protos::prost::*;
 use nidx_protos::{
-    ExtractedTextsRequest, ExtractedTextsResponse, FilterExpression, LpgChunkHit, SearchChunksRequest,
-    SearchChunksResponse, SearchRequest, SearchResponse, extracted_texts_request, filter_expression,
+    ExtractedTextsRequest, ExtractedTextsResponse, LpgChunkHit, SearchChunksRequest, SearchChunksResponse,
+    extracted_texts_request,
 };
+use nidx_types::prefilter::{FieldId, PrefilterResult};
+use nidx_types::query_language::BooleanExpression;
+use nidx_vector::{VectorSearchRequest, VectorSearcher};
 use tonic::Status;
+use tracing::Span;
 use uuid::Uuid;
 
 use crate::errors::{NidxError, NidxResult};
 use crate::lpg::{
-    FIELD, MAX_SEARCH_RESULTS, decode_record, filter_expression as record_filter, matches_properties, property_path,
-    resource_id, validate_search,
+    FIELD, MAX_SEARCH_RESULTS, chunk_label, decode_record, matches_filter_expression, matches_properties,
+    property_path, record_filter_expression, resource_id, validate_key, validate_search,
 };
-use crate::searcher::{shard_search, shard_text};
+use crate::searcher::shard_text;
 
-use super::IndexCache;
+use super::{IndexCache, proto_to_json_filter};
 
-fn index_request(req: &SearchChunksRequest) -> Result<SearchRequest, Status> {
-    validate_search(req)?;
+fn candidate_window(req: &SearchChunksRequest) -> u32 {
     // RRF needs a deeper window than the final result set; filling it is normal.
-    let window = if req.text.is_some() && !req.vector.is_empty() {
+    if req.text.is_some() && !req.vector.is_empty() {
         req.top_k.saturating_mul(10).clamp(100, MAX_SEARCH_RESULTS)
     } else {
         req.top_k
+    }
+}
+
+fn index_search(
+    req: &SearchChunksRequest,
+    filter: Option<&JsonSearchRequest>,
+    json: Option<&JsonSearcher>,
+    paragraphs: Option<&ParagraphSearcher>,
+    vectors: Option<&VectorSearcher>,
+) -> NidxResult<Vec<ChunkCandidate>> {
+    // Kind and property are indexed as a chunk label; the (expensive) resource
+    // UUID join is only needed for property-value filters.
+    let ids = match filter {
+        Some(filter) => {
+            let ids = json.unwrap().search(filter)?;
+            if ids.is_empty() {
+                return Ok(vec![]);
+            }
+            Some(ids)
+        }
+        None => None,
     };
-    Ok(SearchRequest {
-        shard_ids: vec![req.graph_id.clone()],
-        body: req.text.clone().unwrap_or_default(),
-        paragraph: req.text.is_some(),
-        vector: req.vector.clone(),
-        vectorset: req.vectorset.clone(),
-        min_score_semantic: req.min_score_semantic,
-        min_score_bm25: req.min_score_keyword,
-        result_per_page: window as i32,
-        with_duplicates: true,
-        json_filter: if req.kind.is_some() || !req.filters.is_empty() {
-            Some(record_filter(req.kind.unwrap_or_default(), &req.filters)?)
-        } else {
-            None
-        },
-        field_filter: req.property.as_ref().map(|property| FilterExpression {
-            expr: Some(filter_expression::Expr::Field(filter_expression::FieldFilter {
-                field_type: "t".into(),
-                field_id: Some(property_path(property)),
-            })),
-        }),
-        ..Default::default()
-    })
+    let label = chunk_label(req.kind.unwrap(), req.property.as_deref());
+    let window = candidate_window(req);
+    let mut text_hits = None;
+    let mut vector_hits = None;
+    std::thread::scope(|scope| {
+        if let Some(text) = &req.text {
+            let span = Span::current();
+            let result = &mut text_hits;
+            let ids = ids.as_ref();
+            let label = &label;
+            scope.spawn(move || {
+                *result = Some(span.in_scope(|| {
+                    paragraphs
+                        .unwrap()
+                        .lpg_search(text, label, ids, window as usize, req.min_score_keyword)
+                }));
+            });
+        }
+        if !req.vector.is_empty() {
+            let span = Span::current();
+            let result = &mut vector_hits;
+            let ids = ids.as_ref();
+            let label = &label;
+            scope.spawn(move || {
+                *result = Some(span.in_scope(|| {
+                    let prefilter = match ids {
+                        Some(ids) => PrefilterResult::Some(
+                            ids.iter()
+                                .map(|id| FieldId {
+                                    resource_id: *id,
+                                    field_id: None,
+                                })
+                                .collect(),
+                        ),
+                        None => PrefilterResult::All,
+                    };
+                    vectors.unwrap().search(
+                        &VectorSearchRequest {
+                            vector: req.vector.clone(),
+                            vector_set: req.vectorset.clone(),
+                            result_per_page: window as i32,
+                            with_duplicates: true,
+                            min_score: req.min_score_semantic,
+                            filtering_formula: Some(BooleanExpression::Literal(label.clone())),
+                            ..Default::default()
+                        },
+                        &prefilter,
+                    )
+                }));
+            });
+        }
+    });
+    let vector_ids = vector_hits
+        .transpose()?
+        .into_iter()
+        .flat_map(|response| response.documents)
+        .map(|hit| {
+            hit.doc_id
+                .map(|id| id.id)
+                .ok_or_else(|| NidxError::GrpcError(Status::data_loss("missing vector ID")))
+        })
+        .collect::<NidxResult<Vec<_>>>()?;
+    ranked_candidates(req, text_hits.transpose()?.unwrap_or_default(), vector_ids).map_err(NidxError::GrpcError)
 }
 
 #[derive(Debug, Default)]
@@ -100,30 +166,22 @@ fn chunk_candidate(id: &str) -> Result<ChunkCandidate, Status> {
     })
 }
 
-fn ranked_candidates(req: &SearchChunksRequest, response: SearchResponse) -> Result<Vec<ChunkCandidate>, Status> {
+fn ranked_candidates(
+    req: &SearchChunksRequest,
+    text_ids: Vec<String>,
+    vector_ids: Vec<String>,
+) -> Result<Vec<ChunkCandidate>, Status> {
     let mut candidates: HashMap<String, ChunkCandidate> = HashMap::new();
-    if let Some(paragraphs) = response.paragraph {
-        let mut rank = 0;
-        for hit in paragraphs.results {
-            let field = hit.field.trim_matches('/');
-            if !field.starts_with("t/p_") {
-                continue;
-            }
-            rank += 1;
-            let id = format!("{}/{field}/{}-{}", hit.uuid, hit.start, hit.end);
-            let mut candidate = chunk_candidate(&id)?;
-            candidate.text_rank = Some(rank);
-            candidates.insert(id, candidate);
-        }
+    for (index, id) in text_ids.into_iter().enumerate() {
+        let mut candidate = chunk_candidate(&id)?;
+        candidate.text_rank = Some(index as u32 + 1);
+        candidates.insert(id, candidate);
     }
-    if let Some(vectors) = response.vector {
-        for (index, hit) in vectors.documents.into_iter().enumerate() {
-            let id = hit.doc_id.ok_or_else(|| Status::data_loss("missing vector ID"))?.id;
-            candidates
-                .entry(id.clone())
-                .or_insert(chunk_candidate(&id)?)
-                .vector_rank = Some(index as u32 + 1);
-        }
+    for (index, id) in vector_ids.into_iter().enumerate() {
+        candidates
+            .entry(id.clone())
+            .or_insert(chunk_candidate(&id)?)
+            .vector_rank = Some(index as u32 + 1);
     }
     let mut candidates: Vec<_> = candidates.into_values().collect();
     candidates.sort_by(|a, b| {
@@ -153,6 +211,7 @@ fn hydration_request(graph: &str, candidates: &[ChunkCandidate]) -> ExtractedTex
 }
 
 fn hydrated_response(
+    shard_id: &str,
     req: &SearchChunksRequest,
     candidates: Vec<ChunkCandidate>,
     texts: ExtractedTextsResponse,
@@ -172,12 +231,19 @@ fn hydrated_response(
                 .key
                 .as_ref()
                 .ok_or_else(|| Status::data_loss("record key missing"))?;
-            if resource_id(&req.graph_id, key).map_err(|_| Status::data_loss("invalid record key"))? != candidate.rid
-                || req.kind.is_some_and(|kind| key.kind != kind)
+            validate_key(key).map_err(|_| Status::data_loss("invalid record key"))?;
+            if req.kind.is_some_and(|kind| key.kind != kind)
+                || resource_id(shard_id, key).map_err(|_| Status::data_loss("invalid record key"))? != candidate.rid
             {
                 return Err(Status::data_loss("search candidate identity mismatch"));
             }
-            if !matches_properties(&record, &req.filters)? {
+            let expression_matches = req
+                .expression
+                .as_ref()
+                .map(|expression| matches_filter_expression(&record, expression))
+                .transpose()?
+                .unwrap_or(true);
+            if !matches_properties(&record, &req.filters)? || !expression_matches {
                 return Err(Status::unavailable("search candidate changed during search"));
             }
             records.insert(candidate.rid.clone(), record);
@@ -223,35 +289,82 @@ fn hydrated_response(
 
 pub(in crate::searcher) async fn search_chunks(
     index_cache: Arc<IndexCache>,
-    mut req: SearchChunksRequest,
+    shard: Uuid,
+    req: SearchChunksRequest,
 ) -> NidxResult<SearchChunksResponse> {
-    let shard = Uuid::parse_str(&req.graph_id)?;
-    req.graph_id = shard.to_string();
-    let request = index_request(&req).map_err(NidxError::GrpcError)?;
-    let mut responses = shard_search::search(Arc::clone(&index_cache), request, vec![shard]).await?;
-    let response = responses
-        .pop()
-        .ok_or_else(|| NidxError::GrpcError(Status::unavailable("missing shard search")))?;
-    let candidates = ranked_candidates(&req, response).map_err(NidxError::GrpcError)?;
+    validate_search(&req).map_err(NidxError::GrpcError)?;
+    let filter = if req.filters.is_empty() && req.expression.is_none() {
+        None
+    } else {
+        Some(JsonSearchRequest {
+            filter: proto_to_json_filter(
+                &record_filter_expression(req.kind.unwrap(), &req.filters, req.expression.as_ref())
+                    .map_err(NidxError::GrpcError)?,
+            )?,
+        })
+    };
+    let indexes = index_cache.get_shard_indexes(&shard).await.ok_or(NidxError::NotFound)?;
+    let json = if filter.is_some() {
+        Some(
+            index_cache
+                .get(&indexes.json_index().ok_or(NidxError::NotFound)?)
+                .await?,
+        )
+    } else {
+        None
+    };
+    let paragraphs = if req.text.is_some() {
+        Some(
+            index_cache
+                .get(&indexes.paragraph_index().ok_or(NidxError::NotFound)?)
+                .await?,
+        )
+    } else {
+        None
+    };
+    let vectors = if !req.vector.is_empty() {
+        if req.vectorset.is_empty() {
+            return Err(NidxError::invalid("Vectorset is required"));
+        }
+        Some(
+            index_cache
+                .get(&indexes.vector_index(&req.vectorset).ok_or(NidxError::NotFound)?)
+                .await?,
+        )
+    } else {
+        None
+    };
+    let query = req.clone();
+    let span = Span::current();
+    let candidates = tokio::task::spawn_blocking(move || {
+        span.in_scope(|| {
+            index_search(
+                &query,
+                filter.as_ref(),
+                json.as_ref().map(|index| index.as_ref().into()),
+                paragraphs.as_ref().map(|index| index.as_ref().into()),
+                vectors.as_ref().map(|index| index.as_ref().into()),
+            )
+        })
+    })
+    .await??;
     if candidates.is_empty() {
         return Ok(SearchChunksResponse::default());
     }
-    let texts = shard_text::extracted_texts(index_cache, hydration_request(&req.graph_id, &candidates)).await?;
-    hydrated_response(&req, candidates, texts).map_err(NidxError::GrpcError)
+    let texts = shard_text::extracted_texts(index_cache, hydration_request(&shard.to_string(), &candidates)).await?;
+    hydrated_response(&shard.to_string(), &req, candidates, texts).map_err(NidxError::GrpcError)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use base64::{Engine, engine::general_purpose::STANDARD};
-    use nidx_protos::{
-        DocumentScored, DocumentVectorIdentifier, LpgRecord, LpgRecordKey, LpgRecordKind, LpgTextProperty,
-        ParagraphResult, ParagraphSearchResponse, VectorSearchResponse,
-    };
+    use nidx_protos::{LpgRecord, LpgRecordKey, LpgRecordKind, LpgTextProperty};
 
     fn fixture() -> (SearchChunksRequest, Vec<LpgRecord>, Vec<String>) {
         let req = SearchChunksRequest {
-            graph_id: Uuid::new_v4().to_string(),
+            tenant_id: Uuid::new_v4().to_string(),
+            kind: Some(LpgRecordKind::LpgNode as i32),
             text: Some("apple".into()),
             vector: vec![1.0, 0.0, 0.0],
             property: Some("description".into()),
@@ -281,44 +394,12 @@ mod tests {
             .map(|record| {
                 format!(
                     "{}/t/{}/0-5",
-                    resource_id(&req.graph_id, record.key.as_ref().unwrap()).unwrap(),
+                    resource_id(&req.tenant_id, record.key.as_ref().unwrap()).unwrap(),
                     property_path("description")
                 )
             })
             .collect();
         (req, records, ids)
-    }
-
-    fn response(text: &[String], vector: &[String]) -> SearchResponse {
-        SearchResponse {
-            paragraph: Some(ParagraphSearchResponse {
-                next_page: true,
-                results: text
-                    .iter()
-                    .map(|id| {
-                        let candidate = chunk_candidate(id).unwrap();
-                        ParagraphResult {
-                            uuid: candidate.rid,
-                            field: candidate.field,
-                            start: 0,
-                            end: 5,
-                            ..Default::default()
-                        }
-                    })
-                    .collect(),
-                ..Default::default()
-            }),
-            vector: Some(VectorSearchResponse {
-                documents: vector
-                    .iter()
-                    .map(|id| DocumentScored {
-                        doc_id: Some(DocumentVectorIdentifier { id: id.clone() }),
-                        ..Default::default()
-                    })
-                    .collect(),
-            }),
-            ..Default::default()
-        }
     }
 
     #[test]
@@ -327,71 +408,68 @@ mod tests {
         // "c" wins fusion despite not leading either modality.
         let ranked = ranked_candidates(
             &req,
-            response(&[ids[0].clone(), ids[2].clone()], &[ids[1].clone(), ids[2].clone()]),
+            vec![ids[0].clone(), ids[2].clone()],
+            vec![ids[1].clone(), ids[2].clone()],
         )
         .unwrap();
         assert_eq!(ranked.len(), 1);
         assert_eq!(ranked[0].text_rank, Some(2));
         assert_eq!(ranked[0].vector_rank, Some(2));
-        let hydration = hydration_request(&req.graph_id, &ranked);
+        let hydration = hydration_request(&req.tenant_id, &ranked);
         assert_eq!(hydration.field_ids.len(), 1);
-        let rid = resource_id(&req.graph_id, records[2].key.as_ref().unwrap()).unwrap();
+        let rid = chunk_candidate(&ids[2]).unwrap().rid;
         assert_eq!(hydration.field_ids[0].rid, rid);
         let texts = ExtractedTextsResponse {
             fields: HashMap::from([(format!("{rid}/{FIELD}"), STANDARD.encode(records[2].encode_to_vec()))]),
             ..Default::default()
         };
-        let result = hydrated_response(&req, ranked, texts).unwrap();
+        let result = hydrated_response(&req.tenant_id, &req, ranked, texts).unwrap();
         assert_eq!(result.hits[0].record.as_ref().unwrap().key.as_ref().unwrap().id, "c");
         assert_eq!(result.hits[0].score, 2.0 / 62.0);
         req.vector.clear();
-        let ranked = ranked_candidates(&req, response(&ids, &[])).unwrap();
+        let ranked = ranked_candidates(&req, ids.clone(), vec![]).unwrap();
         assert_eq!(ranked[0].id, ids[0]);
         req.text = None;
         req.vector = vec![1.0, 0.0, 0.0];
         let vector_ids: Vec<_> = (1..=1001)
             .map(|index| format!("{}/t/p_64657363/0-5", Uuid::from_u128(index).simple()))
             .collect();
-        let ranked = ranked_candidates(&req, response(&[], &vector_ids)).unwrap();
+        let ranked = ranked_candidates(&req, vec![], vector_ids.clone()).unwrap();
         assert_eq!(ranked[0].id, vector_ids[0]);
     }
 
     #[test]
-    fn native_requests_preserve_filters_scores_and_use_top_k_or_hybrid_windows() {
+    fn search_requires_kind_and_rejects_empty_properties() {
         let (mut req, _, _) = fixture();
-        req.min_score_semantic = 0.7;
-        req.min_score_keyword = 2.0;
-        req.kind = Some(LpgRecordKind::LpgNode as i32);
-        let search = index_request(&req).unwrap();
-        assert_eq!(search.result_per_page, 100);
-        assert_eq!(search.min_score_semantic, 0.7);
-        assert_eq!(search.min_score_bm25, 2.0);
-        assert!(search.json_filter.is_some());
-        assert!(search.field_filter.is_some());
-        req.vector.clear();
-        assert_eq!(index_request(&req).unwrap().result_per_page, 1);
-        req.vector = vec![1.0];
-        req.text = None;
-        assert_eq!(index_request(&req).unwrap().result_per_page, 1);
+        for kind in [None, Some(0), Some(99)] {
+            req.kind = kind;
+            assert_eq!(validate_search(&req).unwrap_err().code(), tonic::Code::InvalidArgument);
+        }
+        for kind in [LpgRecordKind::LpgNode, LpgRecordKind::LpgEdge] {
+            req.kind = Some(kind as i32);
+            assert!(validate_search(&req).is_ok());
+        }
+        req.property = Some(" ".into());
+        assert_eq!(validate_search(&req).unwrap_err().code(), tonic::Code::InvalidArgument);
     }
 
     #[test]
     fn final_payload_limits_and_stale_records_still_fail_explicitly() {
         let (req, mut records, ids) = fixture();
-        let candidates = || ranked_candidates(&req, response(&ids[..1], &[])).unwrap();
+        let candidates = || ranked_candidates(&req, ids[..1].to_vec(), vec![]).unwrap();
         assert_eq!(
-            hydrated_response(&req, candidates(), ExtractedTextsResponse::default())
+            hydrated_response(&req.tenant_id, &req, candidates(), ExtractedTextsResponse::default())
                 .unwrap_err()
                 .code(),
             tonic::Code::Unavailable
         );
         records[0].revision = "x".repeat(3 * 1024 * 1024);
-        let rid = resource_id(&req.graph_id, records[0].key.as_ref().unwrap()).unwrap();
+        let rid = chunk_candidate(&ids[0]).unwrap().rid;
         let texts = ExtractedTextsResponse {
             fields: HashMap::from([(format!("{rid}/{FIELD}"), STANDARD.encode(records[0].encode_to_vec()))]),
             ..Default::default()
         };
-        let error = hydrated_response(&req, candidates(), texts).unwrap_err();
+        let error = hydrated_response(&req.tenant_id, &req, candidates(), texts).unwrap_err();
         assert_eq!(error.code(), tonic::Code::ResourceExhausted);
         assert!(error.message().contains("response byte limit"));
         assert!(chunk_candidate("123/a/lpg/2-6").is_err());

@@ -19,15 +19,14 @@
 #
 import argparse
 import json
-from uuid import uuid4
 import time
+from uuid import uuid4
+
 from nidx_protos import nidx_pb2
 
 from .cypher import Cypher
 from .cypher import Path as CypherPath
-from .storage import NidxClient, PropertyFilter, SearchHit
-from .storage import Graph as LPGraph
-
+from .storage import LPGraph, NidxClient, PropertyFilter, SearchHit, Taxonomy
 
 
 def cypher_value(value: object) -> object:
@@ -76,8 +75,19 @@ def main() -> None:
                 focus, vector = "engineering leadership and management", [0.0, 0.0, 1.0]
             graph.upsert_node(
                 id,
-                ["Person"],
-                {"name": name, "role": role, "team": team, "active": True},
+                labels=["Person"],
+                properties={
+                    "name": name,
+                    "role": role,
+                    "team": team,
+                    "active": True,
+                    "discipline": Taxonomy(
+                        [
+                            f"/engineering/{team}/{role.replace(' ', '-')}",
+                            f"/teams/{team}",
+                        ]
+                    ),
+                },
                 text_chunks={"focus": [focus]},
                 embeddings={"focus": [vector]},
             )
@@ -94,13 +104,20 @@ def main() -> None:
             embeddings={"focus": [[1.0, 0.0, 0.0]]},
         )
         engineers = graph.find("node", PropertyFilter("role", "eq", value="AI engineer"))
+        taxonomy_filter = PropertyFilter("discipline", "in", value="/engineering/nucliadb")
+        taxonomy_people = graph.find("node", taxonomy_filter)
         team_filter = [
-            PropertyFilter("team", "eq", value="nucliadb"),
+            taxonomy_filter,
             PropertyFilter("active", "eq", value=True),
         ]
-        text_hits = graph.search(text="graph search", text_property="focus", filters=team_filter)
-        vector_hits = graph.search(vector=[1.0, 0.0, 0.0], text_property="focus", filters=team_filter)
-        hybrid_hits = graph.search(
+        text_hits = graph.search_property(
+            kind="node", text="graph search", text_property="focus", filters=team_filter
+        )
+        vector_hits = graph.search_property(
+            kind="node", vector=[1.0, 0.0, 0.0], text_property="focus", filters=team_filter
+        )
+        hybrid_hits = graph.search_property(
+            kind="node",
             text="graph search",
             vector=[1.0, 0.0, 0.0],
             text_property="focus",
@@ -111,7 +128,7 @@ def main() -> None:
         if path is None:
             raise RuntimeError("Expected a reporting path from Ferran to Matthieu Jonglez")
 
-        cypher = Cypher(nidx.lpg_client, graph.shard_id, timeout=30)
+        cypher = Cypher(nidx.lpg_client, graph.tenant, timeout=30)
         queries: dict[str, tuple[str, dict[str, object]]] = {
             "lookup": (
                 "MATCH (p:Person {name: $name}) RETURN p",
@@ -181,6 +198,11 @@ def main() -> None:
                 for hit in results
             ]
 
+        def taxonomy_json(value: object) -> list[str]:
+            if isinstance(value, Taxonomy):
+                return list(value.paths)
+            raise TypeError(f"Cannot serialize {type(value).__name__}")
+
         print(
             json.dumps(
                 {
@@ -189,7 +211,7 @@ def main() -> None:
                         "demonstrate search mechanics, not semantic relevance. "
                         "People and query results describe the graph before deletion."
                     ),
-                    "graph": {"tenant": graph.tenant, "shard_id": graph.shard_id},
+                    "graph": {"tenant": graph.tenant},
                     "people": [
                         dict(id=id, name=name, role=role, team=team) for id, name, role, team in people
                     ],
@@ -201,8 +223,16 @@ def main() -> None:
                         "filter": "role = AI engineer",
                         "people": [r.properties for r in engineers],
                     },
+                    "taxonomy": {
+                        "filter": "discipline in /engineering/nucliadb",
+                        "people": [record.properties["name"] for record in taxonomy_people],
+                        "paths": {
+                            record.id: taxonomy_json(record.properties["discipline"])
+                            for record in taxonomy_people
+                        },
+                    },
                     "search": {
-                        "filter": "team = nucliadb AND active = true",
+                        "filter": "discipline in /engineering/nucliadb AND active = true",
                         "text_query": "graph search",
                         "vector_query": [1.0, 0.0, 0.0],
                         "text": hits(text_hits),
@@ -235,6 +265,7 @@ def main() -> None:
                 },
                 indent=2,
                 ensure_ascii=False,
+                default=taxonomy_json,
             )
         )
     finally:
@@ -243,3 +274,12 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+# id is random number generated by the database
+alice_id = lpg.create_node(labels=["person"], properties={"name": "Alice", "age": 30})
+bob_id = lpg.create_node(labels=["person"], properties={"name": "Bob", "age": 30})
+assert alice_id != bob_id
+
+# Raise conflict if slug already exists
+joan = lpg.create_node(labels=["person"], properties={"name": "Joan", "age": 25})

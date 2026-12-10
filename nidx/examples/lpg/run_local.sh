@@ -16,3 +16,4 @@ export LPG__INDEXER_ADDRESS=http://127.0.0.1:10002
 export LPG__SEARCHER_ADDRESS=http://127.0.0.1:10001
 
 exec cargo run --release --manifest-path nidx/Cargo.toml --bin nidx -- indexer searcher api scheduler worker
+#exec cargo run --release --manifest-path nidx/Cargo.toml --bin nidx -- searcher api

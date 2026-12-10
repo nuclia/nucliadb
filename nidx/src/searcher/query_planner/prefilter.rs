@@ -203,6 +203,11 @@ pub(crate) fn proto_to_json_filter(expr: &nidx_protos::JsonFilterExpression) -> 
             Ok(JsonFilterExpression::Or(operands))
         }
         JsonExpr::BoolNot(inner) => Ok(JsonFilterExpression::Not(Box::new(proto_to_json_filter(inner)?))),
+        JsonExpr::Facet(value) => {
+            let facet = nidx_json::Facet::from_text(value)
+                .map_err(|error| NidxError::InvalidRequest(format!("Invalid JSON facet: {error}")))?;
+            Ok(JsonFilterExpression::Facet(facet))
+        }
         JsonExpr::Path(path_filter) => {
             let predicate = match path_filter
                 .predicate
@@ -214,17 +219,23 @@ pub(crate) fn proto_to_json_filter(expr: &nidx_protos::JsonFilterExpression) -> 
                 Predicate::IntRange(r) => JsonPredicate::IntRange {
                     lower: r.lower,
                     upper: r.upper,
+                    lower_inclusive: r.lower_inclusive.unwrap_or(true),
+                    upper_inclusive: r.upper_inclusive.unwrap_or(true),
                 },
                 Predicate::Float(f) => JsonPredicate::Float(*f),
                 Predicate::FloatRange(r) => JsonPredicate::FloatRange {
                     lower: r.lower,
                     upper: r.upper,
+                    lower_inclusive: r.lower_inclusive.unwrap_or(true),
+                    upper_inclusive: r.upper_inclusive.unwrap_or(true),
                 },
                 Predicate::Boolean(b) => JsonPredicate::Boolean(*b),
                 Predicate::Date(ts) => JsonPredicate::Date(json_datetime(ts)?),
                 Predicate::DateRange(r) => JsonPredicate::DateRange {
                     lower: r.lower.as_ref().map(json_datetime).transpose()?,
                     upper: r.upper.as_ref().map(json_datetime).transpose()?,
+                    lower_inclusive: r.lower_inclusive.unwrap_or(true),
+                    upper_inclusive: r.upper_inclusive.unwrap_or(true),
                 },
             };
             Ok(JsonFilterExpression::Path(JsonPathFilter {

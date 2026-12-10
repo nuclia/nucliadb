@@ -5,7 +5,7 @@
 
 Run after loading and search visibility have settled:
 
-    .venv/bin/python -m nidx.examples.lpg.benchmark --graph-id GRAPH_ID --tenant TENANT_ID
+    .venv/bin/python -m nidx.examples.lpg.benchmark --tenant TENANT_ID
 
 Run one case at a time with --case python/get, or select multiple cases with
 --case python/get python/expand. Without --case, all cases run.
@@ -15,6 +15,9 @@ precedence over prefixes; overlapping selections run each case only once.
 The default five samples are only a rough indication; increase --iterations
 for more meaningful percentiles. Search cases reuse sampled property chunks
 and their stored embeddings, using distinct nodes for warmups and measurements.
+The original search cases target one property; search-generic-* cases search
+all text properties of nodes using the same sampled queries.
+The search-edge-* cases evaluate the same modes on sampled STOCKED_AT edges.
 Cypher matches names, which need not be unique. Its limits are
 1,000 fetched records, 50 RPCs and 1,000 result rows, with a 15s per-RPC
 timeout. A query LIMIT may stop early; errors are reported separately.
@@ -35,7 +38,7 @@ from dataclasses import dataclass
 import grpc
 
 from nidx.examples.lpg.cypher import Cypher, QueryLimitExceeded
-from nidx.examples.lpg.storage import Graph, NidxClient, PropertyFilter, Record
+from nidx.examples.lpg.storage import Kind, LPGraph, NidxClient, PropertyFilter, Record
 
 CASE_NAMES = (
     "python/get",
@@ -50,6 +53,18 @@ CASE_NAMES = (
     "python/search-vector",
     "python/search-vector-exact",
     "python/search-hybrid",
+    "python/search-generic-text",
+    "python/search-generic-vector",
+    "python/search-generic-vector-exact",
+    "python/search-generic-hybrid",
+    "python/search-edge-text",
+    "python/search-edge-vector",
+    "python/search-edge-vector-exact",
+    "python/search-edge-hybrid",
+    "python/search-edge-generic-text",
+    "python/search-edge-generic-vector",
+    "python/search-edge-generic-vector-exact",
+    "python/search-edge-generic-hybrid",
     "cypher/lookup",
     "cypher/neighborhood",
     "cypher/traversal",
@@ -63,11 +78,12 @@ CASE_NAMES = (
 
 @dataclass(frozen=True)
 class SearchChunk:
-    node_id: str
+    record_id: str
     property: str
     chunk_index: int
     text: str
     vector: list[float] | None
+    kind: Kind = "node"
 
 
 @dataclass(frozen=True)
@@ -77,6 +93,7 @@ class Sample:
     client: Record
     adjacent_warehouse: Record
     search_chunk: SearchChunk | None = None
+    edge_search_chunk: SearchChunk | None = None
 
 
 @dataclass(frozen=True)
@@ -101,15 +118,15 @@ def name(record: Record) -> str:
 
 
 def sample_chunk(
-    graph: Graph, nodes: Sequence[Record], rng: random.Random, *, require_vector: bool
+    graph: LPGraph, records: Sequence[Record], rng: random.Random, *, require_vector: bool
 ) -> SearchChunk:
-    candidates = list(nodes)
+    candidates = list(records)
     rng.shuffle(candidates)
-    for node in candidates:
+    for record in candidates:
         # Record omits embeddings; fetch the canonical protobuf outside query timings.
-        proto = graph._get_proto("node", node.id)
+        proto = graph._get_proto(record.kind, record.id)
         if proto is None:
-            raise RuntimeError(f"Sampled node {node.id} is no longer visible")
+            raise RuntimeError(f"Sampled {record.kind} {record.id} is no longer visible")
         chunks = [
             (key, index, text, list(prop.embeddings[index].values) if prop.embeddings else None)
             for key, prop in sorted(proto.text_properties.items())
@@ -118,18 +135,20 @@ def sample_chunk(
         ]
         if chunks:
             key, index, text, vector = rng.choice(chunks)
-            return SearchChunk(node.id, key, index, text, vector)
+            return SearchChunk(record.id, key, index, text, vector, kind=record.kind)
     required = "stored embeddings" if require_vector else "text chunks"
-    raise RuntimeError(f"Sampled nodes have no {required}; load a dataset with {required}")
+    raise RuntimeError(f"Sampled records have no {required}; load a dataset with {required}")
 
 
 def sample_graph(
-    graph: Graph,
+    graph: LPGraph,
     count: int,
     rng: random.Random,
     *,
     sample_search: bool = False,
     sample_vectors: bool = False,
+    sample_edge_search: bool = False,
+    sample_edge_vectors: bool = False,
 ) -> list[Sample]:
     """Sample known ID ranges of the 500k-node synthetic dataset, outside timings."""
     samples = []
@@ -161,11 +180,21 @@ def sample_graph(
             if sample_search or sample_vectors
             else None
         )
-        samples.append(Sample(product, warehouse, client, neighbor, search_chunk))
+        edge_search_chunk = (
+            sample_chunk(
+                graph,
+                [match.edge for match in expansion.matches],
+                rng,
+                require_vector=sample_edge_vectors,
+            )
+            if sample_edge_search or sample_edge_vectors
+            else None
+        )
+        samples.append(Sample(product, warehouse, client, neighbor, search_chunk, edge_search_chunk))
     return samples
 
 
-def cases(graph: Graph, cypher: Cypher) -> list[Case]:
+def cases(graph: LPGraph, cypher: Cypher) -> list[Case]:
     def rows(query: str, parameters: dict[str, object]) -> Result:
         return Result(len(cypher.execute(query, parameters)))
 
@@ -196,24 +225,40 @@ def cases(graph: Graph, cypher: Cypher) -> list[Case]:
         return Result(1, hops=len(path.edges), examined_edges=path.examined_edges)
 
     def search(
-        sample: Sample, *, text: bool = False, vector: bool = False, exact: bool = False
+        sample: Sample,
+        *,
+        text: bool = False,
+        vector: bool = False,
+        exact: bool = False,
+        generic: bool = False,
+        edge: bool = False,
     ) -> Result:
-        target = sample.search_chunk
+        target = sample.edge_search_chunk if edge else sample.search_chunk
         if target is None:
             raise RuntimeError("Search case requires a sampled property chunk")
         if vector and target.vector is None:
             raise RuntimeError("Vector search requires a sampled stored embedding")
-        hits = graph.search(
-            text=target.text if text else None,
-            vector=target.vector if vector else None,
-            kind="node",
-            text_property=target.property,
-            top_k=10,
-            min_score_semantic=0.99 if exact else 0.0,
-        )
+        if generic:
+            hits = graph.search(
+                text=target.text if text else None,
+                vector=target.vector if vector else None,
+                kind=target.kind,
+                top_k=10,
+                min_score_semantic=0.99 if exact else 0.0,
+            )
+        else:
+            hits = graph.search_property(
+                text=target.text if text else None,
+                vector=target.vector if vector else None,
+                kind=target.kind,
+                text_property=target.property,
+                top_k=10,
+                min_score_semantic=0.99 if exact else 0.0,
+            )
         for rank, hit in enumerate(hits, start=1):
             if (
-                hit.record.id == target.node_id
+                hit.record.kind == target.kind
+                and hit.record.id == target.record_id
                 and hit.property == target.property
                 and hit.chunk_index == target.chunk_index
                 and (hit.vector_rank is not None if vector else hit.text_rank is not None)
@@ -221,7 +266,7 @@ def cases(graph: Graph, cypher: Cypher) -> list[Case]:
                 return Result(len(hits), self_match_rank=rank)
         raise RuntimeError(
             f"Search self-match missing from {len(hits)} hits: "
-            f"node={target.node_id} property={target.property!r} chunk={target.chunk_index}"
+            f"{target.kind}={target.record_id} property={target.property!r} chunk={target.chunk_index}"
         )
 
     return [
@@ -240,6 +285,30 @@ def cases(graph: Graph, cypher: Cypher) -> list[Case]:
         Case("python/search-vector", lambda s: search(s, vector=True)),
         Case("python/search-vector-exact", lambda s: search(s, vector=True, exact=True)),
         Case("python/search-hybrid", lambda s: search(s, text=True, vector=True)),
+        Case("python/search-generic-text", lambda s: search(s, text=True, generic=True)),
+        Case("python/search-generic-vector", lambda s: search(s, vector=True, generic=True)),
+        Case(
+            "python/search-generic-vector-exact",
+            lambda s: search(s, vector=True, exact=True, generic=True),
+        ),
+        Case("python/search-generic-hybrid", lambda s: search(s, text=True, vector=True, generic=True)),
+        Case("python/search-edge-text", lambda s: search(s, text=True, edge=True)),
+        Case("python/search-edge-vector", lambda s: search(s, vector=True, edge=True)),
+        Case("python/search-edge-vector-exact", lambda s: search(s, vector=True, exact=True, edge=True)),
+        Case("python/search-edge-hybrid", lambda s: search(s, text=True, vector=True, edge=True)),
+        Case("python/search-edge-generic-text", lambda s: search(s, text=True, generic=True, edge=True)),
+        Case(
+            "python/search-edge-generic-vector",
+            lambda s: search(s, vector=True, generic=True, edge=True),
+        ),
+        Case(
+            "python/search-edge-generic-vector-exact",
+            lambda s: search(s, vector=True, exact=True, generic=True, edge=True),
+        ),
+        Case(
+            "python/search-edge-generic-hybrid",
+            lambda s: search(s, text=True, vector=True, generic=True, edge=True),
+        ),
         Case(
             "cypher/lookup",
             lambda s: rows("MATCH (p:Product {name: $name}) RETURN p", {"name": name(s.product)}),
@@ -389,8 +458,7 @@ def benchmark(case: Case, samples: Sequence[Sample], warmups: int) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--address", default="127.0.0.1:10000", help="Nidx API gRPC address")
-    parser.add_argument("--graph-id", required=True, help="Existing LPG shard UUID")
-    parser.add_argument("--tenant", required=True, help="Shard tenant UUID")
+    parser.add_argument("--tenant", required=True, help="Tenant UUID")
     parser.add_argument("--iterations", type=int, default=5, help="Samples per case (default: 5)")
     parser.add_argument("--warmups", type=int, default=1, help="Untimed calls per case (default: 1)")
     parser.add_argument("--seed", type=int, default=42, help="Sampling seed (default: 42)")
@@ -416,32 +484,40 @@ def main() -> None:
     rng = random.Random(args.seed)
     client = NidxClient(args.address)
     try:
-        graph = Graph(client, args.tenant, args.graph_id, vector_dimension=args.vector_dimension)
-        cypher = Cypher(client.lpg_client, args.graph_id, max_records=1000, max_rpcs=50, timeout=15)
+        graph = LPGraph(client, args.tenant, vector_dimension=args.vector_dimension)
+        cypher = Cypher(client.lpg_client, args.tenant, max_records=1000, max_rpcs=50, timeout=15)
         try:
             selected = select_cases(cases(graph, cypher), args.case)
         except ValueError as error:
             parser.error(str(error))
         print("Sampling existing nodes and edges (not timed)...", file=sys.stderr, flush=True)
+        node_searches = [
+            case
+            for case in selected
+            if case.name.startswith("python/search-") and not case.name.startswith("python/search-edge-")
+        ]
+        edge_searches = [case for case in selected if case.name.startswith("python/search-edge-")]
         samples = sample_graph(
             graph,
             args.iterations + args.warmups,
             rng,
-            sample_search=any(case.name.startswith("python/search-") for case in selected),
+            sample_search=bool(node_searches),
             sample_vectors=any(
-                case.name
-                in ("python/search-vector", "python/search-vector-exact", "python/search-hybrid")
-                for case in selected
+                case.name.endswith(("-vector", "-vector-exact", "-hybrid")) for case in node_searches
+            ),
+            sample_edge_search=bool(edge_searches),
+            sample_edge_vectors=any(
+                case.name.endswith(("-vector", "-vector-exact", "-hybrid")) for case in edge_searches
             ),
         )
         print(
-            f"graph={args.graph_id} tenant={args.tenant} address={args.address} "
+            f"tenant={args.tenant} address={args.address} "
             f"iterations={args.iterations} warmups={args.warmups} seed={args.seed}"
         )
         print(
             "Single client, warm cache; times include Python and RPC work; "
             "searches use sampled property chunks and stored embeddings; "
-            "distinct nodes per call within each case."
+            "distinct source records per call within each case."
         )
         for case in selected:
             print(f"Running {case.name}...", file=sys.stderr, flush=True)

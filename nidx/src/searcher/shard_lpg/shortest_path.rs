@@ -18,7 +18,10 @@ use tonic::Status;
 use uuid::Uuid;
 
 use crate::errors::{NidxError, NidxResult};
-use crate::lpg::{MAX_EXPAND_RESPONSE_BYTES, find_filter, matches_properties, resource_id, validate_shortest_path};
+use crate::lpg::{
+    MAX_EXPAND_RESPONSE_BYTES, find_filter, matches_filter_expression, matches_properties, resource_id,
+    validate_shortest_path,
+};
 
 use super::{IndexCache, proto_to_json_filter, record_for_resource, relation_candidates, shard_text};
 
@@ -28,6 +31,7 @@ const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 struct Path {
     found: bool,
     nodes: Vec<String>,
+    node_resources: Vec<Uuid>,
     edges: Vec<Uuid>,
     examined_edges: u32,
 }
@@ -125,11 +129,12 @@ fn bfs(
             }
             let expansion_direction = if from_source { direction } else { reverse };
             let expansion = expand(ExpandRequest {
-                graph_id: request.graph_id.clone(),
+                tenant_id: request.tenant_id.clone(),
                 node_ids: batch.to_vec(),
                 direction: expansion_direction as i32,
                 edge_types: request.edge_types.clone(),
                 edge_filters: request.edge_filters.clone(),
+                edge_expression: request.edge_expression.clone(),
                 candidate_limit: (max_examined - examined_edges).min(10000),
                 ..Default::default()
             })?;
@@ -194,6 +199,7 @@ fn bfs(
                 nodes,
                 edges,
                 examined_edges,
+                ..Default::default()
             });
         }
     }
@@ -203,33 +209,37 @@ fn bfs(
     })
 }
 
-fn node_resources(graph: &str, ids: &[String]) -> Result<Vec<Uuid>, Status> {
+fn node_resources(graph: &str, ids: &[String]) -> NidxResult<Vec<Uuid>> {
     ids.iter()
         .map(|id| {
-            let rid = resource_id(
-                graph,
-                &LpgRecordKey {
-                    kind: LpgRecordKind::LpgNode as i32,
-                    id: id.clone(),
-                },
-            )?;
-            Uuid::parse_str(&rid).map_err(|_| Status::data_loss("invalid node resource identity"))
+            let key = LpgRecordKey {
+                kind: LpgRecordKind::LpgNode as i32,
+                id: id.clone(),
+            };
+            let rid = resource_id(graph, &key).map_err(NidxError::GrpcError)?;
+            Ok(Uuid::parse_str(&rid)?)
         })
         .collect()
 }
 
 fn eligible_nodes(
+    shard_id: &str,
     json: &JsonSearcher,
     request: &ShortestPathRequest,
     ids: &[String],
     missing: Status,
 ) -> NidxResult<HashSet<String>> {
-    let resources = node_resources(&request.graph_id, ids).map_err(NidxError::GrpcError)?;
+    let resources = node_resources(shard_id, ids)?;
     let node_filter = |filtered: bool| -> NidxResult<JsonSearchRequest> {
         let filter = find_filter(&FindRecordsRequest {
             kind: LpgRecordKind::LpgNode as i32,
             filters: if filtered { request.node_filters.clone() } else { vec![] },
             label: if filtered { request.node_label.clone() } else { None },
+            expression: if filtered {
+                request.node_expression.clone()
+            } else {
+                None
+            },
             ..Default::default()
         })
         .map_err(NidxError::GrpcError)?;
@@ -241,11 +251,12 @@ fn eligible_nodes(
     if existing.len() != resources.len() {
         return Err(NidxError::GrpcError(missing));
     }
-    let allowed = if request.node_filters.is_empty() && request.node_label.is_none() {
-        existing
-    } else {
-        json.search_resource_ids(&node_filter(true)?, &resources)?
-    };
+    let allowed =
+        if request.node_filters.is_empty() && request.node_label.is_none() && request.node_expression.is_none() {
+            existing
+        } else {
+            json.search_resource_ids(&node_filter(true)?, &resources)?
+        };
     let exempt_endpoints = request.node_filter_scope == LpgNodeFilterScope::LpgIntermediateNodes as i32;
     Ok(ids
         .iter()
@@ -257,7 +268,12 @@ fn eligible_nodes(
         .collect())
 }
 
-fn search_path(json: &JsonSearcher, relation: &RelationSearcher, request: &ShortestPathRequest) -> NidxResult<Path> {
+fn search_path(
+    shard_id: &str,
+    json: &JsonSearcher,
+    relation: &RelationSearcher,
+    request: &ShortestPathRequest,
+) -> NidxResult<Path> {
     let endpoints: Vec<_> = [&request.source, &request.target]
         .into_iter()
         .cloned()
@@ -265,6 +281,7 @@ fn search_path(json: &JsonSearcher, relation: &RelationSearcher, request: &Short
         .into_iter()
         .collect();
     let allowed = eligible_nodes(
+        shard_id,
         json,
         request,
         &endpoints,
@@ -273,7 +290,7 @@ fn search_path(json: &JsonSearcher, relation: &RelationSearcher, request: &Short
     if allowed.len() != endpoints.len() {
         return Ok(Path::default());
     }
-    bfs(request, |expansion| {
+    let mut path = bfs(request, |expansion| {
         let edges = relation_candidates(relation, Some(json), &expansion, expansion.candidate_limit as usize)
             .map_err(Status::from)?;
         let neighbors: Vec<_> = edges
@@ -284,6 +301,7 @@ fn search_path(json: &JsonSearcher, relation: &RelationSearcher, request: &Short
             .into_iter()
             .collect();
         let allowed_nodes = eligible_nodes(
+            shard_id,
             json,
             request,
             &neighbors,
@@ -292,10 +310,13 @@ fn search_path(json: &JsonSearcher, relation: &RelationSearcher, request: &Short
         .map_err(Status::from)?;
         Ok(Expansion { edges, allowed_nodes })
     })
-    .map_err(NidxError::GrpcError)
+    .map_err(NidxError::GrpcError)?;
+    path.node_resources = node_resources(shard_id, &path.nodes)?;
+    Ok(path)
 }
 
 fn path_response(
+    shard_id: &str,
     request: &ShortestPathRequest,
     path: &Path,
     texts: &ExtractedTextsResponse,
@@ -305,17 +326,16 @@ fn path_response(
         examined_edges: path.examined_edges,
         ..Default::default()
     };
-    for rid in node_resources(&request.graph_id, &path.nodes)? {
-        response.nodes.push(record_for_resource(
-            &request.graph_id,
-            LpgRecordKind::LpgNode as i32,
-            rid,
-            texts,
-        )?);
+    for (id, rid) in path.nodes.iter().zip(&path.node_resources) {
+        let node = record_for_resource(shard_id, LpgRecordKind::LpgNode as i32, *rid, texts)?;
+        if node.key.as_ref().unwrap().id != *id {
+            return Err(Status::data_loss("shortest path node identity mismatch"));
+        }
+        response.nodes.push(node);
     }
     for rid in &path.edges {
         response.edges.push(record_for_resource(
-            &request.graph_id,
+            shard_id,
             LpgRecordKind::LpgEdge as i32,
             *rid,
             texts,
@@ -327,12 +347,19 @@ fn path_response(
     for (index, node) in response.nodes.iter().enumerate() {
         let exempt = request.node_filter_scope == LpgNodeFilterScope::LpgIntermediateNodes as i32
             && (index == 0 || index + 1 == response.nodes.len());
+        let expression_matches = request
+            .node_expression
+            .as_ref()
+            .map(|expression| matches_filter_expression(node, expression))
+            .transpose()?
+            .unwrap_or(true);
         if !exempt
             && (request
                 .node_label
                 .as_ref()
                 .is_some_and(|label| !node.labels.contains(label))
-                || !matches_properties(node, &request.node_filters)?)
+                || !matches_properties(node, &request.node_filters)?
+                || !expression_matches)
         {
             return Err(Status::unavailable("shortest path node changed during search"));
         }
@@ -356,6 +383,12 @@ fn path_response(
         let incoming = matches!(direction, LpgDirection::LpgIncoming | LpgDirection::LpgBoth)
             && edge.target.as_ref() == Some(source)
             && edge.source.as_ref() == Some(target);
+        let expression_matches = request
+            .edge_expression
+            .as_ref()
+            .map(|expression| matches_filter_expression(edge, expression))
+            .transpose()?
+            .unwrap_or(true);
         if (!outgoing && !incoming)
             || (!request.edge_types.is_empty()
                 && !edge
@@ -363,6 +396,7 @@ fn path_response(
                     .as_ref()
                     .is_some_and(|kind| request.edge_types.contains(kind)))
             || !matches_properties(edge, &request.edge_filters)?
+            || !expression_matches
         {
             return Err(Status::unavailable("shortest path edge changed during search"));
         }
@@ -372,11 +406,10 @@ fn path_response(
 
 pub(in crate::searcher) async fn shortest_path(
     index_cache: Arc<IndexCache>,
-    mut request: ShortestPathRequest,
+    shard: Uuid,
+    request: ShortestPathRequest,
 ) -> NidxResult<ShortestPathResponse> {
     validate_shortest_path(&request).map_err(NidxError::GrpcError)?;
-    let shard = Uuid::parse_str(&request.graph_id)?;
-    request.graph_id = shard.to_string();
     let indexes = index_cache.get_shard_indexes(&shard).await.ok_or(NidxError::NotFound)?;
     let json = index_cache
         .get(&indexes.json_index().ok_or(NidxError::NotFound)?)
@@ -387,7 +420,14 @@ pub(in crate::searcher) async fn shortest_path(
     let query = request.clone();
     let span = tracing::Span::current();
     let path = tokio::task::spawn_blocking(move || {
-        span.in_scope(|| search_path(json.as_ref().into(), relation.as_ref().into(), &query))
+        span.in_scope(|| {
+            search_path(
+                &shard.to_string(),
+                json.as_ref().into(),
+                relation.as_ref().into(),
+                &query,
+            )
+        })
     })
     .await??;
     if !path.found {
@@ -396,14 +436,14 @@ pub(in crate::searcher) async fn shortest_path(
             ..Default::default()
         });
     }
-    let mut resources = node_resources(&request.graph_id, &path.nodes).map_err(NidxError::GrpcError)?;
+    let mut resources = path.node_resources.clone();
     resources.extend(&path.edges);
     let mut texts = ExtractedTextsResponse::default();
     for batch in resources.chunks(128) {
         let response = shard_text::extracted_texts(
             Arc::clone(&index_cache),
             ExtractedTextsRequest {
-                shard_id: request.graph_id.clone(),
+                shard_id: shard.to_string(),
                 field_ids: batch
                     .iter()
                     .map(|id| extracted_texts_request::FieldId {
@@ -419,7 +459,7 @@ pub(in crate::searcher) async fn shortest_path(
         .await?;
         texts.fields.extend(response.fields);
     }
-    path_response(&request, &path, &texts).map_err(NidxError::GrpcError)
+    path_response(&shard.to_string(), &request, &path, &texts).map_err(NidxError::GrpcError)
 }
 
 #[cfg(test)]
@@ -456,7 +496,7 @@ mod tests {
 
     fn request() -> ShortestPathRequest {
         ShortestPathRequest {
-            graph_id: Uuid::new_v4().to_string(),
+            tenant_id: Uuid::new_v4().to_string(),
             source: "source".into(),
             target: "target".into(),
             direction: LpgDirection::LpgBoth as i32,
@@ -491,7 +531,7 @@ mod tests {
     fn graph(request: &ShortestPathRequest, records: &[LpgRecord]) -> Graph {
         let mut texts = ExtractedTextsResponse::default();
         let resources = records.iter().map(|record| {
-            let rid = resource_id(&request.graph_id, record.key.as_ref().unwrap()).unwrap();
+            let rid = resource_id(&request.tenant_id, record.key.as_ref().unwrap()).unwrap();
             texts.fields.insert(format!("{rid}/{FIELD}"), STANDARD.encode(record.encode_to_vec()));
             let properties = record.properties.iter().map(|(name, property)| {
                 let Some(lpg_property::Value::Boolean(value)) = property.value else { panic!("fixture requires boolean properties") };
@@ -502,8 +542,8 @@ mod tests {
                 "source": record.source, "target": record.target, "edge_type": record.edge_type, "properties": properties,
             });
             let mut resource = Resource {
-                resource: Some(ResourceId { uuid: rid.clone(), shard_id: request.graph_id.clone() }),
-                json_fields: HashMap::from([(FIELD.into(), JsonFieldValue { value: json.to_string() })]),
+                resource: Some(ResourceId { uuid: rid.clone(), shard_id: request.tenant_id.clone() }),
+                json_fields: HashMap::from([(FIELD.into(), JsonFieldValue { value: json.to_string(), ..Default::default() })]),
                 ..Default::default()
             };
             if record.key.as_ref().unwrap().kind == LpgRecordKind::LpgEdge as i32 {
@@ -544,6 +584,48 @@ mod tests {
     }
 
     #[test]
+    fn client_key_resolution_works_without_indexed_ids() {
+        let request = request();
+        let node = node("same/id:1");
+        let edge = edge("same/id:1", "same/id:1", "same/id:1");
+        let keys = vec![
+            node.key.clone().unwrap(),
+            edge.key.clone().unwrap(),
+            LpgRecordKey {
+                id: "same/id".into(),
+                ..node.key.clone().unwrap()
+            },
+            node.key.clone().unwrap(),
+        ];
+        let graph = graph(&request, &[node.clone(), edge.clone(), self::node("same/id:10")]);
+        let ids = keys
+            .iter()
+            .map(|key| Uuid::parse_str(&resource_id(&request.tenant_id, key).unwrap()).unwrap())
+            .collect::<Vec<_>>();
+        assert_ne!(ids[0], ids[1]);
+        assert_ne!(ids[2], ids[0]);
+        assert_eq!(ids[3], ids[0]);
+        for (rid, record) in [(ids[0], node.clone()), (ids[1], edge.clone())] {
+            assert_eq!(
+                record_for_resource(&request.tenant_id, record.key.as_ref().unwrap().kind, rid, &graph.texts).unwrap(),
+                record
+            );
+        }
+        assert_eq!(
+            eligible_nodes(
+                &request.tenant_id,
+                &graph.json,
+                &request,
+                &["same/id".into()],
+                Status::not_found("missing")
+            )
+            .unwrap_err()
+            .to_string(),
+            NidxError::GrpcError(Status::not_found("missing")).to_string()
+        );
+    }
+
+    #[test]
     fn large_off_path_records_do_not_limit_traversal_or_require_hydration() {
         let request = request();
         let mut records = vec![
@@ -570,11 +652,12 @@ mod tests {
         }
         assert!(legacy_expansion.encoded_len() > MAX_EXPAND_RESPONSE_BYTES);
         let graph = graph(&request, &records);
-        let path = search_path(&graph.json, &graph.relation, &request).unwrap();
+        let path = search_path(&request.tenant_id, &graph.json, &graph.relation, &request).unwrap();
         assert!(path.found);
         assert_eq!(path.nodes, ["source", "hub", "target"]);
-        let selected: HashSet<_> = node_resources(&request.graph_id, &path.nodes)
-            .unwrap()
+        let selected: HashSet<_> = path
+            .node_resources
+            .clone()
             .into_iter()
             .chain(path.edges.iter().copied())
             .map(|rid| format!("{}/{FIELD}", rid.simple()))
@@ -589,7 +672,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(texts.fields.len(), 5);
-        let response = path_response(&request, &path, &texts).unwrap();
+        let response = path_response(&request.tenant_id, &request, &path, &texts).unwrap();
         assert!(response.found);
         assert_eq!((response.nodes.len(), response.edges.len()), (3, 2));
         assert!(response.encoded_len() < MAX_EXPAND_RESPONSE_BYTES);
@@ -629,7 +712,10 @@ mod tests {
         }
         let graph = graph(&request, &records);
         assert_eq!(
-            search_path(&graph.json, &graph.relation, &request).unwrap().nodes.len(),
+            search_path(&request.tenant_id, &graph.json, &graph.relation, &request)
+                .unwrap()
+                .nodes
+                .len(),
             3
         );
         request.node_label = Some("Node".into());
@@ -637,7 +723,11 @@ mod tests {
             property: "active".into(),
             predicate: Some(lpg_property_filter::Predicate::Boolean(true)),
         }];
-        assert!(!search_path(&graph.json, &graph.relation, &request).unwrap().found);
+        assert!(
+            !search_path(&request.tenant_id, &graph.json, &graph.relation, &request)
+                .unwrap()
+                .found
+        );
         request.node_filter_scope = LpgNodeFilterScope::LpgIntermediateNodes as i32;
         request.edge_filters = vec![LpgPropertyFilter {
             property: "confirmed".into(),
@@ -645,25 +735,47 @@ mod tests {
         }];
         for direction in [LpgDirection::LpgBoth, LpgDirection::LpgOutgoing] {
             request.direction = direction as i32;
-            let path = search_path(&graph.json, &graph.relation, &request).unwrap();
+            let path = search_path(&request.tenant_id, &graph.json, &graph.relation, &request).unwrap();
             assert_eq!(path.nodes, ["source", "mid1", "mid2", "target"]);
-            assert_eq!(path_response(&request, &path, &graph.texts).unwrap().edges.len(), 3);
+            assert_eq!(
+                path_response(&request.tenant_id, &request, &path, &graph.texts)
+                    .unwrap()
+                    .edges
+                    .len(),
+                3
+            );
         }
         request.max_hops = 2;
-        assert!(!search_path(&graph.json, &graph.relation, &request).unwrap().found);
+        assert!(
+            !search_path(&request.tenant_id, &graph.json, &graph.relation, &request)
+                .unwrap()
+                .found
+        );
         request.max_hops = 3;
         std::mem::swap(&mut request.source, &mut request.target);
-        assert!(!search_path(&graph.json, &graph.relation, &request).unwrap().found);
+        assert!(
+            !search_path(&request.tenant_id, &graph.json, &graph.relation, &request)
+                .unwrap()
+                .found
+        );
         request.direction = LpgDirection::LpgIncoming as i32;
-        let path = search_path(&graph.json, &graph.relation, &request).unwrap();
+        let path = search_path(&request.tenant_id, &graph.json, &graph.relation, &request).unwrap();
         assert_eq!(path.nodes, ["target", "mid2", "mid1", "source"]);
-        assert_eq!(path_response(&request, &path, &graph.texts).unwrap().edges.len(), 3);
+        assert_eq!(
+            path_response(&request.tenant_id, &request, &path, &graph.texts)
+                .unwrap()
+                .edges
+                .len(),
+            3
+        );
         request.target = request.source.clone();
-        let path = search_path(&graph.json, &graph.relation, &request).unwrap();
+        let path = search_path(&request.tenant_id, &graph.json, &graph.relation, &request).unwrap();
         assert!(path.found);
         assert!(path.edges.is_empty());
         request.target = "missing".into();
-        let error: Status = search_path(&graph.json, &graph.relation, &request).unwrap_err().into();
+        let error: Status = search_path(&request.tenant_id, &graph.json, &graph.relation, &request)
+            .unwrap_err()
+            .into();
         assert_eq!(error.code(), tonic::Code::NotFound);
     }
 
@@ -680,11 +792,11 @@ mod tests {
             ],
         );
         request.max_hops = 1;
-        let path = search_path(&graph.json, &graph.relation, &request).unwrap();
+        let path = search_path(&request.tenant_id, &graph.json, &graph.relation, &request).unwrap();
         assert_eq!(path.nodes, ["source", "target"]);
         assert_eq!(path.edges.len(), 1);
         request.target = "isolated".into();
-        let path = search_path(&graph.json, &graph.relation, &request).unwrap();
+        let path = search_path(&request.tenant_id, &graph.json, &graph.relation, &request).unwrap();
         assert!(!path.found);
         assert!(path.nodes.is_empty());
         assert!(path.edges.is_empty());
@@ -786,26 +898,34 @@ mod tests {
                 ..request.clone()
             },
         ] {
-            let error: Status = search_path(&graph.json, &graph.relation, &limited).unwrap_err().into();
+            let error: Status = search_path(&limited.tenant_id, &graph.json, &graph.relation, &limited)
+                .unwrap_err()
+                .into();
             assert_eq!(error.code(), tonic::Code::ResourceExhausted);
         }
-        let path = search_path(&graph.json, &graph.relation, &request).unwrap();
+        let path = search_path(&request.tenant_id, &graph.json, &graph.relation, &request).unwrap();
         let field = format!("{}/{FIELD}", path.edges[0].simple());
         let mut texts = graph.texts.clone();
         texts.fields.insert(field.clone(), "invalid base64".into());
         assert_eq!(
-            path_response(&request, &path, &texts).unwrap_err().code(),
+            path_response(&request.tenant_id, &request, &path, &texts)
+                .unwrap_err()
+                .code(),
             tonic::Code::DataLoss
         );
         texts.fields.remove(&field);
         assert_eq!(
-            path_response(&request, &path, &texts).unwrap_err().code(),
+            path_response(&request.tenant_id, &request, &path, &texts)
+                .unwrap_err()
+                .code(),
             tonic::Code::Unavailable
         );
         let mut changed = edge("first", "target", "hub");
         texts.fields.insert(field, STANDARD.encode(changed.encode_to_vec()));
         assert_eq!(
-            path_response(&request, &path, &texts).unwrap_err().code(),
+            path_response(&request.tenant_id, &request, &path, &texts)
+                .unwrap_err()
+                .code(),
             tonic::Code::Unavailable
         );
         changed = node("hub");
@@ -816,13 +936,15 @@ mod tests {
                 ..Default::default()
             },
         );
+        let rid = resource_id(&request.tenant_id, changed.key.as_ref().unwrap()).unwrap();
         let mut texts = graph.texts;
-        let rid = resource_id(&request.graph_id, changed.key.as_ref().unwrap()).unwrap();
         texts
             .fields
             .insert(format!("{rid}/{FIELD}"), STANDARD.encode(changed.encode_to_vec()));
         assert_eq!(
-            path_response(&request, &path, &texts).unwrap_err().code(),
+            path_response(&request.tenant_id, &request, &path, &texts)
+                .unwrap_err()
+                .code(),
             tonic::Code::ResourceExhausted
         );
     }

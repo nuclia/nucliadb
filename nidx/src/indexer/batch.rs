@@ -279,7 +279,7 @@ mod tests {
             resource.texts_to_delete = vec![resource.resource.as_ref().unwrap().uuid.clone()];
             resource
                 .json_fields
-                .insert("a/json".into(), JsonFieldValue { value: "{}".into() });
+                .insert("a/json".into(), JsonFieldValue { value: "{}".into(), ..Default::default() });
         }
         resources[1].json_fields.get_mut("a/json").unwrap().value = "not json".into();
         let storage = Arc::new(InMemory::new());

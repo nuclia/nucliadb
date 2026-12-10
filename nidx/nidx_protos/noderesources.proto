@@ -15,6 +15,7 @@ message TextInformation {
 
 message JsonFieldValue {
     string value = 1; // JSON-encoded string
+    repeated string facets = 2;
 }
 
 message IndexMetadata {

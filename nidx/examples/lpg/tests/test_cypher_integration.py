@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import grpc
 import pytest
-from nidx_protos import nidx_pb2, nidx_pb2_grpc, noderesources_pb2, nodewriter_pb2
+from nidx_protos import nidx_pb2, nidx_pb2_grpc, nodewriter_pb2
 
 from nidx.examples.lpg.cypher import Cypher
 from nidx.examples.lpg.cypher import Path as GraphPath
@@ -31,42 +31,103 @@ def graph_path(row: dict[str, object]) -> GraphPath:
 
 def load_searchable_records(
     client: nidx_pb2_grpc.NidxLPGStub,
-    graph_id: str,
+    tenant_id: str,
     records: list[nidx_pb2.LpgRecord],
     *,
     timeout: float = 90,
 ) -> nidx_pb2.LpgOperationResponse:
-    # Query fixtures need search-visible completion, unlike bulk ingestion.
-    return client.LPGOperation(
-        nidx_pb2.LpgOperationRequest(
-            graph_id=graph_id,
-            operations=[nidx_pb2.LpgOperation(upsert_record=record) for record in records],
-        ),
-        timeout=timeout,
+    response = client.BulkLoad(
+        nidx_pb2.BulkLoadRequest(tenant_id=tenant_id, records=records), timeout=timeout
     )
+    if len(response.results) != len(records) or any(
+        result.status != nidx_pb2.LPG_OPERATION_STATUS_APPLIED for result in response.results
+    ):
+        raise RuntimeError(f"Fixture bulk load failed: {response}")
+    expected = {(record.key.kind, record.key.id): record for record in records}
+    deadline = time.monotonic() + timeout
+    last_error: grpc.RpcError | None = None
+    while True:
+        try:
+            found = {}
+            for kind in (nidx_pb2.LPG_NODE, nidx_pb2.LPG_EDGE):
+                token = ""
+                seen_tokens = set()
+                while True:
+                    page = client.FindRecords(
+                        nidx_pb2.FindRecordsRequest(
+                            tenant_id=tenant_id, kind=kind, page_size=100, page_token=token
+                        ),
+                        timeout=timeout,
+                    )
+                    for record in page.records:
+                        key = (record.key.kind, record.key.id)
+                        if key in expected:
+                            found[key] = record
+                    token = page.next_page_token
+                    if not token:
+                        break
+                    if token in seen_tokens:
+                        raise RuntimeError("Fixture search returned a repeated page token")
+                    seen_tokens.add(token)
+            if found == expected:
+                visible = True
+                for edge in (record for record in records if record.key.kind == nidx_pb2.LPG_EDGE):
+                    try:
+                        expansion = client.Expand(
+                            nidx_pb2.ExpandRequest(
+                                tenant_id=tenant_id,
+                                node_ids=[edge.source],
+                                direction=nidx_pb2.LPG_OUTGOING,
+                                edge_types=[edge.edge_type],
+                                candidate_limit=1000,
+                                max_results=1000,
+                            ),
+                            timeout=timeout,
+                        )
+                    except grpc.RpcError as error:
+                        if (
+                            error.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
+                            and "response byte limit" in (error.details() or "")
+                            and any(record.ByteSize() > 1_000_000 for record in records)
+                        ):
+                            continue
+                        raise
+                    if not any(candidate == edge for candidate in expansion.edges):
+                        visible = False
+                        break
+                if visible:
+                    return response
+        except grpc.RpcError as error:
+            if error.code() not in (grpc.StatusCode.NOT_FOUND, grpc.StatusCode.UNAVAILABLE):
+                raise
+            last_error = error
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Fixture records did not become searchable") from last_error
+        time.sleep(0.1)
 
 
 @pytest.fixture
 def lpg_graph(lpg_address: str) -> Iterator[tuple[nidx_pb2_grpc.NidxLPGStub, str]]:
     with grpc.insecure_channel(lpg_address) as channel:
         grpc.channel_ready_future(channel).result(timeout=10)
-        api = nidx_pb2_grpc.NidxApiStub(channel)
-        graph_id = api.NewShard(
-            nodewriter_pb2.NewShardRequest(
-                kbid=str(uuid4()),
+        client = nidx_pb2_grpc.NidxLPGStub(channel)
+        tenant_id = str(uuid4())
+        client.CreateGraph(
+            nidx_pb2.CreateGraphRequest(
+                tenant_id=tenant_id,
                 vectorsets_configs={"default": nodewriter_pb2.VectorIndexConfig(vector_dimension=3)},
             ),
             timeout=30,
-        ).id
+        )
         try:
-            yield nidx_pb2_grpc.NidxLPGStub(channel), graph_id
+            yield client, tenant_id
         finally:
-            api.DeleteShard(noderesources_pb2.ShardId(id=graph_id), timeout=30)
+            client.DeleteGraph(nidx_pb2.GraphRequest(tenant_id=tenant_id), timeout=30)
 
 
 @pytest.fixture
 def cypher(lpg_graph: tuple[nidx_pb2_grpc.NidxLPGStub, str]) -> Cypher:
-    client, graph_id = lpg_graph
+    client, tenant_id = lpg_graph
     nodes = [
         (
             "p1",
@@ -212,25 +273,17 @@ def cypher(lpg_graph: tuple[nidx_pb2_grpc.NidxLPGStub, str]) -> Cypher:
         )
         for id, source, target, kind, properties in edges
     ]
-    deadline = time.monotonic() + 60
-    while True:
-        try:
-            response = load_searchable_records(client, graph_id, records, timeout=40)
-            break
-        except grpc.RpcError as error:
-            # The search indexes may not have synchronized at startup.
-            if (
-                error.code() != grpc.StatusCode.INTERNAL
-                or "text searcher is required when text prefilter is needed"
-                not in (error.details() or "")
-                or time.monotonic() >= deadline
-            ):
-                raise
-            time.sleep(0.1)
+    response = load_searchable_records(client, tenant_id, records, timeout=40)
     assert len(response.results) == len(records)
+    failures = [
+        (records[index].key.id, result.error_code, result.error_message)
+        for index, result in enumerate(response.results)
+        if result.status == nidx_pb2.LPG_OPERATION_STATUS_FAILED
+    ]
+    assert not failures, failures
     assert all(result.status == nidx_pb2.LPG_OPERATION_STATUS_APPLIED for result in response.results)
 
-    return Cypher(client, graph_id, timeout=30)
+    return Cypher(client, tenant_id, timeout=30)
 
 
 def test_seven_queries_against_real_lpg(cypher: Cypher) -> None:
@@ -393,10 +446,10 @@ def expansion_rows(response: nidx_pb2.ExpandResponse) -> set[tuple[str, str, str
 def test_expand_batches_directions_and_filters(
     cypher: Cypher, lpg_graph: tuple[nidx_pb2_grpc.NidxLPGStub, str]
 ) -> None:
-    client, graph_id = lpg_graph[0], cypher.graph_id
+    client, tenant_id = lpg_graph[0], cypher.tenant_id
     outgoing = client.Expand(
         nidx_pb2.ExpandRequest(
-            graph_id=graph_id,
+            tenant_id=tenant_id,
             node_ids=["p1", "p2", "p1"],
             direction=nidx_pb2.LPG_OUTGOING,
             edge_types=["WORKS_FOR"],
@@ -412,7 +465,7 @@ def test_expand_batches_directions_and_filters(
     assert len(outgoing.neighbors) == 2
     incoming = client.Expand(
         nidx_pb2.ExpandRequest(
-            graph_id=graph_id,
+            tenant_id=tenant_id,
             node_ids=["c1"],
             direction=nidx_pb2.LPG_INCOMING,
             edge_types=["WORKS_FOR"],
@@ -423,7 +476,7 @@ def test_expand_batches_directions_and_filters(
     assert all(edge.target == "c1" for edge in incoming.edges)
     both = client.Expand(
         nidx_pb2.ExpandRequest(
-            graph_id=graph_id,
+            tenant_id=tenant_id,
             node_ids=["p1", "p2"],
             direction=nidx_pb2.LPG_BOTH,
             edge_types=["KNOWS"],
@@ -440,7 +493,7 @@ def test_expand_batches_directions_and_filters(
     assert len(both.edges) == 3
     parallel = client.Expand(
         nidx_pb2.ExpandRequest(
-            graph_id=graph_id,
+            tenant_id=tenant_id,
             node_ids=["p1"],
             direction=nidx_pb2.LPG_OUTGOING,
             edge_types=["WORKS_WITH", "KNOWS", "WORKS_WITH"],
@@ -455,7 +508,7 @@ def test_expand_batches_directions_and_filters(
     }
     filtered = client.Expand(
         nidx_pb2.ExpandRequest(
-            graph_id=graph_id,
+            tenant_id=tenant_id,
             node_ids=["p1", "p2"],
             direction=nidx_pb2.LPG_OUTGOING,
             edge_types=["WORKS_FOR"],
@@ -481,7 +534,7 @@ def test_expand_batches_directions_and_filters(
     assert filtered.examined_edges == 1
     neighbor_filtered = client.Expand(
         nidx_pb2.ExpandRequest(
-            graph_id=graph_id,
+            tenant_id=tenant_id,
             node_ids=["p1", "p2"],
             direction=nidx_pb2.LPG_OUTGOING,
             edge_types=["WORKS_FOR"],
@@ -495,7 +548,7 @@ def test_expand_batches_directions_and_filters(
     assert neighbor_filtered.examined_edges == 3
     empty = client.Expand(
         nidx_pb2.ExpandRequest(
-            graph_id=graph_id,
+            tenant_id=tenant_id,
             node_ids=["d1"],
             direction=nidx_pb2.LPG_INCOMING,
         ),
@@ -503,7 +556,7 @@ def test_expand_batches_directions_and_filters(
     )
     assert not empty.matches
     untyped = client.Expand(
-        nidx_pb2.ExpandRequest(graph_id=graph_id, node_ids=["p1"], direction=nidx_pb2.LPG_BOTH),
+        nidx_pb2.ExpandRequest(tenant_id=tenant_id, node_ids=["p1"], direction=nidx_pb2.LPG_BOTH),
         timeout=30,
     )
     assert {match[1] for match in expansion_rows(untyped)} == {
@@ -519,7 +572,7 @@ def test_expand_batches_directions_and_filters(
     }
     no_neighbors = client.Expand(
         nidx_pb2.ExpandRequest(
-            graph_id=graph_id,
+            tenant_id=tenant_id,
             node_ids=["p1", "p2"],
             direction=nidx_pb2.LPG_OUTGOING,
             edge_types=["WORKS_FOR"],
@@ -534,9 +587,9 @@ def test_expand_batches_directions_and_filters(
 def test_expand_limits_and_invalid_inputs(
     cypher: Cypher, lpg_graph: tuple[nidx_pb2_grpc.NidxLPGStub, str]
 ) -> None:
-    client, graph_id = lpg_graph[0], cypher.graph_id
+    client, tenant_id = lpg_graph[0], cypher.tenant_id
     request = nidx_pb2.ExpandRequest(
-        graph_id=graph_id,
+        tenant_id=tenant_id,
         node_ids=["p1", "p2"],
         direction=nidx_pb2.LPG_OUTGOING,
         edge_types=["WORKS_FOR"],
@@ -575,14 +628,14 @@ def test_expand_limits_and_invalid_inputs(
             edge_filters=[nidx_pb2.LpgPropertyFilter(property="since", float=float("nan"))],
         ),
     ]:
-        invalid.graph_id = graph_id
+        invalid.tenant_id = tenant_id
         with pytest.raises(grpc.RpcError) as error:
             client.Expand(invalid, timeout=30)
         assert error.value.code() == grpc.StatusCode.INVALID_ARGUMENT
     with pytest.raises(grpc.RpcError) as error:
         client.Expand(
             nidx_pb2.ExpandRequest(
-                graph_id=graph_id,
+                tenant_id=tenant_id,
                 node_ids=["missing"],
                 direction=nidx_pb2.LPG_BOTH,
             ),
@@ -590,7 +643,7 @@ def test_expand_limits_and_invalid_inputs(
         )
     assert error.value.code() == grpc.StatusCode.NOT_FOUND
     wide = nidx_pb2.ExpandRequest(
-        graph_id=graph_id,
+        tenant_id=tenant_id,
         node_ids=["p1", "p2"],
         direction=nidx_pb2.LPG_BOTH,
         edge_types=["KNOWS"],
@@ -603,7 +656,7 @@ def test_expand_limits_and_invalid_inputs(
 
     endpoints = client.GetRecords(
         nidx_pb2.GetRecordsRequest(
-            graph_id=graph_id,
+            tenant_id=tenant_id,
             keys=[
                 nidx_pb2.LpgRecordKey(kind=nidx_pb2.LPG_NODE, id="p1"),
                 nidx_pb2.LpgRecordKey(kind=nidx_pb2.LPG_NODE, id="d1"),
@@ -622,12 +675,12 @@ def test_expand_limits_and_invalid_inputs(
             "properties": {"payload": "x" * 1_600_000},
         }
     )
-    loaded = load_searchable_records(client, graph_id, [*endpoints, large_edge])
+    loaded = load_searchable_records(client, tenant_id, [*endpoints, large_edge])
     assert all(result.status == nidx_pb2.LPG_OPERATION_STATUS_APPLIED for result in loaded.results)
     with pytest.raises(grpc.RpcError) as error:
         client.Expand(
             nidx_pb2.ExpandRequest(
-                graph_id=graph_id,
+                tenant_id=tenant_id,
                 node_ids=["p1"],
                 direction=nidx_pb2.LPG_OUTGOING,
                 edge_types=["LARGE"],
@@ -686,7 +739,7 @@ def shortest_path_records(
         )
     ]
     records = nodes + edges
-    response = load_searchable_records(lpg_graph[0], cypher.graph_id, records)
+    response = load_searchable_records(lpg_graph[0], cypher.tenant_id, records)
     assert all(result.status == nidx_pb2.LPG_OPERATION_STATUS_APPLIED for result in response.results)
     return records
 
@@ -694,9 +747,9 @@ def shortest_path_records(
 def test_shortest_path_directions_and_limits(
     cypher: Cypher, lpg_graph: tuple[nidx_pb2_grpc.NidxLPGStub, str]
 ) -> None:
-    client, graph_id = lpg_graph
+    client, tenant_id = lpg_graph
     request = nidx_pb2.ShortestPathRequest(
-        graph_id=graph_id,
+        tenant_id=tenant_id,
         source="p1",
         target="p3",
         direction=nidx_pb2.LPG_OUTGOING,
@@ -766,7 +819,7 @@ def test_shortest_path_directions_and_limits(
             source="p1", target="p1", direction=nidx_pb2.LPG_BOTH, max_examined_edges=100001
         ),
     ]:
-        invalid.graph_id = graph_id
+        invalid.tenant_id = tenant_id
         with pytest.raises(grpc.RpcError) as error:
             client.ShortestPath(invalid, timeout=30)
         assert error.value.code() == grpc.StatusCode.INVALID_ARGUMENT
@@ -774,7 +827,7 @@ def test_shortest_path_directions_and_limits(
         with pytest.raises(grpc.RpcError) as error:
             client.ShortestPath(
                 nidx_pb2.ShortestPathRequest(
-                    graph_id=graph_id, source=source, target=target, direction=nidx_pb2.LPG_BOTH
+                    tenant_id=tenant_id, source=source, target=target, direction=nidx_pb2.LPG_BOTH
                 ),
                 timeout=30,
             )
@@ -785,9 +838,9 @@ def test_shortest_path_node_prefilters(
     shortest_path_records: list[nidx_pb2.LpgRecord],
     lpg_graph: tuple[nidx_pb2_grpc.NidxLPGStub, str],
 ) -> None:
-    client, graph_id = lpg_graph
+    client, tenant_id = lpg_graph
     request = nidx_pb2.ShortestPathRequest(
-        graph_id=graph_id,
+        tenant_id=tenant_id,
         source="s",
         target="t",
         direction=nidx_pb2.LPG_OUTGOING,
@@ -846,7 +899,7 @@ def test_shortest_path_matches_reference_bfs(
     shortest_path_records: list[nidx_pb2.LpgRecord],
     lpg_graph: tuple[nidx_pb2_grpc.NidxLPGStub, str],
 ) -> None:
-    client, graph_id = lpg_graph
+    client, tenant_id = lpg_graph
     nodes = {r.key.id: r for r in shortest_path_records if r.key.kind == nidx_pb2.LPG_NODE}
     edges = [
         r
@@ -890,7 +943,7 @@ def test_shortest_path_matches_reference_bfs(
                         queue.append((neighbor, depth + 1))
                 for max_hops in (1, 2, 4):
                     request = nidx_pb2.ShortestPathRequest(
-                        graph_id=graph_id,
+                        tenant_id=tenant_id,
                         source=source,
                         target=target,
                         direction=direction,
@@ -926,7 +979,7 @@ def test_shortest_path_matches_reference_bfs(
 
 @pytest.fixture
 def large_shortest_path(cypher: Cypher, lpg_graph: tuple[nidx_pb2_grpc.NidxLPGStub, str]) -> None:
-    client, graph_id = lpg_graph
+    client, tenant_id = lpg_graph
     records = [
         to_record({"kind": "node", "id": id, "labels": ["LargePath"], "properties": {}})
         for id in ("large-start", "large-mid", "large-end")
@@ -945,18 +998,18 @@ def large_shortest_path(cypher: Cypher, lpg_graph: tuple[nidx_pb2_grpc.NidxLPGSt
             [("large-start", "large-mid"), ("large-mid", "large-end")]
         )
     ]
-    loaded = load_searchable_records(client, graph_id, records)
+    loaded = load_searchable_records(client, tenant_id, records)
     assert all(result.status == nidx_pb2.LPG_OPERATION_STATUS_APPLIED for result in loaded.results)
 
 
 def test_shortest_path_response_byte_limit(
     large_shortest_path: None, lpg_graph: tuple[nidx_pb2_grpc.NidxLPGStub, str]
 ) -> None:
-    client, graph_id = lpg_graph
+    client, tenant_id = lpg_graph
     with pytest.raises(grpc.RpcError) as error:
         client.ShortestPath(
             nidx_pb2.ShortestPathRequest(
-                graph_id=graph_id,
+                tenant_id=tenant_id,
                 source="large-start",
                 target="large-end",
                 direction=nidx_pb2.LPG_OUTGOING,

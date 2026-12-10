@@ -16,6 +16,7 @@
 mod deletion;
 mod index;
 mod index_request;
+mod lpg_graph;
 mod merge_job;
 mod segment;
 mod shard;
@@ -25,6 +26,7 @@ use std::time::Duration;
 pub use deletion::*;
 pub use index::*;
 pub use index_request::*;
+pub use lpg_graph::*;
 pub use merge_job::*;
 pub use segment::*;
 pub use shard::*;

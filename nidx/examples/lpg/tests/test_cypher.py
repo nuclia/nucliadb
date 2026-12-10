@@ -86,7 +86,7 @@ class Service(nidx_pb2_grpc.NidxLPGServicer):
         if self.fail_find:
             context.abort(grpc.StatusCode.UNAVAILABLE, "search unavailable")
         self.requests.append(request)
-        assert request.graph_id == "graph"
+        assert request.tenant_id == "graph"
         records = [record for record in self.records if record.key.kind == request.kind]
         for field in ("label", "source", "target", "incident_node", "edge_type"):
             if request.HasField(field):
@@ -174,7 +174,7 @@ class Service(nidx_pb2_grpc.NidxLPGServicer):
     def GetRecords(
         self, request: nidx_pb2.GetRecordsRequest, context: grpc.ServicerContext
     ) -> nidx_pb2.GetRecordsResponse:
-        assert request.graph_id == "graph"
+        assert request.tenant_id == "graph"
         return nidx_pb2.GetRecordsResponse(
             records=[record for key in request.keys for record in self.records if record.key == key]
         )
@@ -415,7 +415,7 @@ def test_cli_over_grpc(queries) -> None:
                     "nidx.examples.lpg.cypher",
                     "--address",
                     f"127.0.0.1:{port}",
-                    "--graph-id",
+                    "--tenant",
                     "graph",
                     "--query",
                     queries[6],

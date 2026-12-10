@@ -16,6 +16,11 @@ import pytest
 
 @pytest.fixture(scope="session")
 def database_url() -> Iterator[str]:
+    if url := os.environ.get("LPG_TEST_DATABASE_URL"):
+        with psycopg.connect(url, connect_timeout=5) as connection:
+            connection.execute("SELECT 1")
+        yield url
+        return
     name = f"nidx-lpg-test-{uuid4().hex}"
     subprocess.run(
         [

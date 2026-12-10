@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Validate synthetic JSONL and load it into a remote Rust NidxLPG service.
 
-{"graph_id": "97c826fb-bc40-4342-b4b7-6c2187dfb443", "created": true, "tenant": "45e479cc-92ba-4a38-b9c2-da5c015778b4"}
+{"tenant": "45e479cc-92ba-4a38-b9c2-da5c015778b4"}
 
 """
 
@@ -25,7 +25,7 @@ from time import perf_counter
 from uuid import UUID, uuid4
 
 import grpc
-from nidx_protos import nidx_pb2, nidx_pb2_grpc, nodereader_pb2, noderesources_pb2, nodewriter_pb2
+from nidx_protos import nidx_pb2, nidx_pb2_grpc, nodewriter_pb2
 
 from nucliadb_protos import utils_pb2
 
@@ -65,12 +65,12 @@ def open_checkpoint(path: Path, *, resume: bool) -> Iterator[Checkpoint]:
                 "CREATE TABLE IF NOT EXISTS checkpoint (id INTEGER PRIMARY KEY, state TEXT NOT NULL)"
             )
             row = connection.execute("SELECT state FROM checkpoint WHERE id = 1").fetchone()
-            state = json.loads(row[0]) if row is not None else {"version": 1}
-            if not isinstance(state, dict) or state.get("version") != 1:
-                raise ValueError("Unsupported or invalid checkpoint")
+            state = json.loads(row[0]) if row is not None else {"version": 2}
+            if not isinstance(state, dict) or state.get("version") != 2:
+                raise ValueError("Unsupported or legacy shard-based checkpoint; start a new load")
         else:
             connection.execute("CREATE TABLE checkpoint (id INTEGER PRIMARY KEY, state TEXT NOT NULL)")
-            state = {"version": 1}
+            state = {"version": 2}
         checkpoint = Checkpoint(connection, path, state)
         checkpoint.save()
         yield checkpoint
@@ -450,13 +450,13 @@ def read_dataset(path: Path, checkpoint: Checkpoint | None = None) -> Iterator[D
 
 def batches(
     dataset: Dataset,
-    graph_id: str,
+    tenant_id: str,
     batch_size: int,
     skip: int = 0,
 ) -> Iterator[nidx_pb2.BulkLoadRequest]:
     if not 1 <= batch_size <= 1000:
         raise ValueError("batch_size must be between 1 and 1000")
-    request = nidx_pb2.BulkLoadRequest(graph_id=graph_id)
+    request = nidx_pb2.BulkLoadRequest(tenant_id=tenant_id)
     if not 0 <= skip <= dataset.node_count + dataset.edge_count:
         raise ValueError("resume position is outside the dataset")
     records = (
@@ -487,7 +487,7 @@ def batches(
             if request.records:
                 yield request
             request = nidx_pb2.BulkLoadRequest(
-                graph_id=graph_id, records=[record], endpoint_labels=required
+                tenant_id=tenant_id, records=[record], endpoint_labels=required
             )
             if request.ByteSize() > MAX_REQUEST_BYTES:
                 raise ValueError(
@@ -498,39 +498,31 @@ def batches(
 
 
 def load(
-    api: nidx_pb2_grpc.NidxApiStub,
     lpg: nidx_pb2_grpc.NidxLPGStub,
     dataset: Dataset,
     *,
-    graph_id: str | None,
     tenant: str | None,
     vectorset: str,
     batch_size: int,
     timeout: float,
-    shard_wait: float = 0,
+    startup_wait: float = 0,
     checkpoint: Checkpoint | None = None,
     retry_uncertain: bool = False,
     resume_after: int | None = None,
-    expected_tenant: str | None = None,
 ) -> str:
-    if checkpoint is None and (graph_id is None) == (tenant is None):
-        raise ValueError("Provide exactly one of graph_id or tenant")
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be finite and positive")
-    if not math.isfinite(shard_wait) or shard_wait < 0:
-        raise ValueError("shard_wait must be finite and nonnegative")
-    if expected_tenant is not None:
-        expected_tenant = str(UUID(expected_tenant))
-        if checkpoint is None:
-            raise ValueError("expected_tenant requires a checkpoint")
-        if tenant is not None and str(UUID(tenant)) != expected_tenant:
-            raise ValueError("Expected tenant does not match the requested tenant")
+    if not math.isfinite(startup_wait) or startup_wait < 0:
+        raise ValueError("startup_wait must be finite and nonnegative")
+    tenant = str(UUID(tenant)) if tenant is not None else None
+    require_existing = resume_after is not None
+    creating = False
     if checkpoint is not None:
         state = checkpoint.state
         if "digest" not in state:
-            if (graph_id is None) == (tenant is None):
-                raise ValueError("Provide exactly one of graph_id or tenant")
-            if resume_after is not None and (graph_id is None or not retry_uncertain):
+            if tenant is None:
+                raise ValueError("A tenant ID is required")
+            if resume_after is not None and not retry_uncertain:
                 raise ValueError("resume_after requires an existing graph and retry_uncertain")
             initial = resume_after or 0
             if not 0 <= initial <= dataset.node_count + dataset.edge_count:
@@ -540,10 +532,11 @@ def load(
                 nodes=dataset.node_count,
                 edges=dataset.edge_count,
                 vectorset=vectorset,
-                graph_id=str(UUID(graph_id)) if graph_id else None,
-                tenant=str(UUID(tenant)) if tenant else expected_tenant,
+                tenant=tenant,
                 acknowledged=initial,
                 status="ready",
+                graph_ready=False,
+                require_existing=require_existing,
             )
         else:
             if resume_after is not None:
@@ -555,71 +548,73 @@ def load(
                 or state.get("vectorset") != vectorset
             ):
                 raise ValueError("Checkpoint does not match the input dataset or vectorset")
-            saved_graph = state.get("graph_id")
             saved_tenant = state.get("tenant")
-            if expected_tenant is not None and saved_tenant != expected_tenant:
-                raise ValueError("Checkpoint tenant ID does not match")
-            if state.get("status") not in ("ready", "creating_shard", "in_flight"):
+            if not isinstance(saved_tenant, str):
+                raise ValueError("Checkpoint has no tenant ID")
+            saved_tenant = str(UUID(saved_tenant))
+            if state.get("status") not in ("ready", "creating_graph", "in_flight"):
                 raise ValueError("Invalid checkpoint status")
-            creating = state.get("status") == "creating_shard"
-            if graph_id is not None and not creating and str(UUID(graph_id)) != saved_graph:
-                raise ValueError("Checkpoint graph ID does not match")
-            if tenant is not None and str(UUID(tenant)) != saved_tenant:
+            creating = state.get("status") == "creating_graph"
+            if tenant is not None and tenant != saved_tenant:
                 raise ValueError("Checkpoint tenant ID does not match")
-            if creating:
-                if graph_id is None:
-                    raise ValueError(
-                        "Shard creation outcome is uncertain; resume with the recovered --graph-id"
-                    )
-                saved_graph = str(UUID(graph_id))
+            tenant = saved_tenant
             if state.get("status") == "in_flight" and not retry_uncertain:
                 raise ValueError(
                     "Previous batch outcome is uncertain; ensure it has finished, "
                     "then resume with --retry-uncertain"
                 )
-            if saved_graph is None and state.get("status") == "ready" and isinstance(saved_tenant, str):
-                graph_id = None
-                tenant = saved_tenant
-            elif isinstance(saved_graph, str):
-                graph_id = saved_graph
-                tenant = None
-            else:
-                raise ValueError("Checkpoint has no graph ID")
+            require_existing = bool(
+                state.get("require_existing")
+                or state.get("graph_ready")
+                or state.get("status") == "in_flight"
+            )
         acknowledged_value = checkpoint.state.get("acknowledged")
         if not isinstance(acknowledged_value, int) or isinstance(acknowledged_value, bool):
             raise ValueError("Invalid checkpoint position")
         initial = acknowledged_value
         if not 0 <= initial <= dataset.node_count + dataset.edge_count:
             raise ValueError("Invalid checkpoint position")
+        require_existing = require_existing or initial > 0
+        if creating and require_existing:
+            raise ValueError("Invalid checkpoint graph creation state")
     else:
         if resume_after is not None or retry_uncertain:
             raise ValueError("Resume options require a checkpoint")
         initial = 0
-    if tenant is not None or dataset.vector_dimension:
-        nonempty_string(vectorset)
+    if tenant is None:
+        raise ValueError("A tenant ID is required")
+    nonempty_string(vectorset)
     dataset.vectorset = vectorset if dataset.vector_dimension else ""
-    # Validate request sizes before creating a shard or submitting any writes.
+    # Validate request sizes before creating a graph or submitting any writes.
     with progress("preflight", batches_checked=0, checked_records=0) as preflight:
         checked_records = 0
-        preflight_graph = str(UUID(graph_id)) if graph_id else str(UUID(int=0))
         requests = (
-            batches(dataset, preflight_graph, batch_size, skip=initial)
+            batches(dataset, tenant, batch_size, skip=initial)
             if initial
-            else batches(dataset, preflight_graph, batch_size)
+            else batches(dataset, tenant, batch_size)
         )
         for count, request in enumerate(requests, 1):
             checked_records += len(request.records)
             preflight.update(batches_checked=count, checked_records=checked_records)
-    with progress("creating_shard" if tenant is not None else "checking_shard"):
-        if tenant is not None:
+    create_requested = False
+    with progress("checking_graph", tenant=tenant):
+        if not creating:
+            try:
+                info = lpg.GetGraph(nidx_pb2.GraphRequest(tenant_id=tenant), timeout=timeout)
+            except grpc.RpcError as error:
+                if error.code() != grpc.StatusCode.NOT_FOUND:
+                    raise
+                if require_existing:
+                    raise ValueError("Checkpoint graph is missing; no writes submitted") from error
+                creating = True
+        if creating:
             if checkpoint is not None:
-                checkpoint.save(status="creating_shard")
-            created = api.NewShard(
-                nodewriter_pb2.NewShardRequest(
-                    kbid=str(UUID(tenant)),
+                checkpoint.save(status="creating_graph")
+            info = lpg.CreateGraph(
+                nidx_pb2.CreateGraphRequest(
+                    tenant_id=tenant,
                     vectorsets_configs={
                         vectorset: nodewriter_pb2.VectorIndexConfig(
-                            # nidx requires a vector index even when no embeddings are supplied.
                             similarity=utils_pb2.COSINE,
                             vector_dimension=dataset.vector_dimension or 3,
                         )
@@ -627,41 +622,28 @@ def load(
                 ),
                 timeout=timeout,
             )
-            graph_id = str(UUID(created.id))
-            if checkpoint is not None:
-                checkpoint.save(graph_id=graph_id, status="ready")
-        else:
-            assert graph_id is not None
-            graph_id = str(UUID(graph_id))
-            shard = api.GetShard(
-                nodereader_pb2.GetShardRequest(shard_id=noderesources_pb2.ShardId(id=graph_id)),
-                timeout=timeout,
-            )
-            if checkpoint is not None:
-                actual_tenant = str(UUID(shard.metadata.kbid))
-                saved_tenant = checkpoint.state.get("tenant")
-                if saved_tenant is not None and saved_tenant != actual_tenant:
-                    raise ValueError("Checkpoint tenant does not match the graph")
-                checkpoint.save(tenant=actual_tenant, graph_id=graph_id, status="ready")
-            if dataset.vector_dimension:
-                available = api.ListVectorSets(noderesources_pb2.ShardId(id=graph_id), timeout=timeout)
-                if vectorset not in available.vectorsets:
-                    raise ValueError(f"Graph lacks vectorset {vectorset!r}; no writes submitted")
-    identity: dict[str, str | bool] = {"graph_id": graph_id, "created": tenant is not None}
-    if checkpoint is not None and isinstance(checkpoint.state.get("tenant"), str):
-        identity["tenant"] = str(checkpoint.state["tenant"])
-    elif tenant is not None:
-        identity["tenant"] = str(UUID(tenant))
-    print(json.dumps(identity), file=sys.stderr, flush=True)
-    if tenant is not None and shard_wait:
-        with progress("startup_wait", graph_id=graph_id, shard_wait_seconds=shard_wait):
-            time.sleep(shard_wait)
+            create_requested = True
+        if str(UUID(info.tenant_id)) != tenant:
+            raise RuntimeError("NidxLPG returned a graph for a different tenant")
+        if dataset.vector_dimension:
+            if vectorset not in info.vectorsets_configs:
+                raise ValueError(f"LPGraph lacks vectorset {vectorset!r}; no writes submitted")
+            if info.vectorsets_configs[vectorset].vector_dimension != dataset.vector_dimension:
+                raise ValueError(f"LPGraph vectorset {vectorset!r} has a different vector dimension")
+        if checkpoint is not None:
+            checkpoint.save(status="ready", graph_ready=True)
+    print(
+        json.dumps({"tenant": tenant, "create_requested": create_requested}), file=sys.stderr, flush=True
+    )
+    if create_requested and startup_wait:
+        with progress("startup_wait", tenant=tenant, startup_wait_seconds=startup_wait):
+            time.sleep(startup_wait)
     dataset.connection.execute("DELETE FROM acknowledged")
     acknowledged = initial
     submitted = 0
     total = dataset.node_count + dataset.edge_count
     progress_values: dict[str, str | int] = {
-        "graph_id": graph_id,
+        "tenant": tenant,
         "total": total,
         "acknowledged": acknowledged,
         "resumed_from": initial,
@@ -672,9 +654,9 @@ def load(
         progress_values["checkpoint"] = str(checkpoint.path)
     with progress("loading", **progress_values) as loading:
         requests = (
-            batches(dataset, graph_id, batch_size, skip=initial)
+            batches(dataset, tenant, batch_size, skip=initial)
             if initial
-            else batches(dataset, graph_id, batch_size)
+            else batches(dataset, tenant, batch_size)
         )
         for request in requests:
             expected = list(request.records)
@@ -685,18 +667,18 @@ def load(
                 response = lpg.BulkLoad(request, timeout=timeout)
             except grpc.RpcError as error:
                 raise RuntimeError(
-                    f"Graph {graph_id}: RPC failed after {acknowledged} acknowledged records; "
+                    f"Tenant {tenant}: RPC failed after {acknowledged} acknowledged records; "
                     f"current batch outcome is uncertain. No automatic recovery or retry. {error}"
                 ) from error
             if len(response.results) != len(expected):
-                raise RuntimeError(f"Graph {graph_id}: invalid result count; batch outcome is uncertain")
+                raise RuntimeError(f"Tenant {tenant}: invalid result count; batch outcome is uncertain")
             applied = sum(
                 result.status == nidx_pb2.LPG_OPERATION_STATUS_APPLIED for result in response.results
             )
             for record, result in zip(expected, response.results, strict=True):
                 if result.status != nidx_pb2.LPG_OPERATION_STATUS_APPLIED:
                     raise RuntimeError(
-                        f"Graph {graph_id}: {record.key.id} status={result.status} "
+                        f"Tenant {tenant}: {record.key.id} status={result.status} "
                         f"{result.error_code}: {result.error_message}; {acknowledged} previously acknowledged, "
                         f"{applied} applied in current batch. Earlier writes remain; no automatic retry."
                     )
@@ -707,7 +689,7 @@ def load(
             if checkpoint is not None:
                 checkpoint.save(status="ready", acknowledged=acknowledged, in_flight_records=0)
             loading.update(acknowledged=acknowledged, submitted_records=submitted, in_flight_records=0)
-    return graph_id
+    return tenant
 
 
 def main() -> None:
@@ -716,14 +698,8 @@ def main() -> None:
     parser.add_argument(
         "--address", required=True, help="Trusted plaintext API gRPC target, e.g. localhost:10000"
     )
-    target = parser.add_mutually_exclusive_group()
-    target.add_argument("--graph-id", help="Existing dedicated LPG shard UUID")
-    target.add_argument("--tenant", help="Tenant UUID for a new dedicated shard; generated if omitted")
+    parser.add_argument("--tenant", help="Tenant UUID; generated for a new load if omitted")
     parser.add_argument("--vectorset", help="Vectorset name (default: lpg-property-v1)")
-    parser.add_argument(
-        "--expected-tenant",
-        help="Verify an existing checkpoint's graph belongs to this tenant UUID",
-    )
     parser.add_argument(
         "--checkpoint", type=Path, help="Persistent checkpoint file (created only for a new load)"
     )
@@ -745,20 +721,20 @@ def main() -> None:
         help="Maximum records written per request; endpoint label references do not count (1-1000)",
     )
     parser.add_argument(
-        "--shard-wait",
+        "--startup-wait",
         type=float,
         default=5,
-        help="Optional seconds to pause after creating a shard, before writes (default: 5)",
+        help="Optional seconds to pause after creating a graph, before writes (default: 5)",
     )
     parser.add_argument("--timeout", type=float, help="Per-RPC seconds; default 30 * batch-size + 60")
     args = parser.parse_args()
-    if (
-        args.resume or args.retry_uncertain or args.resume_after is not None or args.expected_tenant
-    ) and not args.checkpoint:
-        parser.error("Resume options and --expected-tenant require --checkpoint")
-    if args.graph_id is None and args.tenant is None and not args.resume:
+    if (args.resume or args.retry_uncertain or args.resume_after is not None) and not args.checkpoint:
+        parser.error("Resume options require --checkpoint")
+    if args.tenant is None and not args.resume:
         args.tenant = str(uuid4())
     try:
+        if args.tenant is not None:
+            args.tenant = str(UUID(args.tenant))
         checkpoint_context = (
             open_checkpoint(args.checkpoint, resume=args.resume)
             if args.checkpoint
@@ -769,51 +745,38 @@ def main() -> None:
                 address = checkpoint.state.get("address")
                 if address is not None and address != args.address:
                     raise ValueError("Checkpoint API address does not match")
-                if not args.resume or "preparation_graph_id" not in checkpoint.state:
-                    if args.resume and args.graph_id is None and args.tenant is None:
+                if not args.resume or "preparation_tenant" not in checkpoint.state:
+                    if args.resume and args.tenant is None:
                         raise ValueError(
                             "Checkpoint preparation was interrupted before saving its target; "
-                            "resume with the original --graph-id or --tenant and bootstrap options"
+                            "resume with the original --tenant and bootstrap options"
                         )
                     if args.vectorset is None:
                         args.vectorset = "lpg-property-v1"
                     checkpoint.save(
                         address=args.address,
                         preparation_source=file_identity(args.input),
-                        preparation_graph_id=args.graph_id,
                         preparation_tenant=args.tenant,
                         preparation_resume_after=args.resume_after,
-                        preparation_expected_tenant=args.expected_tenant,
                         preparation_retry_uncertain=args.retry_uncertain,
                         preparation_vectorset=args.vectorset,
                     )
                 elif "digest" not in checkpoint.state:
                     if checkpoint.state.get("preparation_source") != file_identity(args.input):
                         raise ValueError("Checkpoint input file was replaced or changed")
-                    saved_graph = checkpoint.state.get("preparation_graph_id")
                     saved_tenant = checkpoint.state.get("preparation_tenant")
                     saved_count = checkpoint.state.get("preparation_resume_after")
-                    saved_expected_tenant = checkpoint.state.get("preparation_expected_tenant")
                     saved_vectorset = checkpoint.state.get("preparation_vectorset")
-                    if args.graph_id is not None and args.graph_id != saved_graph:
-                        raise ValueError("Checkpoint graph ID does not match")
                     if args.tenant is not None and args.tenant != saved_tenant:
                         raise ValueError("Checkpoint tenant ID does not match")
                     if args.resume_after is not None and args.resume_after != saved_count:
                         raise ValueError("Checkpoint initial resume position does not match")
-                    if (
-                        args.expected_tenant is not None
-                        and args.expected_tenant != saved_expected_tenant
-                    ):
-                        raise ValueError("Checkpoint tenant ID does not match")
                     if args.vectorset is not None and args.vectorset != saved_vectorset:
                         raise ValueError("Checkpoint vectorset does not match")
-                    if args.graph_id is None and args.tenant is None:
-                        args.graph_id, args.tenant = saved_graph, saved_tenant
+                    if args.tenant is None:
+                        args.tenant = saved_tenant
                     if args.resume_after is None:
                         args.resume_after = saved_count
-                    if args.expected_tenant is None:
-                        args.expected_tenant = saved_expected_tenant
                     if args.vectorset is None:
                         args.vectorset = saved_vectorset
                     args.retry_uncertain = args.retry_uncertain or bool(
@@ -827,36 +790,23 @@ def main() -> None:
                 read_dataset(args.input, checkpoint) as dataset,
                 grpc.insecure_channel(args.address) as channel,
             ):
-                graph_id = load(
-                    nidx_pb2_grpc.NidxApiStub(channel),
+                tenant_id = load(
                     nidx_pb2_grpc.NidxLPGStub(channel),
                     dataset,
-                    graph_id=args.graph_id,
                     tenant=args.tenant,
                     vectorset=args.vectorset,
                     batch_size=args.batch_size,
                     timeout=args.timeout if args.timeout is not None else 30 * args.batch_size + 60,
-                    shard_wait=args.shard_wait,
+                    startup_wait=args.startup_wait,
                     checkpoint=checkpoint,
                     retry_uncertain=args.retry_uncertain,
                     resume_after=args.resume_after,
-                    expected_tenant=args.expected_tenant,
                 )
                 nodes, edges = dataset.node_count, dataset.edge_count
-                checkpoint_tenant = checkpoint.state.get("tenant") if checkpoint is not None else None
     except (OSError, ValueError, RuntimeError, sqlite3.Error, grpc.RpcError) as error:
         print(f"Load failed: {error}", file=sys.stderr)
         raise SystemExit(1) from error
-    summary: dict[str, str | int] = {
-        "graph_id": graph_id,
-        "nodes": nodes,
-        "edges": edges,
-    }
-    if args.tenant is not None:
-        summary["tenant"] = str(UUID(args.tenant))
-    elif isinstance(checkpoint_tenant, str):
-        summary["tenant"] = checkpoint_tenant
-    print(json.dumps(summary))
+    print(json.dumps({"tenant": tenant_id, "nodes": nodes, "edges": edges}))
 
 
 if __name__ == "__main__":

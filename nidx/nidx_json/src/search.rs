@@ -17,7 +17,9 @@ use std::ops::Bound;
 
 use tantivy::Term;
 use tantivy::query::{AllQuery, BooleanQuery, FastFieldRangeQuery, Occur, Query, TermQuery};
-use tantivy::schema::{Field, IndexRecordOption};
+use tantivy::schema::{Facet, Field, IndexRecordOption};
+
+use crate::schema::JsonSchema;
 
 #[derive(Clone)]
 pub struct JsonPathFilter {
@@ -34,16 +36,22 @@ pub enum JsonPredicate {
     IntRange {
         lower: Option<i64>,
         upper: Option<i64>,
+        lower_inclusive: bool,
+        upper_inclusive: bool,
     },
     Float(f64),
     FloatRange {
         lower: Option<f64>,
         upper: Option<f64>,
+        lower_inclusive: bool,
+        upper_inclusive: bool,
     },
     Date(tantivy::DateTime),
     DateRange {
         lower: Option<tantivy::DateTime>,
         upper: Option<tantivy::DateTime>,
+        lower_inclusive: bool,
+        upper_inclusive: bool,
     },
 }
 
@@ -53,6 +61,7 @@ pub enum JsonFilterExpression {
     Or(Vec<JsonFilterExpression>),
     Not(Box<JsonFilterExpression>),
     Path(JsonPathFilter),
+    Facet(Facet),
 }
 
 #[derive(Clone)]
@@ -95,18 +104,30 @@ fn build_leaf_query(filter: &JsonPathFilter, json_field: Field) -> Box<dyn Query
             ))
         }
 
-        JsonPredicate::IntRange { lower, upper } => {
-            let build_bound = |opt: &Option<i64>| -> Bound<Term> {
+        JsonPredicate::IntRange {
+            lower,
+            upper,
+            lower_inclusive,
+            upper_inclusive,
+        } => {
+            let build_bound = |opt: &Option<i64>, inclusive: bool| -> Bound<Term> {
                 match opt {
                     None => Bound::Unbounded,
                     Some(v) => {
                         let mut term = Term::from_field_json_path(json_field, &path, false);
                         term.append_type_and_fast_value(*v);
-                        Bound::Included(term)
+                        if inclusive {
+                            Bound::Included(term)
+                        } else {
+                            Bound::Excluded(term)
+                        }
                     }
                 }
             };
-            Box::new(FastFieldRangeQuery::new(build_bound(lower), build_bound(upper)))
+            Box::new(FastFieldRangeQuery::new(
+                build_bound(lower, *lower_inclusive),
+                build_bound(upper, *upper_inclusive),
+            ))
         }
 
         JsonPredicate::Float(val) => {
@@ -119,18 +140,30 @@ fn build_leaf_query(filter: &JsonPathFilter, json_field: Field) -> Box<dyn Query
             ))
         }
 
-        JsonPredicate::FloatRange { lower, upper } => {
-            let build_bound = |opt: &Option<f64>| -> Bound<Term> {
+        JsonPredicate::FloatRange {
+            lower,
+            upper,
+            lower_inclusive,
+            upper_inclusive,
+        } => {
+            let build_bound = |opt: &Option<f64>, inclusive: bool| -> Bound<Term> {
                 match opt {
                     None => Bound::Unbounded,
                     Some(v) => {
                         let mut term = Term::from_field_json_path(json_field, &path, false);
                         term.append_type_and_fast_value(*v);
-                        Bound::Included(term)
+                        if inclusive {
+                            Bound::Included(term)
+                        } else {
+                            Bound::Excluded(term)
+                        }
                     }
                 }
             };
-            Box::new(FastFieldRangeQuery::new(build_bound(lower), build_bound(upper)))
+            Box::new(FastFieldRangeQuery::new(
+                build_bound(lower, *lower_inclusive),
+                build_bound(upper, *upper_inclusive),
+            ))
         }
 
         JsonPredicate::Date(val) => {
@@ -143,29 +176,45 @@ fn build_leaf_query(filter: &JsonPathFilter, json_field: Field) -> Box<dyn Query
             ))
         }
 
-        JsonPredicate::DateRange { lower, upper } => {
-            let build_bound = |opt: &Option<tantivy::DateTime>| -> Bound<Term> {
+        JsonPredicate::DateRange {
+            lower,
+            upper,
+            lower_inclusive,
+            upper_inclusive,
+        } => {
+            let build_bound = |opt: &Option<tantivy::DateTime>, inclusive: bool| -> Bound<Term> {
                 match opt {
                     None => Bound::Unbounded,
                     Some(v) => {
                         let mut term = Term::from_field_json_path(json_field, &path, false);
                         term.append_type_and_fast_value(*v);
-                        Bound::Included(term)
+                        if inclusive {
+                            Bound::Included(term)
+                        } else {
+                            Bound::Excluded(term)
+                        }
                     }
                 }
             };
-            Box::new(FastFieldRangeQuery::new(build_bound(lower), build_bound(upper)))
+            Box::new(FastFieldRangeQuery::new(
+                build_bound(lower, *lower_inclusive),
+                build_bound(upper, *upper_inclusive),
+            ))
         }
     }
 }
-pub(crate) fn build_tantivy_query(expr: &JsonFilterExpression, json_field: Field) -> Box<dyn Query> {
+pub(crate) fn build_tantivy_query(expr: &JsonFilterExpression, schema: &JsonSchema) -> Box<dyn Query> {
     match expr {
-        JsonFilterExpression::Path(filter) => build_leaf_query(filter, json_field),
+        JsonFilterExpression::Path(filter) => build_leaf_query(filter, schema.json),
+        JsonFilterExpression::Facet(facet) => Box::new(TermQuery::new(
+            Term::from_facet(schema.facets, facet),
+            IndexRecordOption::Basic,
+        )),
 
         JsonFilterExpression::And(children) => {
             let clauses: Vec<(Occur, Box<dyn Query>)> = children
                 .iter()
-                .map(|child| (Occur::Must, build_tantivy_query(child, json_field)))
+                .map(|child| (Occur::Must, build_tantivy_query(child, schema)))
                 .collect();
             Box::new(BooleanQuery::new(clauses))
         }
@@ -173,7 +222,7 @@ pub(crate) fn build_tantivy_query(expr: &JsonFilterExpression, json_field: Field
         JsonFilterExpression::Or(children) => {
             let clauses: Vec<(Occur, Box<dyn Query>)> = children
                 .iter()
-                .map(|child| (Occur::Should, build_tantivy_query(child, json_field)))
+                .map(|child| (Occur::Should, build_tantivy_query(child, schema)))
                 .collect();
             Box::new(BooleanQuery::new(clauses))
         }
@@ -183,7 +232,7 @@ pub(crate) fn build_tantivy_query(expr: &JsonFilterExpression, json_field: Field
             // Wrap the negated sub-query with an AllQuery positive clause.
             let clauses: Vec<(Occur, Box<dyn Query>)> = vec![
                 (Occur::Must, Box::new(AllQuery)),
-                (Occur::MustNot, build_tantivy_query(inner, json_field)),
+                (Occur::MustNot, build_tantivy_query(inner, schema)),
             ];
             Box::new(BooleanQuery::new(clauses))
         }
@@ -287,7 +336,7 @@ mod tests {
     }
 
     fn search(svc: &JsonReaderService, expr: JsonFilterExpression) -> HashSet<Uuid> {
-        let query = build_tantivy_query(&expr, svc.schema.json);
+        let query = build_tantivy_query(&expr, &svc.schema);
         svc.search(&*query).expect("search failed").into_iter().collect()
     }
 
@@ -304,7 +353,7 @@ mod tests {
         let (svc, apple, _banana, cherry) = build_test_index();
         let query = build_tantivy_query(
             &path("t/product", "available", JsonPredicate::Boolean(true)),
-            svc.schema.json,
+            &svc.schema,
         );
         assert_eq!(svc.search_page(&*query, None, 1).unwrap(), vec![apple]);
         assert_eq!(svc.search_page(&*query, Some(apple), 2).unwrap(), vec![cherry]);
@@ -372,6 +421,8 @@ mod tests {
                 JsonPredicate::IntRange {
                     lower: Some(80),
                     upper: Some(150),
+                    lower_inclusive: true,
+                    upper_inclusive: true,
                 },
             ),
         );
@@ -391,11 +442,34 @@ mod tests {
                 JsonPredicate::IntRange {
                     lower: Some(150),
                     upper: None,
+                    lower_inclusive: true,
+                    upper_inclusive: true,
                 },
             ),
         );
         assert!(results.contains(&apple));
         assert!(results.contains(&cherry));
+    }
+
+    #[test]
+    fn test_int_range_exclusive_bounds() {
+        let (svc, apple, banana, cherry) = build_test_index();
+        let results = search(
+            &svc,
+            path(
+                "t/product",
+                "price",
+                JsonPredicate::IntRange {
+                    lower: Some(80),
+                    upper: Some(200),
+                    lower_inclusive: false,
+                    upper_inclusive: false,
+                },
+            ),
+        );
+        assert!(results.contains(&apple));
+        assert!(!results.contains(&banana));
+        assert!(!results.contains(&cherry));
     }
 
     #[test]
@@ -418,6 +492,8 @@ mod tests {
                 JsonPredicate::FloatRange {
                     lower: Some(4.0),
                     upper: Some(5.0),
+                    lower_inclusive: true,
+                    upper_inclusive: true,
                 },
             ),
         );
@@ -451,6 +527,8 @@ mod tests {
                 JsonPredicate::IntRange {
                     lower: None,
                     upper: Some(150),
+                    lower_inclusive: true,
+                    upper_inclusive: true,
                 },
             ),
         ]);
@@ -488,6 +566,8 @@ mod tests {
                     JsonPredicate::IntRange {
                         lower: None,
                         upper: Some(150),
+                        lower_inclusive: true,
+                        upper_inclusive: true,
                     },
                 ),
             ]),
@@ -614,6 +694,8 @@ mod tests {
                 JsonPredicate::DateRange {
                     lower: Some(tantivy::DateTime::from_timestamp_secs(1609459200)), // 2021
                     upper: Some(tantivy::DateTime::from_timestamp_secs(1672531200)), // 2023
+                    lower_inclusive: true,
+                    upper_inclusive: true,
                 },
             ),
         );
@@ -632,6 +714,8 @@ mod tests {
                 JsonPredicate::DateRange {
                     lower: Some(tantivy::DateTime::from_timestamp_secs(1640995200)), // 2022
                     upper: None,
+                    lower_inclusive: true,
+                    upper_inclusive: true,
                 },
             ),
         );
@@ -652,6 +736,8 @@ mod tests {
                 JsonPredicate::DateRange {
                     lower: None,
                     upper: Some(tantivy::DateTime::from_timestamp_secs(1609459200)), // 2021
+                    lower_inclusive: true,
+                    upper_inclusive: true,
                 },
             ),
         );

@@ -202,11 +202,11 @@ impl NidxSearcher for SearchServer {
         }
     }
 
-    async fn lpg_get_records(&self, request: Request<GetRecordsRequest>) -> Result<Response<GetRecordsResponse>> {
+    async fn lpg_get_records(&self, request: Request<ShardGetRecordsRequest>) -> Result<Response<GetRecordsResponse>> {
         let message = request.get_ref();
-        let shard_id = Uuid::parse_str(&message.graph_id).map_err(|_| Status::invalid_argument("invalid graph ID"))?;
+        let shard_id = Uuid::parse_str(&message.shard_id).map_err(|_| Status::invalid_argument("invalid shard ID"))?;
         for key in &message.keys {
-            crate::lpg::resource_id(&shard_id.to_string(), key)?;
+            crate::lpg::validate_key(key)?;
         }
         shard_request! {
             "lpg_get_records",
@@ -219,38 +219,67 @@ impl NidxSearcher for SearchServer {
         }
     }
 
+    async fn lpg_resolve_records(
+        &self,
+        request: Request<ShardGetRecordsRequest>,
+    ) -> Result<Response<ResolveRecordsResponse>> {
+        let message = request.get_ref();
+        let shard_id = Uuid::parse_str(&message.shard_id).map_err(|_| Status::invalid_argument("invalid shard ID"))?;
+        for key in &message.keys {
+            crate::lpg::validate_key(key)?;
+        }
+        shard_request! {
+            "lpg_resolve_records",
+            self,
+            request,
+            shard_id,
+            LOCAL => shard_lpg::resolve_records(Arc::clone(&self.index_cache), message.clone()).await.map(|records| {
+                ResolveRecordsResponse {
+                    records: records.into_iter().map(|(rid, record)| ResolvedLpgRecord {
+                        resource_id: rid.simple().to_string(),
+                        key: record.key,
+                        labels: record.labels,
+                        edge_type: record.edge_type,
+                    }).collect(),
+                }
+            }),
+            REMOTE => lpg_resolve_records,
+            REMOTE_ERROR => NidxError::GrpcError
+        }
+    }
+
     async fn lpg_find_records(
         &self,
-        mut request: Request<FindRecordsRequest>,
+        request: Request<ShardFindRecordsRequest>,
     ) -> Result<Response<FindRecordsResponse>> {
         let shard_id =
-            Uuid::parse_str(&request.get_ref().graph_id).map_err(|_| Status::invalid_argument("invalid graph ID"))?;
-        request.get_mut().graph_id = shard_id.to_string();
+            Uuid::parse_str(&request.get_ref().shard_id).map_err(|_| Status::invalid_argument("invalid shard ID"))?;
         let message = request.get_ref();
-        shard_lpg::validate_find(message)?;
+        let query = message.query.as_ref().ok_or_else(|| Status::invalid_argument("query required"))?;
+        shard_lpg::validate_find(query)?;
         shard_request! {
             "lpg_find_records",
             self,
             request,
             shard_id,
-            LOCAL => shard_lpg::find_records(Arc::clone(&self.index_cache), message.clone()).await,
+            LOCAL => shard_lpg::find_records(Arc::clone(&self.index_cache), shard_id, query.clone()).await,
             REMOTE => lpg_find_records,
             REMOTE_ERROR => NidxError::GrpcError
         }
     }
 
-    async fn lpg_expand(&self, mut request: Request<ExpandRequest>) -> Result<Response<ExpandResponse>> {
+    async fn lpg_expand(&self, request: Request<ShardExpandRequest>) -> Result<Response<ExpandResponse>> {
         let shard_id =
-            Uuid::parse_str(&request.get_ref().graph_id).map_err(|_| Status::invalid_argument("invalid graph ID"))?;
-        request.get_mut().graph_id = shard_id.to_string();
+            Uuid::parse_str(&request.get_ref().shard_id).map_err(|_| Status::invalid_argument("invalid shard ID"))?;
         let message = request.get_ref();
-        crate::lpg::expand_filter(message)?;
+        let query = message.query.as_ref().ok_or_else(|| Status::invalid_argument("query required"))?;
+        crate::lpg::expand_filter(query)?;
         shard_request! {
             "lpg_expand",
             self,
             request,
             shard_id,
-            LOCAL => shard_lpg::expand(Arc::clone(&self.index_cache), message.clone()).await,
+            LOCAL => shard_lpg::expand(Arc::clone(&self.index_cache), shard_id, query.clone()).await,
             REMOTE => lpg_expand,
             REMOTE_ERROR => NidxError::GrpcError
         }
@@ -258,19 +287,19 @@ impl NidxSearcher for SearchServer {
 
     async fn lpg_shortest_path(
         &self,
-        mut request: Request<ShortestPathRequest>,
+        request: Request<ShardShortestPathRequest>,
     ) -> Result<Response<ShortestPathResponse>> {
         let shard_id =
-            Uuid::parse_str(&request.get_ref().graph_id).map_err(|_| Status::invalid_argument("invalid graph ID"))?;
-        request.get_mut().graph_id = shard_id.to_string();
+            Uuid::parse_str(&request.get_ref().shard_id).map_err(|_| Status::invalid_argument("invalid shard ID"))?;
         let message = request.get_ref();
-        crate::lpg::validate_shortest_path(message)?;
+        let query = message.query.as_ref().ok_or_else(|| Status::invalid_argument("query required"))?;
+        crate::lpg::validate_shortest_path(query)?;
         shard_request! {
             "lpg_shortest_path",
             self,
             request,
             shard_id,
-            LOCAL => shard_lpg::shortest_path(Arc::clone(&self.index_cache), message.clone()).await,
+            LOCAL => shard_lpg::shortest_path(Arc::clone(&self.index_cache), shard_id, query.clone()).await,
             REMOTE => lpg_shortest_path,
             REMOTE_ERROR => NidxError::GrpcError
         }
@@ -278,19 +307,19 @@ impl NidxSearcher for SearchServer {
 
     async fn lpg_search_chunks(
         &self,
-        mut request: Request<SearchChunksRequest>,
+        request: Request<ShardSearchChunksRequest>,
     ) -> Result<Response<SearchChunksResponse>> {
         let shard_id =
-            Uuid::parse_str(&request.get_ref().graph_id).map_err(|_| Status::invalid_argument("invalid graph ID"))?;
-        request.get_mut().graph_id = shard_id.to_string();
+            Uuid::parse_str(&request.get_ref().shard_id).map_err(|_| Status::invalid_argument("invalid shard ID"))?;
         let message = request.get_ref();
-        crate::lpg::validate_search(message)?;
+        let query = message.query.as_ref().ok_or_else(|| Status::invalid_argument("query required"))?;
+        crate::lpg::validate_search(query)?;
         shard_request! {
             "lpg_search_chunks",
             self,
             request,
             shard_id,
-            LOCAL => shard_lpg::search_chunks(Arc::clone(&self.index_cache), message.clone()).await,
+            LOCAL => shard_lpg::search_chunks(Arc::clone(&self.index_cache), shard_id, query.clone()).await,
             REMOTE => lpg_search_chunks,
             REMOTE_ERROR => NidxError::GrpcError
         }

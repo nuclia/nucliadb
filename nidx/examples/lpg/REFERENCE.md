@@ -4,7 +4,7 @@
 
 This page covers API semantics, configuration, loading, storage internals,
 examples, and limitations for the Rust `NidxLPG` service and its Python
-`Graph` facade. Python delegates persistence and indexing to the service;
+`LPGraph` facade. Python delegates persistence and indexing to the service;
 there is no separate Python storage implementation.
 
 ## Table of contents
@@ -42,10 +42,22 @@ the same metadata and segment storage; the API does **not** upload to or need
 access to the indexer's input object store. Treat both listeners as trusted
 internal services; this API does not add authentication or authorization.
 
-Create a dedicated shard using `NidxApi.NewShard`, and use the returned ID as
-the opaque `graph_id`. Do not mix LPG records with other clients' resources in
-that shard. Graph creation/deletion and graph-to-shard mapping are not yet
-part of NidxLPG.
+Each tenant has one graph. Create it with `NidxLPG.CreateGraph`, supplying a
+tenant UUID and at least one vectorset configuration. Repeating creation with
+the same configuration is idempotent; a different configuration fails.
+`ListGraphs` enumerates active tenant graphs and their vector configurations
+in UUID order. `page_size` defaults to 100 (maximum 1000); pass the response's
+`next_page_token` to continue until it is empty. Pages are not a snapshot.
+Soft-deleted backing partitions are excluded. Like the other LPG APIs,
+listing is trusted/internal and has no tenant authorization.
+`GetGraph` returns the tenant and configuration, and `DeleteGraph` removes the
+graph idempotently. Mutations and queries use `tenant_id`; they never require a
+physical identifier. PostgreSQL metadata maps the tenant to one internal
+partition. The mapping migration does not adopt existing LPG shards, and older
+shard-based clients must be updated and their protobuf bindings regenerated.
+Reload legacy LPG data into tenant graphs rather than reusing old index segments:
+numeric properties now use type-specific index paths so integer and float
+predicates remain distinct.
 
 * `LPGOperation` is the normal mutation RPC. Its ordered batch supports full node
   and edge upserts, record/node deletion, and text-property patches. A batch
@@ -77,14 +89,14 @@ part of NidxLPG.
   endpoints reprojects the relation.
 * `GetRecords` returns found records in request order, omitting missing keys
   and preserving duplicate requested keys. Properties support string, int64,
-  finite double, bool, string list, null, datetime string and stored ranges.
+  finite double, bool, string list, null, datetime string, taxonomy paths and stored ranges.
   Datetime values must be RFC 3339 instants (naive values are UTC); stored
   date-range properties remain opaque strings.
   The API delegates to the internal `NidxSearcher.LPGGetRecords` endpoint,
-  which routes to a shard replica and hydrates records directly from its cached
-  text index. Deploy the updated searcher before the API; regenerate Python
+  which routes to a shard replica, derives resource UUIDs from the graph and
+  `(kind, client ID)`, and hydrates matching records from its cached text index.
+  Deploy the updated searcher before the API; regenerate Python
   bindings with `make protos` when calling this internal endpoint from Python.
-  Chunk search still executes in the API for now.
 * `FindRecords` finds nodes or edges by record-local scalar/date equality,
   string-list membership, numeric/date range filters, labels, and edge source, target, type or incident
   node. Parallel edges remain separate; a self-loop matches incident-node
@@ -110,39 +122,57 @@ part of NidxLPG.
 * `ShortestPath` uses bounded bidirectional BFS on `Expand` to find one
   unweighted shortest path, with edge and node pre-filters.
 * `SearchChunks` supports text, vector and reciprocal-rank-fused hybrid search,
-  optional kind/property and record-local property filters, and `top_k`.
+  required node/edge kind, optional property and record-local property filters,
+  and `top_k`.
   The shard-local `LPGSearchChunks` endpoint ranks bounded candidate windows
-  and hydrates only final hits. More matching chunks do not cause an error.
+  directly through the LPG index-search path, without the document/RAG shard
+  planner, and hydrates only final hits. More matching chunks do not cause an error.
   A response over 3 MiB or a final candidate changing during hydration fails
   explicitly. Deploy the updated searcher before the API.
+  Kind and property restrictions use a hierarchical label stored on every
+  chunk paragraph and vector, `/lpg/{node|edge}/p_<hex property name>`: the
+  paragraph index matches it as a facet and the vector index as one label
+  posting list, so unfiltered searches never touch the JSON index. Only
+  record property filters run a JSON query whose matching resource UUIDs are
+  then joined against the paragraph and vector indexes; that join scales with
+  the number of matching records, so prefer selective filters. Chunks indexed
+  before these labels existed are not found by search: reload such graphs.
 
 Within `LPGOperation`, edge deletion is idempotent and deletes only that edge;
-node deletion rejects nodes with incoming, outgoing, or self-loop edges.
-Clients must delete all incident edges before deleting the node. Ordered
-operations in the same batch can delete edges before their node. The text-patch
-operation adds, replaces or clears chunks and embeddings. Replacing chunks
+node deletion rejects nodes with visible incoming, outgoing, or self-loop edges.
+Clients must delete all incident edges and wait for their deletion to become
+visible before deleting the node. The text-patch operation adds, replaces or
+clears chunks and embeddings. Replacing chunks
 without embeddings clears their old vectors; embedding-only patches require
 existing chunks. Unchanged text properties retain vectors. This is a
 read-modify-write, not a conditional update.
 
 Mutations are serialized per graph **within one API instance**. Each ordinary
-`LPGOperation` mutation is submitted directly to the indexer, then waits up to 30 seconds for its
-envelope and JSON/paragraph projection to become visible (or absent for a
-deletion). There is no persisted mutation journal or automatic replay, including
-after a process restart. A timeout or downstream error is an uncertain outcome,
+`LPGOperation` mutation returns after the indexer acknowledges it, without
+polling stored records or any search index for visibility. No visibility tokens
+are added to the indexed data. Serialization orders submissions, not visibility;
+topology validation uses searchable state and is not transactional.
+There is no persisted mutation journal or automatic replay, including after a
+process restart. A timeout or downstream error is an uncertain outcome,
 not a rollback; clients must retry the operation. An unrelated later mutation
 does not retry earlier work. Resolve uncertain writes before submitting dependent
-changes: a late completion can otherwise overwrite newer data. Operation batches
-stop at the first failure and skip remaining operations, without rolling back
+changes: a late completion can otherwise overwrite newer data. Dependent writes
+(including operations in one batch) can observe stale records or topology;
+clients must wait for the needed state to become visible before submitting them.
+Resource UUIDs are derived deterministically from the graph and client key, so
+retries use the same resource ID. Type checks still consult searchable state
+and can miss a prior write that is not yet visible.
+Operation batches stop at the first failure and skip remaining operations, without rolling back
 earlier ones.
-This visibility check does not verify vector projections, and independent
+Acknowledgements do not guarantee visibility in any index, and independent
 reads and multi-page queries are not snapshots.
-`BulkLoad` instead returns after indexer acknowledgement without waiting for
-search visibility; see [stateless bulk loading](#stateless-bulk-loading).
+`BulkLoad` likewise returns after indexer acknowledgement; see
+[stateless bulk loading](#stateless-bulk-loading).
 
 These safeguards do **not** coordinate API replicas or direct external writes.
 Use one API writer instance per graph and do not mix other writers in the
-shard; multiple instances can race endpoint checks and deletion.
+shard; multiple instances can race endpoint checks and deletion. Coordinate
+graph deletion or recreation with in-flight requests as well.
 Existing Indexer request expiry and late completion can also break
 ordering after prolonged failures. There are no conditional writes,
 multi-record transactions, or cross-replica isolation. Errors from downstream
@@ -164,7 +194,7 @@ string lists. This is a typed LPG API, not the Cypher numeric comparison layer.
 ```python
 response = client.Expand(
     nidx_pb2.ExpandRequest(
-        graph_id=graph_id,
+        tenant_id=tenant_id,
         node_ids=["p1", "p2"],
         direction=nidx_pb2.LPG_OUTGOING,
         edge_types=["WORKS_FOR"],
@@ -237,6 +267,74 @@ queries:
 After changing the protocol locally, `make protos` regenerates the Python
 bindings. Cargo generates the Rust bindings automatically.
 
+### Taxonomy properties
+
+Taxonomies are typed, record-local hierarchical properties. No graph-wide
+schema, term registry or label-to-term mapping is required. Node labels remain
+required and immutable; taxonomy properties are mutable and replaced by a full
+upsert, like ordinary properties. Text-only patches preserve them.
+
+```python
+from nidx.examples.lpg.storage import PropertyFilter, Taxonomy
+
+graph.upsert_node(
+    id="lion",
+    labels=["Animal"],
+    properties={
+        "sound": "roar",
+        "dangerous": True,
+        "specie": Taxonomy("/animal/mammal/carnivor/felins/bigfelinsroar"),
+        "ecologia": Taxonomy("/org/consumer/secondari/alfa"),
+        "conservacio": Taxonomy(["/evaluated/indanger/vulnerable"]),
+    },
+)
+filters = [
+    PropertyFilter("conservacio", "in", value="/evaluated/indanger"),
+    PropertyFilter("dangerous", "eq", value=True),
+]
+nodes = graph.find("node", *filters)
+page = graph.find_page("node", *filters, page_size=100)
+# Search still requires text, a vector, or both, and searchable text chunks.
+hits = graph.search(kind="node", text="conservation", filters=filters)
+neighbors = graph.expand(["zoo"], direction="outgoing", neighbor_filters=filters)
+path = graph.shortest_path(
+    "zoo", "lion", direction="outgoing", node_filters=filters,
+    node_filter_scope="intermediate",
+)
+```
+
+`Taxonomy` accepts one path string or a sequence of strings and returns paths
+as a tuple on reads. An empty sequence represents no classifications.
+The protobuf equivalents are
+`LpgProperty(taxonomy=LpgTaxonomy(paths=[...]))` and
+`LpgPropertyFilter(property="conservacio", taxonomy_in="/evaluated/indanger")`.
+These are explicit types: an ordinary string or string-list property never
+matches a taxonomy `in` predicate, even when its value looks like a path.
+
+Paths are absolute and case-sensitive. Segments cannot be empty; trailing
+slashes, doubled separators, backslashes and control characters are rejected.
+Spaces and Unicode within segments are allowed. `/` is the taxonomy root and
+matches any nonempty taxonomy value for the requested property. Missing
+properties, empty taxonomies and unknown subtrees do not match.
+Membership includes the requested path itself and its descendants, with segment
+boundaries: `/evaluated/indanger/vulnerable` matches `/evaluated/indanger`, but
+`/evaluated/indangerous` does not. Multiple stored paths are ORed; separate
+filters are ANDed. Booleans remain typed: use `True`, not `"True"`.
+
+Taxonomy facets are namespaced by property name and indexed alongside the JSON
+resource document, separately from ordinary JSON property values. Tantivy indexes
+the ancestor prefixes, so queries need only the exact subtree path, not all its
+leaves. Isolated nodes are included; edge relation facets are not involved.
+The same predicate is used for pagination, expansion neighbor filters,
+shortest-path node eligibility, text/vector prefiltering and hydrated-record
+rechecks. Expansion candidate limits still apply before neighbor filtering.
+
+Replacing or removing a taxonomy on upsert replaces its indexed facets.
+Changes retain the existing asynchronous visibility and non-snapshot read
+semantics. This adds a field to the JSON index schema: recreate/reload prototype
+graphs and rebuild the API, indexer and searcher together rather than mixing
+old-schema segments or binaries. Regenerate Python bindings with `make protos`.
+
 ### Shortest paths
 
 `NidxLPG.ShortestPath` returns one unweighted shortest path between two node
@@ -255,7 +353,7 @@ between equally short valid paths are arbitrary.
 ```python
 response = client.ShortestPath(
     nidx_pb2.ShortestPathRequest(
-        graph_id=graph_id,
+        tenant_id=tenant_id,
         source="p1",
         target="p3",
         direction=nidx_pb2.LPG_BOTH,
@@ -359,13 +457,13 @@ while booleans are distinct from numbers. Missing/null properties do not match.
 
 ```sh
 .venv/bin/python -m nidx.examples.lpg.cypher \
-  --address 127.0.0.1:10000 --graph-id "$GRAPH_ID" \
+  --address 127.0.0.1:10000 --tenant "$TENANT_ID" \
   --query 'MATCH (p:Person {email: $email}) RETURN p' \
   --parameters '{"email":"alice@example.com"}'
 .venv/bin/python -m pytest nidx/examples/lpg/tests/test_cypher.py -q
 ```
 
-In Python, construct `Cypher(nidx_pb2_grpc.NidxLPGStub(channel), graph_id)` and
+In Python, construct `Cypher(nidx_pb2_grpc.NidxLPGStub(channel), tenant_id)` and
 call `execute(query, parameters)`. The result is a list of rows keyed by Cypher
 return expressions/aliases. Nodes and relationships are `LpgRecord` protobufs;
 paths contain ordered `nodes` and `relationships`. CLI output uses protobuf
@@ -408,13 +506,14 @@ on dynamically allocated loopback ports:
 .venv/bin/python -m pytest nidx/examples/lpg/tests/test_cypher_integration.py -q
 ```
 
-The test creates a shard with a fresh tenant ID, populates a small graph,
-executes the queries, and deletes that shard afterward. Fixtures shut down the
-services and remove the container, including on failure. Docker, Cargo and the
-nidx Rust build prerequisites are required; no external service configuration
-or `LPG_TEST_API_ADDRESS` is needed.
+The test creates a graph with a fresh tenant ID, populates it, executes the
+queries, and deletes the graph afterward. Fixtures shut down the services and
+remove the container, including on failure. Set `LPG_TEST_DATABASE_URL` to use
+a dedicated disposable PostgreSQL database instead of starting Docker. Cargo
+and the nidx Rust build prerequisites are required; `LPG_TEST_API_ADDRESS`
+is not needed.
 
-`storage.py` provides the `Graph` Python facade for these RPCs.
+`storage.py` provides the `LPGraph` Python facade for these RPCs.
 `test_storage.py` exercises it against the real Rust service using the same
 self-starting PostgreSQL/API/indexer/searcher fixture as the Cypher tests.
 There is no embedded storage fallback or legacy-backed mock.
@@ -428,9 +527,8 @@ SQLX_OFFLINE=true cargo check -p nidx --no-default-features --test test_integrat
 SQLX_OFFLINE=true cargo test -p nidx --no-default-features --test test_integration integration::lpg:: -- --test-threads=1
 ```
 
-The lifecycle integration suite previously passed against a disposable loopback
-PostgreSQL 16 container; the deletion and retry tests require a
-separate run. Never point them at a production or shared database.
+The SQLx tests create and drop databases in the target PostgreSQL cluster.
+Never point them at a production or shared cluster.
 
 ## Run
 
@@ -440,9 +538,10 @@ The repository's `uv sync --group nidx` sets up the workspace. The Python
 facade itself does not import the embedded binding. Docker, Cargo, the nidx
 Rust build prerequisites, and workspace test dependencies are needed for tests.
 
-The integration suites share a disposable, loopback-only PostgreSQL container
-and real Rust API/indexer/searcher for each test session. Tests create isolated
-graphs; fixtures stop the services and remove the container afterward:
+The integration suites normally start a disposable, loopback-only PostgreSQL
+container and real Rust API/indexer/searcher for each test session. Alternatively,
+set `LPG_TEST_DATABASE_URL` to a dedicated disposable database. Tests create
+isolated graphs; fixtures stop the services and remove their container afterward:
 
 ```sh
 .venv/bin/python -m pytest \
@@ -460,12 +559,12 @@ trusted API address:
 .venv/bin/python -m nidx.examples.lpg.demo --address 127.0.0.1:10000
 ```
 
-The demo creates a new tenant and shard with an illustrative Progress
+The demo creates a new tenant and graph with an illustrative Progress
 organization, then shows property discovery, text/vector/hybrid search,
 expansion, shortest paths, seven Cypher query shapes, and explicit node deletion.
 Reporting links and other details are illustrative, and its toy vectors
-demonstrate search mechanics rather than semantic relevance. It prints the tenant UUID and shard ID;
-keep these to reconnect. Persistence and service lifecycle belong to the Rust
+demonstrate search mechanics rather than semantic relevance. It prints the tenant UUID;
+keep it to reconnect. Persistence and service lifecycle belong to the Rust
 deployment, not the Python client. The connection is plaintext and has no
 credentials; use only trusted internal endpoints or a secure tunnel.
 
@@ -533,7 +632,7 @@ scratch filesystem with sufficient free space.
 Each line is one node or edge JSON object. `properties` contains scalar values
 and string lists. `text_chunks` maps property names to ordered text chunks.
 Nodes carry `labels`; edges carry `source`, `edge_type`, and `target`.
-These field names follow `Graph.upsert_node` / `upsert_edge` arguments;
+These field names follow `LPGraph.upsert_node` / `upsert_edge` arguments;
 the facade supports both scalars and string lists. The loader below maps directly
 to the Rust RPC types.
 This is **not** protobuf JSON or a Rust RPC payload.
@@ -580,26 +679,21 @@ running with the indexer/searcher configuration described above.
 From the repository root:
 
 ```sh
-# Generate a tenant UUID, create a dedicated shard and load the example's synthetic.jsonl:
+# Generate a tenant UUID, create its graph, and load the example's synthetic.jsonl:
 .venv/bin/python -m nidx.examples.lpg.load_data \
   --address 127.0.0.1:10000
 
-# Optionally choose the tenant UUID explicitly:
+# Load into the chosen tenant's graph, creating it if necessary:
 .venv/bin/python -m nidx.examples.lpg.load_data \
-  --address 127.0.0.1:10000 --tenant <tenant-uuid>
-
-# Alternatively, load into an existing dedicated LPG shard:
-.venv/bin/python -m nidx.examples.lpg.load_data \
-  --address 127.0.0.1:10000 --graph-id <shard-uuid> \
+  --address 127.0.0.1:10000 --tenant <tenant-uuid> \
   --input nidx/examples/lpg/synthetic.jsonl
 ```
 
 Replace the address with your **API** listener, not the indexer or searcher.
 The channel is plaintext and has no credentials; use only a trusted internal
-endpoint (or an appropriate secure tunnel). `--tenant` and `--graph-id` are
-mutually exclusive. Omitting both generates a fresh tenant UUID automatically
-and creates a dedicated shard. `--tenant` also creates a new shard every run; after a
-failure, use the printed `graph_id` with `--graph-id` to retry the same shard.
+endpoint (or an appropriate secure tunnel). Omitting `--tenant` generates a
+fresh tenant UUID. Supplying it selects the existing graph or creates one if
+it does not exist; after a failure, use the printed tenant UUID to retry.
 Never mix other resources or concurrent writers into the destination graph.
 Upserts replace existing records with the same `(kind, id)`, including their
 text and embeddings; loading is not additive merging or graph deletion.
@@ -630,8 +724,8 @@ before the first write, so large files have an initial preparation delay.
 Progress starts immediately and emits a flushed JSON message on stderr
 approximately every 5 seconds, including while SQLite or an RPC is busy.
 Each phase also reports its start and completion (or failure): `reading`,
-`validating_endpoints`, `building_indexes`, `preflight`, `creating_shard` or
-`checking_shard`, any optional `startup_wait`, and `loading`.
+`validating_endpoints`, `building_indexes`, `preflight`, `checking_graph`,
+any optional `startup_wait`, and `loading`.
 Reading progress includes byte-based `percent`, `bytes_read`, `total_bytes`,
 node/edge/record counts, elapsed time and records per second. Preflight reports
 `batches_checked` and `checked_records`; endpoint references are not records.
@@ -639,7 +733,7 @@ String-list
 properties (including product tags) use `LpgProperty.strings`; date strings
 remain plain strings rather than being guessed as datetimes.
 
-Optional embeddings are preserved as float32 vectors. A newly created shard
+Optional embeddings are preserved as float32 vectors. A newly created graph
 gets a cosine vectorset with the dimension inferred from every embedding in
 the JSONL file, with no dimension flag needed on the loader. The example's
 384-dimensional vectors therefore create a 384-dimensional index when loaded
@@ -650,8 +744,8 @@ vector index per shard. This does not generate or attach embeddings.
 a different dimension, create a matching vectorset rather than using this
 empty default index.
 For an existing graph it must already exist and its dimension must match the
-file; the service checks dimension compatibility when writing. The loader does
-not modify existing vector-index configuration.
+file; the loader checks this before submitting writes. The loader does not
+modify existing vector-index configuration.
 
 `--batch-size` defaults to 10 (allowed 1–1000), counting records to write.
 Endpoint-label references do not count against this limit, so an edge can be
@@ -664,25 +758,25 @@ Indexing acknowledgements remain sequential, but there is no search-visibility
 wait after the writes.
 This is a correctness-oriented spike loader, not a bulk-ingestion benchmark.
 
-The loader pauses for 5 seconds after creating a new shard by default.
-`--shard-wait <seconds>` changes or disables this startup delay; existing graphs do
-not pause. The tenant and graph IDs print before any optional delay.
-Bulk loading does not read existing records or require searcher readiness.
-Callers guarantee that existing node labels and edge types do not change.
+The loader pauses for 5 seconds after requesting graph creation by default.
+`--startup-wait <seconds>` changes or disables this startup delay; existing graphs do
+not pause. The tenant UUID prints before any optional delay.
+Bulk loading requires searcher readiness and looks up existing client keys before
+writing to validate immutable node labels and edge types. Resource UUIDs are
+derived from the graph and client key. It does not wait for new writes to become visible.
 
-Each batch checks every operation status without reading records back or
-waiting for search visibility. Progress and
-the graph ID go to stderr; when creating a shard, the tenant UUID is also
-printed before record writes. A final JSON object with graph ID, node count,
-edge count and (for new shards) tenant UUID goes to stdout only after successful
-indexer acknowledgement. Keep the tenant and graph IDs for later queries and experiments.
+Each batch checks every operation status without reading records back after writes or
+waiting for search visibility. Progress and the tenant UUID go to stderr before
+record writes. A final JSON object with tenant UUID, node count and edge count
+goes to stdout only after successful indexer acknowledgement. Keep the tenant
+UUID for later queries and experiments.
 Periodic loading updates report `acknowledged`, `total` (nodes plus edges), overall
 `percent`, `elapsed_seconds`, and average `records_per_second` since ingestion
 started. `acknowledged` and the rate count unique dataset records.
 `submitted_records` and `submitted_records_per_second` report actual acknowledged
 writes; these now match the unique counts because endpoints are references.
 The rates include write RPCs, but exclude
-file validation, shard creation and the startup pause. Counts advance only after
+file validation, graph creation and the startup pause. Counts advance only after
 a complete batch is acknowledged. Heartbeats continue while an RPC is in flight;
 `in_flight_records` shows the pending batch size without counting it as ingested.
 The final loading update always reports completion or failure, even when less
@@ -702,7 +796,7 @@ For a new load, create a checkpoint on a filesystem with enough free space:
 ```
 
 Keep the checkpoint file and the original JSONL. It contains the validated
-protobuf snapshot, node labels, tenant/shard identity, API address, and the
+protobuf snapshot, node labels, tenant identity, API address, and the
 last fully acknowledged record count. The loader commits an in-flight marker
 before each RPC and advances the count only after all results are acknowledged.
 Only one process can use a checkpoint at a time. Do not edit the file or
@@ -716,7 +810,7 @@ To resume, use the same input, address and checkpoint; `--batch-size` can change
   --batch-size 500 --checkpoint /path/to/lpg-load.sqlite --resume
 ```
 
-The checkpoint supplies the original tenant and graph IDs. It reuses the
+The checkpoint supplies the original tenant UUID. It reuses the
 snapshot and skips acknowledged records in node-then-edge order, so it does not
 reparse the JSONL or rewrite acknowledged batches. It checks the input's
 resolved path, file identity, size and modification/change timestamps, and
@@ -726,30 +820,33 @@ Use a trusted checkpoint and do not modify the source file during a load.
 
 If interrupted with a batch in flight, its outcome is uncertain: it may have
 been partly or fully indexed after the client stopped. Wait until that prior
-request is definitely finished and resolve any competing writers, then add
+request is definitely finished and its writes are visible, and resolve any
+competing writers, then add
 `--retry-uncertain`. The entire uncertain batch is re-upserted, so this is
 at-least-once, not exactly-once. Without that explicit confirmation, resume
-stops before writing. A crash during shard creation can leave the shard ID
-unknown; find the created shard externally and pass `--graph-id` on resume.
-The loader verifies it belongs to the checkpoint's tenant before writing.
-If preparation was interrupted before the graph or tenant was recorded, pass
-the original `--tenant` or `--graph-id` again.
+stops before writing. If graph creation was interrupted, resume retries the
+idempotent `CreateGraph` request with the saved tenant and configuration.
+If the previously established graph no longer exists, resume fails rather
+than creating an empty replacement. Do not delete and recreate the graph while
+a checkpoint is in use. If preparation was interrupted before the
+tenant was recorded, pass the original `--tenant` again. Checkpoints made by
+the former shard-based loader cannot be resumed; start a new load.
 
 To adopt a load started *without* a checkpoint, first stop the old loader and
-ensure its last in-flight RPC has finished. Supply a **trusted lower bound**
+ensure its last in-flight RPC has finished and its writes are visible. Supply a **trusted lower bound**
 from its last `acknowledged` log entry (not its reading `bytes_read`) and the
-existing graph and tenant IDs:
+existing tenant UUID:
 
 ```sh
 .venv/bin/python -m nidx.examples.lpg.load_data \
   --address 127.0.0.1:10000 --input /tmp/lpg-synthetic.jsonl \
-  --graph-id <existing-graph-id> --expected-tenant <existing-tenant-id> \
+  --tenant <existing-tenant-id> \
   --checkpoint /path/to/lpg-load.sqlite --resume-after <acknowledged-count> \
   --retry-uncertain --batch-size 500
 ```
 
 This manually supplied count is **not independently verified** against the
-shard. An overestimate skips data; use 0 if unsure. The first run creates a
+graph. An overestimate skips data; use 0 if unsure. The first run creates a
 snapshot and validates the whole file, and later resumes use `--resume`
 instead of `--resume-after`. Subsequent uncertain batches again require
 `--retry-uncertain`.
@@ -764,15 +861,15 @@ and lets SQLite skip to the acknowledged position in ingestion order.
 On validation, transport or write-result failure, the command
 exits nonzero without automatic retries. Batches are not transactions:
 previously applied records remain, and an RPC timeout leaves the current
-batch's outcome uncertain. No shard is deleted on failure. Search queries
+batch's outcome uncertain. No graph is deleted on failure. Search queries
 immediately after a successful load may still return incomplete results.
 
 ### Stateless bulk loading
 
-The loader exclusively uses `BulkLoad(graph_id, records, endpoint_labels)`. There is no
+The loader exclusively uses `BulkLoad(tenant_id, records, endpoint_labels)`. There is no
 `--bulk-load` switch, session ID, Begin/End RPC or normal-ingestion mode in
 the loader. The server's normal `LPGOperation` API remains available to other
-clients with endpoint validation, visibility waits, and client-managed retries.
+clients with endpoint validation and client-managed visibility waits and retries.
 
 Each edge endpoint must either be a node in `records` or have an entry in
 `endpoint_labels`, mapping its ID to `LpgStringList.values` containing its labels.
@@ -780,7 +877,9 @@ References are only used to project relation facets; they are not node upserts.
 Callers must index referenced nodes first and supply their correct immutable labels.
 The server validates reference IDs and unique, nonempty labels, and rejects
 references that disagree with nodes in the same request. It does not read
-stored records to validate endpoint existence or immutable types.
+stored records to validate referenced endpoint existence.
+It derives each resource UUID from the graph and client key and reads existing
+records to validate immutable node labels and edge types.
 All structure, property, text/vector and reference checks complete before any
 new indexing. A request accepts 1–1000 records and up to 2000 endpoint references, rejects
 duplicate `(kind, id)` keys, and writes
@@ -789,8 +888,9 @@ nodes before edges regardless of input order. Results follow input order.
 Only explicitly submitted records are reindexed and fully replaced, including
 their properties, text and embeddings. Existing self-contained requests remain
 supported, but repeated node records in such requests are still full upserts.
-Use only a dedicated graph without concurrent/external writers; callers must
-not change node labels or edge types through this trusted path.
+Use only a dedicated graph without concurrent/external writers.
+Before resubmitting the same client keys, wait for their previous writes to
+finish and become visible so that validation observes their types.
 There are no persisted bulk sessions, declarations, or pending-recovery
 records in PostgreSQL. PostgreSQL is still used for ordinary nidx index
 metadata and vector configuration.
@@ -799,7 +899,7 @@ The server projects all records before writing, then groups their resources into
 `NidxIndexer.IndexResources` requests bounded by the 4 MiB encoded protobuf limit.
 Each group builds shared text, paragraph, JSON, relation and vector segments,
 rather than separate segments per record. Vector segment tags remain isolated.
-Original resource IDs and per-resource replacement/deletion keys are preserved.
+Resolved resource IDs and per-resource replacement/deletion keys are preserved.
 Each group uses one indexing sequence and publishes all its segments and
 deletions together in one metadata transaction. No LPG reference data is persisted.
 
@@ -810,8 +910,9 @@ earlier groups remain applied. An RPC failure after publication can leave the
 outcome uncertain. There is no request-wide rollback or automatic recovery, and
 a later bulk call does not replay previous work.
 The loader checks each batch's operation statuses and stops on any failure;
-it does not read records back. Search visibility remains asynchronous.
-Without a checkpoint, rerunning with `--graph-id` re-upserts all data.
+it does not read records back after writing. Search visibility remains asynchronous.
+Without a checkpoint, rerunning with `--tenant` re-upserts all data; wait for
+previous writes to become visible first.
 
 Rebuild/restart nidx and regenerate Python bindings for the updated contract:
 
@@ -819,8 +920,8 @@ Rebuild/restart nidx and regenerate Python bindings for the updated contract:
 uv sync --reinstall-package nidx_protos --inexact
 ```
 
-LPG requires no additional PostgreSQL tables or migrations. This spike assumes
-a fresh database; databases using earlier LPG migrations are not supported.
+LPG graph lifecycle requires the PostgreSQL mapping migration. Existing
+shard-based LPG data is not automatically associated with a tenant graph.
 This protocol does not add cross-replica writer isolation.
 
 Focused validation uses a disposable loopback gRPC test server implementing
@@ -856,11 +957,14 @@ downloaded automatically.
 ```python
 from uuid import uuid4
 
-from nidx.examples.lpg.storage import Graph, NidxClient, PropertyFilter
+from nidx.examples.lpg.storage import LPGraph, NidxClient, PropertyFilter
 
 nidx = NidxClient("127.0.0.1:10000")
 try:
-    graph = Graph.create(nidx, str(uuid4()))
+    page = nidx.list_graphs(page_size=100)
+    tenants = [info.tenant_id for info in page.graphs]
+    # Continue with nidx.list_graphs(page_token=page.next_page_token) if nonempty.
+    graph = LPGraph.create(nidx, str(uuid4()))
     graph.upsert_node("P1", ["Product"], {"price": 150, "available": True})
     graph.upsert_node("W1", ["Warehouse"], {"country": "Spain"})
     graph.upsert_edge("E1", "P1", "STOCKED_AT", "W1", {"quantity": 10})
@@ -868,8 +972,11 @@ try:
     product = graph.get("node", "P1")
     products = graph.find("node", PropertyFilter("price", "range", lower=100))
     edges = graph.topology(PropertyFilter("quantity", "range", lower=5))
+    same_products = graph.find_nodes(label="Product")
+    edge = graph.get_edge("E1")
+    batch = graph.get_many("node", ["P1", "missing", "W1"])
 
-    reopened = Graph(nidx, graph.tenant, graph.shard_id)
+    reopened = LPGraph(nidx, graph.tenant)
     reopened.delete_edge("E1")
     reopened.delete_node("P1")
 finally:
@@ -909,6 +1016,46 @@ graph.find("node", PropertyFilter(
 graph.find("node", PropertyFilter("tags", "eq", value="python"))
 ```
 
+For filters shared across reads, search, expansion and paths, use `where` with
+a JSON-shaped expression. The top-level `and`, `or`, or `not` keys compose
+expressions; property leaves use `eq`, `gt`, `gte`, `lt`, `lte`, or taxonomy
+`under`. `label` applies to nodes; `edge_type`, `source`, and `target` apply to
+edges:
+
+```python
+where = {
+    "and": [
+        {"label": "Product"},
+        {"property": "taxonomy", "under": "/foo/bar"},
+        {
+            "or": [
+                {"property": "dangerous", "eq": True},
+                {"not": {"property": "price", "gt": 100}},
+            ]
+        },
+    ]
+}
+products = graph.find_nodes(where=where)
+hits = graph.search(kind="node", text="tool", where=where)
+
+matches = graph.find_edges(
+    where={
+        "and": [
+            {"edge_type": "STOCKED_AT"},
+            {"source": "P1"},
+            {"property": "quantity", "gte": 5},
+        ]
+    }
+)
+```
+
+Expression depth is limited to 32 and size to 256 nodes. Existing
+`PropertyFilter` arguments remain supported and combine with `where` using AND.
+`not` is ordinary two-valued negation: a missing property does not match the
+inner predicate, so it matches its `not`. Ordered comparisons support numeric
+and datetime values of the same stored type. Equality remains type-sensitive.
+`under` matches a taxonomy path and its descendants, not an ordinary string.
+
 `find` returns all matching records sorted by external ID, raising if their
 total exceeds `max_records`. For larger enumerations, use `find_page`, which
 does not apply that total-record cap:
@@ -928,9 +1075,13 @@ while True:
 ```
 
 `FindPage` exposes `records` and `next_page_token`. Page sizes are 1..1000;
-record byte limits can produce shorter pages. Keep the kind and filters
-unchanged when reusing a token. Pages follow resource-UUID order, not external
-ID order, and are not a snapshot of concurrent writes.
+record byte limits can produce shorter pages. Keep the kind, filters, and
+`where` expression unchanged when reusing a token. Pages follow resource-UUID
+order, not external ID order, and are not a snapshot of concurrent writes.
+`iter_nodes` and `iter_edges` expose the same lazy backend pagination.
+`find_nodes`/`find_edges` and `get_node`/`get_edge` are kind-specific
+convenience methods. `get_many(kind, ids)` preserves input order and places
+`None` for each missing ID.
 
 Date filters work in `find`, `topology`, chunk `search`, `expand`, and
 `shortest_path`, including their edge and neighbor/node filters. Date-range
@@ -940,7 +1091,7 @@ not add support for stored interval properties.
 
 ### Expansion and shortest paths
 
-On an open `Graph`, `expand` wraps one server-side `Expand` call and resolves
+On an open `LPGraph`, `expand` wraps one server-side `Expand` call and resolves
 its record-table indexes into Python objects:
 
 ```python
@@ -949,8 +1100,10 @@ expansion = graph.expand(
     direction="outgoing",
     edge_types=["STOCKED_AT"],
     edge_filters=[PropertyFilter("quantity", "range", lower=5)],
+    edge_where={"property": "quantity", "gt": 5},
     neighbor_label="Warehouse",
     neighbor_filters=[PropertyFilter("country", "eq", value="Spain")],
+    neighbor_where={"label": "Warehouse"},
     candidate_limit=1000,
     max_results=1000,
 )
@@ -974,6 +1127,9 @@ path = graph.shortest_path(
     direction="outgoing",
     edge_types=["STOCKED_AT"],
     edge_filters=[PropertyFilter("quantity", "range", lower=5)],
+    edge_where={"property": "quantity", "gte": 5},
+    node_where={"label": "Warehouse"},
+    node_filter_scope="intermediate",
     max_hops=6,
     max_visited_nodes=1000,
     max_examined_edges=10000,
@@ -989,12 +1145,13 @@ or `None` when no qualifying path exists within the hop bound. Equal endpoints
 can return a zero-edge path. Ties are arbitrary.
 
 Both methods require an explicit `direction`: `"outgoing"`, `"incoming"`,
-or `"both"`. Types are ORed; `PropertyFilter` predicates are ANDed.
+or `"both"`. Types are ORed; `PropertyFilter` predicates and the corresponding
+`edge_where`/`neighbor_where`/`node_where` expressions are ANDed.
 `shortest_path` additionally accepts `node_label`, `node_filters`, and
 `node_filter_scope="all"` (the default) or `"intermediate"` to exempt
 source and target. Filters apply during search, not after selecting a path.
 
-The methods expose the RPC limits directly, independently of `Graph.max_records`.
+The methods expose the RPC limits directly, independently of `LPGraph.max_records`.
 Defaults and maximums are described in [Expand](#batched-one-hop-expansion) and
 [shortest paths](#shortest-paths); zero-valued limits select the server defaults.
 Missing nodes, work-limit failures, and other RPC errors propagate as
@@ -1037,7 +1194,7 @@ edge = graph.upsert_edge(
     },
 )
 
-feature_hits = graph.search(
+feature_hits = graph.search_property(
     text="crisp sweet",
     vector=[0.0, 0.0, 1.0],
     kind="node",
@@ -1046,29 +1203,38 @@ feature_hits = graph.search(
     top_k=10,
 )
 
-all_property_hits = graph.search(vector=[0.0, 0.0, 1.0])
-inspection_hits = graph.search(
+all_property_hits = graph.search(
+    kind="node",
+    vector=[0.0, 0.0, 1.0],
+    filters=[PropertyFilter("category", "eq", value="fruit")],
+)
+inspection_hits = graph.search_property(
     vector=[1.0, 0.0, 0.0], kind="edge", text_property="inspection"
 )
 ```
 
-`Graph.search` accepts text, a vector, or both. Text uses nidx paragraph search;
-vectors use the configured cosine vectorset. When both are supplied, results
+`LPGraph.search_property` requires `text_property` and searches only that text
+property. `LPGraph.search` searches every indexed text property of records
+matching its `filters`. Both require `kind="node"` or `kind="edge"` and accept
+text, a vector, or both. Kind and record filters apply before selecting either
+modality's candidates; a named property also restricts candidates before ranking.
+Text uses the dedicated LPG paragraph-search API; vectors use the configured
+cosine vectorset. When both are supplied, results
 from both ranked lists are combined per chunk using reciprocal-rank fusion
 (RRF), `sum(1 / (rrf_k + rank))`, with `rrf_k=60` by default. Results identify
 the owning record, text property, chunk index and text, plus each modality's
 rank. Text and vector search can also be run separately. A record can have
 multiple embedded text properties, as can an edge; the `embeddings` mapping
-uses the same property keys as `text_chunks`. Set `text_property` to limit
-search to one property, or omit it to search across all indexed text properties.
-Every hit's `property` field identifies which property matched, including when
-searching across both node and edge properties.
+uses the same property keys as `text_chunks`. Every hit's `property` field
+identifies which property matched. Ordinary typed properties are record filters,
+not full-text or vector search fields. Node and edge searches must be separate.
 
 Set `min_score_semantic` (cosine similarity) and `min_score_keyword` (BM25)
 to filter each modality's candidates before RRF:
 
 ```python
 hits = graph.search(
+    kind="node",
     text="industrial parts",
     vector=embedding,
     min_score_semantic=0.7,
@@ -1076,7 +1242,7 @@ hits = graph.search(
 )
 ```
 
-Both must be finite numbers and default to `0.0`, preserving previous behavior.
+Both must be finite numbers and default to `0.0`.
 They are not thresholds on the final RRF score. A chunk passing either modality's
 threshold can still appear in a hybrid result. A threshold has no effect when its
 modality is not requested. Regenerate Python bindings with `make protos`,
@@ -1114,14 +1280,38 @@ new embeddings clears that property's old vectors, avoiding stale matches.
 If `embeddings` includes that property, its vector list must have exactly one
 finite, nonzero vector per chunk, all with the configured dimension. The
 default vectorset is `lpg-property-v1`, with dimension 3 for this synthetic
-demo; configure the vectorset and its dimension on `Graph.create`, and use the
-same values when reopening `Graph`. The caller supplies embeddings; this layer
+demo; configure the vectorset and its dimension on `LPGraph.create`, and use the
+same values when reopening `LPGraph`. The caller supplies embeddings; this layer
 does not select or validate a model. Use one vectorset only for compatible
 embedding models and dimensions.
 
-`kind`, typed JSON `filters`, and `text_property` constrain candidates. Property
-filters apply to the owning node/edge record; they do not filter on endpoint
-properties. Search returns chunk-level results, and `top_k` limits the final
+### Updating properties and writing batches
+
+Scalar and other non-text properties can be changed without replacing the
+record:
+
+```python
+graph.update_node("P1", set={"price": 175, "tags": ["sale", "featured"]}, unset=["legacy_code"])
+graph.update_edge("E1", set={"quantity": 12})
+```
+
+Each value in `set` replaces the property's complete value; nested or partial
+property updates are not performed. `unset` removes named properties and is a
+no-op for a property that is absent. Other properties and text chunks/embeddings
+are preserved. Node labels and edge types remain immutable.
+
+`write_batch` accepts ordered `nidx_pb2.LpgOperation` mutations, while
+`bulk_load` accepts `Record` objects and optional endpoint-label references.
+Both return per-operation results and raise on failed or skipped results. They
+raise `BatchOperationError` with every result attached as `.results` if any
+operation fails or is skipped. They are acknowledged by the indexer but are not
+transactional; earlier mutations may remain applied if a later operation fails.
+These batch methods do not wait for search visibility.
+
+Required `kind`, typed JSON `filters`, and (for `search_property`) `text_property`
+constrain candidates. Property filters and `where` expressions apply to the
+owning node/edge record; they do not filter on endpoint properties. Search
+returns chunk-level results, and `top_k` limits the final
 ranked list. `top_k` accepts 1..10000, independently of `max_records`.
 Single-modality search retrieves `top_k` candidates. Hybrid search fuses up
 to `min(10000, max(100, 10 * top_k))` candidates per modality, then selects the
@@ -1136,32 +1326,48 @@ number is reserved); old clients' values are ignored by the new server.
 Ordinary text queries use OR-combined keyword terms, even when passed a full
 source chunk. Quoted queries request tokenized phrase matching, not byte-exact
 chunk equality; identical text can occur on many nodes.
+An exact source chunk is not guaranteed to return its original node in the
+top-k: identical chunks can tie, and BM25 can rank other text higher.
+When upgrading Python callers, replace `search(text_property=...)` with
+`search_property(text_property=...)` and explicitly specify the kind in both modes.
 Replacements remove prior text, paragraph, JSON, relation, and configured
 vectorset projections before writing the new record.
 
-- `Graph.create` creates one shard with the tenant UUID as its `kbid`.
-  `Graph(nidx, tenant, shard_id)` reopens it and verifies shard ownership.
-  Keep the tenant/shard mapping outside the facade; this spike does not
-  implement a tenant registry or authentication service.
-- The Rust service maps node/edge keys to graph-scoped resource IDs.
+- `LPGraph.create` creates or reopens the tenant's graph, and `LPGraph(nidx, tenant)`
+  reopens an existing graph. PostgreSQL stores the tenant-to-partition mapping;
+  clients do not receive or manage partition identifiers. This spike does not
+  implement authentication or authorization.
+- The Rust service derives a deterministic UUIDv5 resource ID from the graph,
+  record kind and client ID; client IDs remain the only IDs in the public API.
+  The JSON index stores `kind`, node labels, edge type and endpoint client IDs.
+  Reads, upserts and deletes derive the resource ID from `(graph, kind, client ID)`.
+  Labels and edge type are checked separately and remain immutable.
+  This restores compatibility with datasets written using that mapping, including
+  records without an indexed client `id`. Data written with random resource UUIDs
+  requires migration; it is not automatically reconciled with derived IDs.
   Edges require existing endpoints in the same graph.
 - Properties are a schemaless map of strings, booleans, signed int64, finite
-  floats, and null. Nested objects/arrays and temporal values are not supported
-  yet. Null is preserved in the record but omitted from the property index;
-  null equality is rejected rather than approximated.
-- Equality filters and inclusive numeric ranges are pushed into nidx. Multiple
-  filters are ANDed. Range bounds must have the same numeric type; no Cypher
-  numeric coercion or missing/null semantics are claimed.
+  floats, null, native datetimes, and string lists. Nested maps, mixed-type
+  lists, and stored ranges are not supported. Null is preserved in the record
+  but omitted from the property index; null equality is rejected.
+- `PropertyFilter` supports equality, taxonomy membership, and inclusive numeric
+  or date ranges. `where` adds nested AND/OR/NOT, typed equality, strict and
+  inclusive numeric/date comparisons, taxonomy `under`, labels, and edge-local
+  type/endpoint predicates. Flat filters and `where` combine with AND; missing
+  properties do not match a predicate, so they do match its negation.
 - Upserts replace the complete record, including its properties and text.
   Labels and edge type are immutable; edge endpoints may change. Repeating an
   edge ID replaces that edge; distinct edge IDs preserve parallel edges.
 - `topology` enumerates edge records through `FindRecords`, preserving their
-  identity. Its property filters apply to edges, **not endpoint properties**.
+  identity. Its filters apply to edges, **not endpoint properties**.
   It does not invoke `GraphSearch`; `find` also uses `FindRecords` pagination.
 - RPCs use a 60-second timeout. The facade waits up to 15 seconds between
   checks for shard/read-back visibility, with each in-flight RPC still subject
-  to its own timeout. The server's mutation visibility rules apply; vectors
-  are not included in its visibility fence. A timeout is an uncertain outcome,
+  to its own timeout. Transient `Unavailable` read failures during these checks
+  are retried until the same deadline; other read errors propagate immediately.
+  These are client-side checks; the Rust service returns
+  after indexer acknowledgement without confirming search visibility.
+  A timeout is an uncertain outcome,
   not a rollback.
 - Candidate enumeration is deliberately bounded (1,000 records by default).
   Overflow raises instead of returning a truncated graph.
@@ -1174,13 +1380,13 @@ Each node/edge is one resource:
 | --- | --- |
 | Stored record | Base64-encoded full `LpgRecord` protobuf in text field `a/lpg_record_v1`, without text tokenization |
 | Property predicates | JSON projection in `a/lpg_record_v1`, with UTF-8/hex encoded property keys |
-| Record candidates | One metadata-only envelope paragraph, allowing JSON prefiltering to return resource IDs |
+| Client identity and types | Resource UUID derived from graph and client key; JSON `kind`, `labels`, `edge_type`, `source` and `target` |
+| Record candidates | JSON index returns resource IDs directly; no envelope paragraph is indexed |
 | Text properties | Encoded text fields and one paragraph per supplied property chunk |
 | Property embeddings | One paragraph vector per chunk in the configured vectorset |
 | Search results | Text/vector ranked chunk IDs hydrated to owning records and chunk text |
 | Edge topology | One triple in relation field `a/metadata`, with external node IDs and type/owner facets |
 | Edge identity | Distinct edge records and `/lpg/edge/<resource-id>` owner facets preserve parallel edges |
-| Visibility probe | Server-generated JSON fence, stored protobuf read-back, and relation projection checks; no vector visibility guarantee |
 
 `TextInformation.skip_tokenization` is a per-field opt-out implemented by the
 text and paragraph indexes. It defaults to false, preserving full-text indexing
@@ -1214,6 +1420,10 @@ The Python facade suite runs against the real Rust LPG service:
 
 - Typed property round trips, exact string predicates, inclusive ranges,
   conjunctions, arbitrary property keys, and isolated nodes.
+- Nested JSON-shaped AND/OR/NOT filters with labels, edge types, endpoints,
+  taxonomy subtrees, strict bounds, and consistent search/traversal/path behavior.
+- Batched record reads, node/edge convenience helpers, paginated iterators, and
+  whole-value property set/unset updates that preserve text.
 - Parallel-edge identity and edge-property filtering through `FindRecords`.
 - Full replacement: old properties, endpoints, and text/vector content disappear;
   node labels and relationship types cannot be changed in place.
@@ -1235,7 +1445,7 @@ Server-side deletion and explicit client-retry checks belong to the Rust test su
 
 ## Python facade and production gaps
 
-`Graph` delegates mutations and node deletion to Rust. Before node
+`LPGraph` delegates mutations and node deletion to Rust. Before node
 deletion it enumerates incident edges with `FindRecords`, enforcing its
 candidate cap and giving a local error if edges remain. The server checks
 again before performing the deletion.

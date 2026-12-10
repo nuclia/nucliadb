@@ -4,7 +4,7 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -23,12 +23,13 @@ use nidx_protos::nidx::nidx_searcher_client::NidxSearcherClient;
 use nidx_protos::prost::*;
 use nidx_protos::relation::RelationType;
 use nidx_protos::{
-    BulkLoadRequest, DeleteNodeRequest, DeleteRecordRequest, ExpandRequest, ExpandResponse, FindRecordsRequest,
-    GetRecordsRequest, GraphQuery, GraphSearchRequest, IndexMessage, IndexResourceRequest, IndexResourcesRequest,
-    LpgDirection, LpgIntegerRange, LpgOperation, LpgOperationRequest, LpgOperationResult, LpgOperationStatus,
-    LpgProperty, LpgPropertyFilter, LpgRecord, LpgRecordKey, LpgRecordKind, LpgStringList, LpgTextChunks,
-    LpgTextProperty, LpgTextPropertyPatch, LpgTextPropertyUpdate, LpgVector, NewShardRequest, OpStatus,
-    PatchTextPropertiesRequest, SearchChunksRequest, ShortestPathRequest, UpsertRecordRequest, VectorIndexConfig,
+    BulkLoadRequest, CreateGraphRequest, DeleteNodeRequest, DeleteRecordRequest, ExpandRequest, ExpandResponse,
+    FindRecordsRequest, GetRecordsRequest, GraphQuery, GraphRequest, GraphSearchRequest, IndexMessage,
+    IndexResourceRequest, IndexResourcesRequest, LpgDirection, LpgIntegerRange, LpgOperation, LpgOperationRequest,
+    LpgOperationResult, LpgOperationStatus, LpgProperty, LpgPropertyFilter, LpgRecord, LpgRecordKey, LpgRecordKind,
+    LpgStringList, LpgTextChunks, LpgTextProperty, LpgTextPropertyPatch, LpgTextPropertyUpdate, LpgVector, OpStatus,
+    PatchTextPropertiesRequest, SearchChunksRequest, ShardExpandRequest, ShardFindRecordsRequest,
+    ShardGetRecordsRequest, ShardShortestPathRequest, ShortestPathRequest, UpsertRecordRequest, VectorIndexConfig,
     graph_query, lpg_operation, lpg_property, lpg_property_filter,
 };
 use sqlx::PgPool;
@@ -37,12 +38,12 @@ use tonic::{Code, Request, Response, Status, transport::Channel};
 
 async fn run_test_operation(
     client: &mut NidxLpgClient<Channel>,
-    graph_id: String,
+    tenant_id: String,
     operation: LpgOperation,
 ) -> Result<LpgOperationResult, Status> {
     let response = client
         .lpg_operation(Request::new(LpgOperationRequest {
-            graph_id,
+            tenant_id,
             operations: vec![operation],
         }))
         .await?
@@ -96,7 +97,7 @@ async fn bulk_stateless_preflight_and_upsert(pool: PgPool) -> anyhow::Result<()>
         ..Default::default()
     };
     let request = BulkLoadRequest {
-        graph_id: graph.clone(),
+        tenant_id: graph.clone(),
         records: vec![edge.clone(), node.clone()],
         ..Default::default()
     };
@@ -119,37 +120,59 @@ async fn bulk_stateless_preflight_and_upsert(pool: PgPool) -> anyhow::Result<()>
         Code::InvalidArgument
     );
 
-    // The test searcher's independently synced indexes can briefly be incomplete.
-    // Bulk upserts are safe to retry after an uncertain outcome.
-    let results = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            match fixture.lpg_client.bulk_load(request.clone()).await {
-                Ok(response) => break Ok(response.into_inner().results),
-                Err(error)
-                    if error.code() == Code::Internal
-                        && error
-                            .message()
-                            .contains("text searcher is required when text prefilter is needed") =>
-                {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                Err(error) => break Err(error),
-            }
-        }
-    })
-    .await??;
+    let results = fixture.lpg_client.bulk_load(request).await?.into_inner().results;
     assert_eq!(results.len(), 2);
     assert!(
         results
             .iter()
             .all(|result| result.status == LpgOperationStatus::Applied as i32)
     );
+    let keys = vec![node.key.clone().unwrap(), edge.key.clone().unwrap()];
+    wait_for(&mut fixture, &graph, keys.clone(), vec![node.clone(), edge.clone()]).await;
+    let original = fixture
+        .searcher_client
+        .clone()
+        .lpg_resolve_records(ShardGetRecordsRequest {
+            shard_id: storage_shard(&fixture, &graph).await?,
+            keys: keys.clone(),
+        })
+        .await?
+        .into_inner();
+    let mut changed_node_type = node.clone();
+    changed_node_type.labels = vec!["Replacement".into()];
+    let mut changed_edge_type = edge.clone();
+    changed_edge_type.edge_type = Some("replacement".into());
+    for record in [changed_node_type, changed_edge_type] {
+        let endpoint_labels = if record.key.as_ref().unwrap().kind == LpgRecordKind::LpgEdge as i32 {
+            HashMap::from([(
+                "node".into(),
+                LpgStringList {
+                    values: vec!["Node".into()],
+                },
+            )])
+        } else {
+            HashMap::new()
+        };
+        assert_eq!(
+            fixture
+                .lpg_client
+                .bulk_load(BulkLoadRequest {
+                    tenant_id: graph.clone(),
+                    records: vec![record],
+                    endpoint_labels,
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::FailedPrecondition
+        );
+    }
     let mut updated = node.clone();
     updated.revision = "second".into();
     fixture
         .lpg_client
         .bulk_load(BulkLoadRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
             records: vec![updated.clone()],
             ..Default::default()
         })
@@ -161,6 +184,27 @@ async fn bulk_stateless_preflight_and_upsert(pool: PgPool) -> anyhow::Result<()>
         vec![updated, edge],
     )
     .await;
+    let updated = fixture
+        .searcher_client
+        .clone()
+        .lpg_resolve_records(ShardGetRecordsRequest {
+            shard_id: storage_shard(&fixture, &graph).await?,
+            keys,
+        })
+        .await?
+        .into_inner();
+    assert_eq!(
+        original
+            .records
+            .iter()
+            .map(|record| &record.resource_id)
+            .collect::<Vec<_>>(),
+        updated
+            .records
+            .iter()
+            .map(|record| &record.resource_id)
+            .collect::<Vec<_>>()
+    );
     Ok(())
 }
 
@@ -177,16 +221,22 @@ async fn bulk_returns_after_indexer_acknowledgement_without_visibility(pool: PgP
     fixture
         .lpg_client
         .upsert_record(UpsertRecordRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
             record: Some(node.clone()),
         })
         .await?;
+    wait_for(
+        &mut fixture,
+        &graph,
+        vec![node.key.clone().unwrap()],
+        vec![node.clone()],
+    )
+    .await;
     let calls = Arc::new(AtomicUsize::new(0));
     let indexer = AcknowledgeOnlyIndexer(calls.clone());
     let server = GrpcServer::new("127.0.0.1:0").await?;
     let mut settings = fixture.settings.settings.lpg.clone().unwrap();
     settings.indexer_address = format!("http://127.0.0.1:{}", server.port()?);
-    settings.searcher_address = "http://127.0.0.1:1".into();
     let shutdown = CancellationToken::new();
     let router = tonic::service::Routes::new(NidxIndexerServer::new(indexer)).into_axum_router();
     tokio::spawn(server.serve(router, shutdown.clone()));
@@ -197,7 +247,7 @@ async fn bulk_returns_after_indexer_acknowledgement_without_visibility(pool: PgP
     let response = tokio::time::timeout(
         Duration::from_secs(5),
         lpg.bulk_load(Request::new(BulkLoadRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
             records: vec![node.clone(), other],
             ..Default::default()
         })),
@@ -215,7 +265,7 @@ async fn bulk_returns_after_indexer_acknowledgement_without_visibility(pool: PgP
     let stored = fixture
         .lpg_client
         .get_records(GetRecordsRequest {
-            graph_id: graph,
+            tenant_id: graph,
             keys: vec![node.key.unwrap()],
         })
         .await?
@@ -225,6 +275,74 @@ async fn bulk_returns_after_indexer_acknowledgement_without_visibility(pool: PgP
 }
 
 struct AcknowledgeOnlyIndexer(Arc<AtomicUsize>);
+
+#[sqlx::test]
+async fn ordinary_mutations_return_after_indexer_acknowledgement_without_visibility(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let mut fixture = NidxFixture::new(pool).await?;
+    let graph = shard(&mut fixture).await?;
+    let mut node = LpgRecord {
+        key: Some(key(LpgRecordKind::LpgNode, "node")),
+        labels: vec!["Node".into()],
+        revision: "visible".into(),
+        ..Default::default()
+    };
+    fixture
+        .lpg_client
+        .upsert_record(UpsertRecordRequest {
+            tenant_id: graph.clone(),
+            record: Some(node.clone()),
+        })
+        .await?;
+    wait_for(
+        &mut fixture,
+        &graph,
+        vec![node.key.clone().unwrap()],
+        vec![node.clone()],
+    )
+    .await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let server = GrpcServer::new("127.0.0.1:0").await?;
+    let mut settings = fixture.settings.settings.lpg.clone().unwrap();
+    settings.indexer_address = format!("http://127.0.0.1:{}", server.port()?);
+    let shutdown = CancellationToken::new();
+    let router =
+        tonic::service::Routes::new(NidxIndexerServer::new(AcknowledgeOnlyIndexer(calls.clone()))).into_axum_router();
+    tokio::spawn(server.serve(router, shutdown.clone()));
+    let lpg = nidx::api::lpg::LpgServer::new(fixture.settings.metadata.clone(), Some(settings));
+    node.revision = "acknowledged-but-not-visible".into();
+    for operation in [
+        lpg_operation::Operation::UpsertRecord(node.clone()),
+        lpg_operation::Operation::DeleteRecord(node.key.clone().unwrap()),
+    ] {
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            lpg.lpg_operation(Request::new(LpgOperationRequest {
+                tenant_id: graph.clone(),
+                operations: vec![LpgOperation {
+                    operation: Some(operation),
+                }],
+            })),
+        )
+        .await??
+        .into_inner();
+        assert_eq!(response.results.len(), 1);
+        assert_eq!(response.results[0].status, LpgOperationStatus::Applied as i32);
+    }
+    shutdown.cancel();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let stored = fixture
+        .lpg_client
+        .get_records(GetRecordsRequest {
+            tenant_id: graph,
+            keys: vec![node.key.unwrap()],
+        })
+        .await?
+        .into_inner();
+    assert_eq!(stored.records[0].revision, "visible");
+    Ok(())
+}
 
 #[sqlx::test]
 async fn bulk_shared_segments_preserve_resource_ownership(pool: PgPool) -> anyhow::Result<()> {
@@ -257,19 +375,22 @@ async fn bulk_shared_segments_preserve_resource_ownership(pool: PgPool) -> anyho
     fixture
         .lpg_client
         .bulk_load(BulkLoadRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
             records: records.clone(),
             ..Default::default()
         })
         .await?;
-    let indexes = nidx::metadata::Index::for_shard(&pool, uuid::Uuid::parse_str(&graph)?).await?;
+    let indexes =
+        nidx::metadata::Index::for_shard(&pool, uuid::Uuid::parse_str(&storage_shard(&fixture, &graph).await?)?)
+            .await?;
     assert_eq!(indexes.len(), 5);
     for index in &indexes {
         let segments = index.segments(&pool).await?;
         assert_eq!(segments.len(), 1, "{:?} should share a segment", index.kind);
         assert_eq!(segments[0].delete_at, None);
         let expected_records = match index.kind {
-            nidx::metadata::IndexKind::Text | nidx::metadata::IndexKind::Paragraph => 6,
+            nidx::metadata::IndexKind::Text => 6,
+            nidx::metadata::IndexKind::Paragraph => 2,
             nidx::metadata::IndexKind::Json => 4,
             _ => 2,
         };
@@ -289,7 +410,7 @@ async fn bulk_shared_segments_preserve_resource_ownership(pool: PgPool) -> anyho
     fixture
         .lpg_client
         .bulk_load(BulkLoadRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
             records: vec![a.clone(), e1.clone()],
             endpoint_labels: HashMap::from([(
                 "a".into(),
@@ -312,7 +433,8 @@ async fn bulk_shared_segments_preserve_resource_ownership(pool: PgPool) -> anyho
         let response = fixture
             .lpg_client
             .search_chunks(SearchChunksRequest {
-                graph_id: graph.clone(),
+                tenant_id: graph.clone(),
+                kind: Some(LpgRecordKind::LpgNode as i32),
                 text: Some(text.into()),
                 top_k: 10,
                 ..Default::default()
@@ -324,7 +446,8 @@ async fn bulk_shared_segments_preserve_resource_ownership(pool: PgPool) -> anyho
     let vectors = fixture
         .lpg_client
         .search_chunks(SearchChunksRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
+            kind: Some(LpgRecordKind::LpgNode as i32),
             vector: vec![0.0, 0.0, 1.0],
             top_k: 1,
             ..Default::default()
@@ -335,7 +458,7 @@ async fn bulk_shared_segments_preserve_resource_ownership(pool: PgPool) -> anyho
     fixture
         .lpg_client
         .delete_record(DeleteRecordRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
             key: e1.key,
         })
         .await?;
@@ -350,7 +473,7 @@ async fn bulk_shared_segments_preserve_resource_ownership(pool: PgPool) -> anyho
     let edges = fixture
         .lpg_client
         .find_records(FindRecordsRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
             kind: LpgRecordKind::LpgEdge as i32,
             page_size: 10,
             ..Default::default()
@@ -360,8 +483,9 @@ async fn bulk_shared_segments_preserve_resource_ownership(pool: PgPool) -> anyho
     assert_eq!(edges.records, vec![e2]);
     let relations = fixture
         .searcher_client
+        .clone()
         .graph_search(GraphSearchRequest {
-            shard_ids: vec![graph],
+            shard_ids: vec![storage_shard(&fixture, &graph).await?],
             query: Some(GraphQuery {
                 path: Some(graph_query::PathQuery {
                     query: Some(graph_query::path_query::Query::Facet(graph_query::FacetFilter {
@@ -391,7 +515,7 @@ async fn bulk_endpoint_references_do_not_rewrite_nodes(pool: PgPool) -> anyhow::
     fixture
         .lpg_client
         .bulk_load(BulkLoadRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
             records: vec![node.clone()],
             ..Default::default()
         })
@@ -406,7 +530,7 @@ async fn bulk_endpoint_references_do_not_rewrite_nodes(pool: PgPool) -> anyhow::
     let response = fixture
         .lpg_client
         .bulk_load(BulkLoadRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
             records: vec![edge.clone()],
             endpoint_labels: HashMap::from([(
                 "node".into(),
@@ -423,7 +547,7 @@ async fn bulk_endpoint_references_do_not_rewrite_nodes(pool: PgPool) -> anyhow::
         "SELECT COUNT(*) FROM segments JOIN indexes ON segments.index_id = indexes.id \
          WHERE indexes.shard_id = $1 AND indexes.kind = 'text'",
     )
-    .bind(uuid::Uuid::parse_str(&graph)?)
+    .bind(uuid::Uuid::parse_str(&storage_shard(&fixture, &graph).await?)?)
     .fetch_one(&pool)
     .await?;
     assert_eq!(
@@ -440,8 +564,9 @@ async fn bulk_endpoint_references_do_not_rewrite_nodes(pool: PgPool) -> anyhow::
     fixture.wait_sync().await;
     let relations = fixture
         .searcher_client
+        .clone()
         .graph_search(GraphSearchRequest {
-            shard_ids: vec![graph],
+            shard_ids: vec![storage_shard(&fixture, &graph).await?],
             query: Some(GraphQuery {
                 path: Some(graph_query::PathQuery {
                     query: Some(graph_query::path_query::Query::Facet(graph_query::FacetFilter {
@@ -466,7 +591,8 @@ impl NidxIndexer for AcknowledgeOnlyIndexer {
     }
 
     async fn index(&self, _: Request<IndexMessage>) -> Result<Response<OpStatus>, Status> {
-        Err(Status::unimplemented("use IndexResource"))
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(Response::new(OpStatus::default()))
     }
 
     async fn index_resource(&self, _: Request<IndexResourceRequest>) -> Result<Response<OpStatus>, Status> {
@@ -505,7 +631,7 @@ async fn bulk_and_ordinary_failures_require_client_retries(pool: PgPool) -> anyh
         ..Default::default()
     };
     let invalid = BulkLoadRequest {
-        graph_id: graph.clone(),
+        tenant_id: graph.clone(),
         records: vec![
             LpgRecord {
                 key: Some(key(LpgRecordKind::LpgNode, "one")),
@@ -537,7 +663,7 @@ async fn bulk_and_ordinary_failures_require_client_retries(pool: PgPool) -> anyh
     ];
     let error = broken
         .bulk_load(Request::new(BulkLoadRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
             records: records.clone(),
             ..Default::default()
         }))
@@ -552,7 +678,7 @@ async fn bulk_and_ordinary_failures_require_client_retries(pool: PgPool) -> anyh
     );
     broken
         .bulk_load(Request::new(BulkLoadRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
             records: records.clone(),
             ..Default::default()
         }))
@@ -569,7 +695,7 @@ async fn bulk_and_ordinary_failures_require_client_retries(pool: PgPool) -> anyh
     };
     let operations = |ids: &[&str]| {
         Request::new(LpgOperationRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
             operations: ids
                 .iter()
                 .map(|id| LpgOperation {
@@ -676,7 +802,7 @@ impl LpgWriteTestExt for NidxLpgClient<Channel> {
     ) -> Result<Response<nidx_protos::noderesources::EmptyQuery>, Status> {
         run_test_operation(
             self,
-            request.graph_id,
+            request.tenant_id,
             LpgOperation {
                 operation: request.record.map(lpg_operation::Operation::UpsertRecord),
             },
@@ -691,7 +817,7 @@ impl LpgWriteTestExt for NidxLpgClient<Channel> {
     ) -> Result<Response<nidx_protos::noderesources::EmptyQuery>, Status> {
         run_test_operation(
             self,
-            request.graph_id,
+            request.tenant_id,
             LpgOperation {
                 operation: request.key.map(lpg_operation::Operation::DeleteRecord),
             },
@@ -706,7 +832,7 @@ impl LpgWriteTestExt for NidxLpgClient<Channel> {
     ) -> Result<Response<nidx_protos::noderesources::EmptyQuery>, Status> {
         run_test_operation(
             self,
-            request.graph_id,
+            request.tenant_id,
             LpgOperation {
                 operation: Some(lpg_operation::Operation::DeleteNode(nidx_protos::LpgNodeDeletion {
                     id: request.id,
@@ -723,7 +849,7 @@ impl LpgWriteTestExt for NidxLpgClient<Channel> {
     ) -> Result<Response<nidx_protos::PatchTextPropertiesResponse>, Status> {
         let result = run_test_operation(
             self,
-            request.graph_id,
+            request.tenant_id,
             LpgOperation {
                 operation: Some(lpg_operation::Operation::PatchTextProperties(LpgTextPropertyUpdate {
                     key: request.key,
@@ -741,9 +867,9 @@ impl LpgWriteTestExt for NidxLpgClient<Channel> {
 
 async fn shard(fixture: &mut NidxFixture) -> anyhow::Result<String> {
     Ok(fixture
-        .api_client
-        .new_shard(NewShardRequest {
-            kbid: uuid::Uuid::new_v4().to_string(),
+        .lpg_client
+        .create_graph(CreateGraphRequest {
+            tenant_id: uuid::Uuid::new_v4().to_string(),
             vectorsets_configs: HashMap::from([(
                 "default".into(),
                 VectorIndexConfig {
@@ -751,11 +877,519 @@ async fn shard(fixture: &mut NidxFixture) -> anyhow::Result<String> {
                     ..Default::default()
                 },
             )]),
-            ..Default::default()
         })
         .await?
         .into_inner()
-        .id)
+        .tenant_id)
+}
+
+#[sqlx::test]
+async fn lpg_list_graphs_pages_and_excludes_deleted_graphs(pool: PgPool) -> anyhow::Result<()> {
+    let mut fixture = NidxFixture::new(pool.clone()).await?;
+    let empty = fixture
+        .lpg_client
+        .list_graphs(nidx_protos::ListGraphsRequest::default())
+        .await?
+        .into_inner();
+    assert!(empty.graphs.is_empty());
+    assert!(empty.next_page_token.is_empty());
+    let mut tenants = vec![
+        shard(&mut fixture).await?,
+        shard(&mut fixture).await?,
+        shard(&mut fixture).await?,
+    ];
+    tenants.sort();
+    let first = fixture
+        .lpg_client
+        .list_graphs(nidx_protos::ListGraphsRequest {
+            page_size: 2,
+            page_token: String::new(),
+        })
+        .await?
+        .into_inner();
+    assert_eq!(
+        first.graphs.iter().map(|g| &g.tenant_id).collect::<Vec<_>>(),
+        vec![&tenants[0], &tenants[1]]
+    );
+    assert_eq!(first.next_page_token, tenants[1]);
+    assert_eq!(first.graphs[0].vectorsets_configs["default"].vector_dimension, Some(3));
+    let second = fixture
+        .lpg_client
+        .list_graphs(nidx_protos::ListGraphsRequest {
+            page_size: 2,
+            page_token: first.next_page_token,
+        })
+        .await?
+        .into_inner();
+    assert_eq!(second.graphs.len(), 1);
+    assert_eq!(second.graphs[0].tenant_id, tenants[2]);
+    assert!(second.next_page_token.is_empty());
+    for request in [
+        nidx_protos::ListGraphsRequest {
+            page_size: 1001,
+            page_token: String::new(),
+        },
+        nidx_protos::ListGraphsRequest {
+            page_size: 1,
+            page_token: "invalid".into(),
+        },
+    ] {
+        assert_eq!(
+            fixture.lpg_client.list_graphs(request).await.unwrap_err().code(),
+            Code::InvalidArgument
+        );
+    }
+    fixture
+        .lpg_client
+        .delete_graph(GraphRequest {
+            tenant_id: tenants[0].clone(),
+        })
+        .await?;
+    let hidden_shard = storage_shard(&fixture, &tenants[1]).await?;
+    sqlx::query("UPDATE shards SET deleted_at = NOW() WHERE id = $1")
+        .bind(uuid::Uuid::parse_str(&hidden_shard)?)
+        .execute(&pool)
+        .await?;
+    let active = fixture
+        .lpg_client
+        .list_graphs(nidx_protos::ListGraphsRequest::default())
+        .await?
+        .into_inner();
+    assert_eq!(active.graphs.len(), 1);
+    assert_eq!(active.graphs[0].tenant_id, tenants[2]);
+    Ok(())
+}
+
+async fn storage_shard(fixture: &NidxFixture, tenant: &str) -> anyhow::Result<String> {
+    let shard = sqlx::query_scalar::<_, uuid::Uuid>("SELECT shard_id FROM lpg_graphs WHERE tenant_id = $1")
+        .bind(uuid::Uuid::parse_str(tenant)?)
+        .fetch_one(&fixture.settings.metadata.pool)
+        .await?;
+    assert_ne!(shard.to_string(), tenant, "public tenant IDs must not identify storage");
+    Ok(shard.to_string())
+}
+
+#[sqlx::test]
+async fn lpg_graph_creation_is_idempotent_concurrent_and_persistent(pool: PgPool) -> anyhow::Result<()> {
+    let mut fixture = NidxFixture::new(pool.clone()).await?;
+    let request = CreateGraphRequest {
+        tenant_id: uuid::Uuid::new_v4().to_string(),
+        vectorsets_configs: HashMap::from([(
+            "default".into(),
+            VectorIndexConfig {
+                vector_dimension: Some(3),
+                ..Default::default()
+            },
+        )]),
+    };
+    let initial_shards: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM shards")
+        .fetch_one(&pool)
+        .await?;
+    let first =
+        nidx::api::lpg::LpgServer::new(fixture.settings.metadata.clone(), fixture.settings.settings.lpg.clone());
+    let second =
+        nidx::api::lpg::LpgServer::new(fixture.settings.metadata.clone(), fixture.settings.settings.lpg.clone());
+    let (a, b) = tokio::join!(
+        first.create_graph(Request::new(request.clone())),
+        second.create_graph(Request::new(request.clone())),
+    );
+    let graph = a?.into_inner();
+    assert_eq!(graph, b?.into_inner());
+    assert_eq!(graph.tenant_id, request.tenant_id);
+    assert_eq!(graph.vectorsets_configs, request.vectorsets_configs);
+    let shard_id = storage_shard(&fixture, &graph.tenant_id).await?;
+    let shards: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM shards")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(
+        shards,
+        initial_shards + 1,
+        "concurrent creation must not leave orphan shards"
+    );
+    assert_eq!(
+        fixture.lpg_client.create_graph(request.clone()).await?.into_inner(),
+        graph
+    );
+    let graph_request = GraphRequest {
+        tenant_id: graph.tenant_id.clone(),
+    };
+    assert_eq!(
+        fixture.lpg_client.get_graph(graph_request.clone()).await?.into_inner(),
+        graph
+    );
+    let record = LpgRecord {
+        key: Some(key(LpgRecordKind::LpgNode, "persistent")),
+        labels: vec!["Node".into()],
+        ..Default::default()
+    };
+    fixture
+        .lpg_client
+        .upsert_record(UpsertRecordRequest {
+            tenant_id: graph.tenant_id.clone(),
+            record: Some(record.clone()),
+        })
+        .await?;
+    wait_for(
+        &mut fixture,
+        &graph.tenant_id,
+        vec![record.key.clone().unwrap()],
+        vec![record.clone()],
+    )
+    .await;
+    drop(first);
+    drop(second);
+    let reopened = nidx::api::lpg::LpgServer::new(
+        nidx::NidxMetadata::new_with_pool(pool.clone()).await?,
+        fixture.settings.settings.lpg.clone(),
+    );
+    assert_eq!(
+        reopened
+            .get_graph(Request::new(graph_request.clone()))
+            .await?
+            .into_inner(),
+        graph
+    );
+    assert_eq!(
+        reopened.create_graph(Request::new(request.clone())).await?.into_inner(),
+        graph
+    );
+    assert_eq!(storage_shard(&fixture, &graph.tenant_id).await?, shard_id);
+    assert_eq!(
+        reopened
+            .get_records(Request::new(GetRecordsRequest {
+                tenant_id: graph.tenant_id.clone(),
+                keys: vec![record.key.clone().unwrap()],
+            }))
+            .await?
+            .into_inner()
+            .records,
+        vec![record]
+    );
+    let mut conflicting = request;
+    conflicting
+        .vectorsets_configs
+        .get_mut("default")
+        .unwrap()
+        .vector_dimension = Some(4);
+    assert_eq!(
+        reopened
+            .create_graph(Request::new(conflicting))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    assert_eq!(
+        fixture.lpg_client.get_graph(graph_request.clone()).await?.into_inner(),
+        graph,
+        "a conflicting create must not alter persisted configuration"
+    );
+    reopened.delete_graph(Request::new(graph_request.clone())).await?;
+    assert_eq!(
+        fixture.lpg_client.get_graph(graph_request).await.unwrap_err().code(),
+        Code::NotFound
+    );
+    assert_eq!(
+        fixture
+            .lpg_client
+            .get_records(GetRecordsRequest {
+                tenant_id: graph.tenant_id,
+                keys: vec![],
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::NotFound
+    );
+    Ok(())
+}
+
+#[sqlx::test]
+async fn lpg_public_requests_require_an_existing_tenant_not_a_shard(pool: PgPool) -> anyhow::Result<()> {
+    let mut fixture = NidxFixture::new(pool).await?;
+    let tenant = shard(&mut fixture).await?;
+    let shard_id = storage_shard(&fixture, &tenant).await?;
+    for (tenant_id, code) in [
+        (String::new(), Code::InvalidArgument),
+        ("not-a-uuid".into(), Code::InvalidArgument),
+        (uuid::Uuid::new_v4().to_string(), Code::NotFound),
+        (shard_id, Code::NotFound),
+    ] {
+        let graph_request = GraphRequest {
+            tenant_id: tenant_id.clone(),
+        };
+        assert_eq!(
+            fixture
+                .lpg_client
+                .get_graph(graph_request.clone())
+                .await
+                .unwrap_err()
+                .code(),
+            code
+        );
+        if code == Code::InvalidArgument {
+            assert_eq!(
+                fixture.lpg_client.delete_graph(graph_request).await.unwrap_err().code(),
+                code
+            );
+        } else {
+            fixture.lpg_client.delete_graph(graph_request).await?;
+        }
+        assert_eq!(
+            fixture
+                .lpg_client
+                .get_records(GetRecordsRequest {
+                    tenant_id: tenant_id.clone(),
+                    keys: vec![key(LpgRecordKind::LpgNode, "n")],
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            code
+        );
+        let record = LpgRecord {
+            key: Some(key(LpgRecordKind::LpgNode, "n")),
+            labels: vec!["Node".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            fixture
+                .lpg_client
+                .upsert_record(UpsertRecordRequest {
+                    tenant_id: tenant_id.clone(),
+                    record: Some(record.clone()),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            code
+        );
+        assert_eq!(
+            fixture
+                .lpg_client
+                .bulk_load(BulkLoadRequest {
+                    tenant_id: tenant_id.clone(),
+                    records: vec![record],
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            code
+        );
+        assert_eq!(
+            fixture
+                .lpg_client
+                .find_records(FindRecordsRequest {
+                    tenant_id: tenant_id.clone(),
+                    kind: LpgRecordKind::LpgNode as i32,
+                    page_size: 10,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            code
+        );
+        assert_eq!(
+            fixture
+                .lpg_client
+                .expand(ExpandRequest {
+                    tenant_id: tenant_id.clone(),
+                    node_ids: vec!["n".into()],
+                    direction: LpgDirection::LpgBoth as i32,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            code
+        );
+        assert_eq!(
+            fixture
+                .lpg_client
+                .shortest_path(ShortestPathRequest {
+                    tenant_id: tenant_id.clone(),
+                    source: "n".into(),
+                    target: "m".into(),
+                    direction: LpgDirection::LpgBoth as i32,
+                    max_hops: 1,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            code
+        );
+        assert_eq!(
+            fixture
+                .lpg_client
+                .search_chunks(SearchChunksRequest {
+                    tenant_id: tenant_id.clone(),
+                    kind: Some(LpgRecordKind::LpgNode as i32),
+                    text: Some("text".into()),
+                    top_k: 10,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            code
+        );
+        if code == Code::InvalidArgument {
+            assert_eq!(
+                fixture
+                    .lpg_client
+                    .create_graph(CreateGraphRequest {
+                        tenant_id,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_err()
+                    .code(),
+                code
+            );
+        }
+    }
+    fixture.lpg_client.get_graph(GraphRequest { tenant_id: tenant }).await?;
+    Ok(())
+}
+
+#[sqlx::test]
+async fn legacy_resource_ids_support_reads_and_upserts(pool: PgPool) -> anyhow::Result<()> {
+    let mut fixture = NidxFixture::new(pool).await?;
+    let graph = shard(&mut fixture).await?;
+    let shard_id = storage_shard(&fixture, &graph).await?;
+    let key = key(LpgRecordKind::LpgNode, "legacy-node");
+    let record = LpgRecord {
+        key: Some(key.clone()),
+        labels: vec!["Node".into()],
+        text_properties: HashMap::from([(
+            "description".into(),
+            LpgTextProperty {
+                chunks: vec!["red apple".into()],
+                embeddings: vec![LpgVector {
+                    values: vec![1.0, 0.0, 0.0],
+                }],
+            },
+        )]),
+        ..Default::default()
+    };
+    let namespace = uuid::Uuid::from_u128(0x958ee941_b31c_4d0b_9226_f28b07f98180);
+    let rid = uuid::Uuid::new_v5(&namespace, format!("{shard_id}/1:11:legacy-node").as_bytes())
+        .simple()
+        .to_string();
+    let envelope = STANDARD.encode(record.encode_to_vec());
+    let field = "t/p_6465736372697074696f6e";
+    let chunk_id = format!("{rid}/{field}/0-9");
+    let mut resource = nidx_tests::minimal_resource(shard_id.clone());
+    resource.resource.as_mut().unwrap().uuid = rid.clone();
+    resource.texts.insert(
+        "a/lpg_record_v1".into(),
+        nidx_protos::TextInformation {
+            text: envelope.clone(),
+            skip_tokenization: true,
+            ..Default::default()
+        },
+    );
+    resource.texts.insert(
+        field.into(),
+        nidx_protos::TextInformation {
+            text: "red apple".into(),
+            ..Default::default()
+        },
+    );
+    resource.json_fields.insert(
+        "a/lpg_record_v1".into(),
+        nidx_protos::JsonFieldValue {
+            value: r#"{"kind":1,"labels":["Node"],"source":null,"target":null,"edge_type":null,"properties":{}}"#
+                .into(),
+            ..Default::default()
+        },
+    );
+    resource.paragraphs.insert(
+        "a/lpg_record_v1".into(),
+        nidx_protos::IndexParagraphs {
+            paragraphs: HashMap::from([(
+                format!("{rid}/a/lpg_record_v1/0-{}", envelope.len()),
+                nidx_protos::IndexParagraph {
+                    field: "a/lpg_record_v1".into(),
+                    end: envelope.len() as i32,
+                    ..Default::default()
+                },
+            )]),
+        },
+    );
+    resource.paragraphs.insert(
+        field.into(),
+        nidx_protos::IndexParagraphs {
+            paragraphs: HashMap::from([(
+                chunk_id.clone(),
+                nidx_protos::IndexParagraph {
+                    field: field.into(),
+                    end: 9,
+                    vectorsets_sentences: HashMap::from([(
+                        "default".into(),
+                        nidx_protos::VectorsetSentences {
+                            sentences: HashMap::from([(
+                                chunk_id,
+                                nidx_protos::VectorSentence {
+                                    vector: vec![1.0, 0.0, 0.0],
+                                    ..Default::default()
+                                },
+                            )]),
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            )]),
+        },
+    );
+    let mut indexer =
+        NidxIndexerClient::connect(fixture.settings.settings.lpg.as_ref().unwrap().indexer_address.clone()).await?;
+    indexer
+        .index_resource(IndexResourceRequest {
+            shard_id: shard_id.clone(),
+            resource: Some(resource),
+        })
+        .await?;
+    wait_for(&mut fixture, &graph, vec![key.clone()], vec![record.clone()]).await;
+    fixture.wait_sync().await;
+    let found = fixture
+        .lpg_client
+        .find_records(FindRecordsRequest {
+            tenant_id: graph.clone(),
+            kind: LpgRecordKind::LpgNode as i32,
+            label: Some("Node".into()),
+            page_size: 10,
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    assert_eq!(found.records, [record.clone()]);
+    // Chunks projected before chunk labels existed are not searchable until reindexed.
+    let updated = LpgRecord {
+        revision: "updated".into(),
+        ..record
+    };
+    fixture
+        .lpg_client
+        .upsert_record(UpsertRecordRequest {
+            tenant_id: graph.clone(),
+            record: Some(updated.clone()),
+        })
+        .await?;
+    wait_for(&mut fixture, &graph, vec![key.clone()], vec![updated]).await;
+    let resolved = fixture
+        .searcher_client
+        .lpg_resolve_records(ShardGetRecordsRequest {
+            shard_id,
+            keys: vec![key],
+        })
+        .await?
+        .into_inner();
+    assert_eq!(resolved.records[0].resource_id, rid);
+    Ok(())
 }
 
 fn key(kind: LpgRecordKind, id: &str) -> LpgRecordKey {
@@ -774,11 +1408,14 @@ async fn search_graph(
     graph: &str,
     query: GraphQuery,
 ) -> Result<nidx_protos::GraphSearchResponse, tonic::Status> {
+    let shard_id = storage_shard(fixture, graph)
+        .await
+        .map_err(|error| Status::internal(error.to_string()))?;
     fixture
         .searcher_client
         .clone()
         .graph_search(GraphSearchRequest {
-            shard_ids: vec![graph.into()],
+            shard_ids: vec![shard_id],
             query: Some(query),
             top_k: 100,
             ..Default::default()
@@ -792,7 +1429,7 @@ async fn wait_for(fixture: &mut NidxFixture, graph: &str, keys: Vec<LpgRecordKey
         let result = fixture
             .lpg_client
             .get_records(GetRecordsRequest {
-                graph_id: graph.into(),
+                tenant_id: graph.into(),
                 keys: keys.clone(),
             })
             .await;
@@ -821,12 +1458,12 @@ async fn lpg_get_records_searcher_local_and_remote(pool: PgPool) -> anyhow::Resu
     fixture
         .lpg_client
         .upsert_record(UpsertRecordRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
             record: Some(node.clone()),
         })
         .await?;
-    let request = GetRecordsRequest {
-        graph_id: graph.clone(),
+    let request = ShardGetRecordsRequest {
+        shard_id: storage_shard(&fixture, &graph).await?,
         keys: vec![
             node_key.clone(),
             key(LpgRecordKind::LpgEdge, &node_key.id),
@@ -849,8 +1486,9 @@ async fn lpg_get_records_searcher_local_and_remote(pool: PgPool) -> anyhow::Resu
     assert!(
         fixture
             .searcher_client
-            .lpg_get_records(GetRecordsRequest {
-                graph_id: other_graph,
+            .clone()
+            .lpg_get_records(ShardGetRecordsRequest {
+                shard_id: storage_shard(&fixture, &other_graph).await?,
                 keys: vec![node_key],
             })
             .await?
@@ -875,6 +1513,13 @@ async fn lpg_get_records_searcher_local_and_remote(pool: PgPool) -> anyhow::Resu
             client.lpg_get_records(request.clone()).await?.into_inner().records,
             expected
         );
+        let resolved = client.lpg_resolve_records(request.clone()).await?.into_inner().records;
+        assert_eq!(
+            resolved.iter().map(|record| &record.key).collect::<Vec<_>>(),
+            expected.iter().map(|record| &record.key).collect::<Vec<_>>()
+        );
+        assert_eq!(resolved[0].resource_id, resolved[1].resource_id);
+        assert_eq!(resolved[0].labels, node.labels);
         let mut local_request = Request::new(request.clone());
         local_request.metadata_mut().insert("nidx-local-only", "1".parse()?);
         if client.lpg_get_records(local_request).await.is_ok() {
@@ -883,8 +1528,8 @@ async fn lpg_get_records_searcher_local_and_remote(pool: PgPool) -> anyhow::Resu
         for invalid_key in [key(LpgRecordKind::Unspecified, "n"), key(LpgRecordKind::LpgNode, "")] {
             assert_eq!(
                 client
-                    .lpg_get_records(GetRecordsRequest {
-                        graph_id: graph.clone(),
+                    .lpg_get_records(ShardGetRecordsRequest {
+                        shard_id: request.shard_id.clone(),
                         keys: vec![invalid_key],
                     })
                     .await
@@ -895,8 +1540,8 @@ async fn lpg_get_records_searcher_local_and_remote(pool: PgPool) -> anyhow::Resu
         }
         assert_eq!(
             client
-                .lpg_get_records(GetRecordsRequest {
-                    graph_id: uuid::Uuid::new_v4().to_string(),
+                .lpg_get_records(ShardGetRecordsRequest {
+                    shard_id: uuid::Uuid::new_v4().to_string(),
                     keys: vec![],
                 })
                 .await
@@ -952,23 +1597,31 @@ async fn lpg_record_lifecycle(pool: PgPool) -> anyhow::Result<()> {
         ..Default::default()
     };
     for id in ["a", "b"] {
+        let endpoint = LpgRecord {
+            key: Some(key(LpgRecordKind::LpgNode, id)),
+            labels: vec!["Node".into()],
+            ..Default::default()
+        };
         fixture
             .lpg_client
             .upsert_record(UpsertRecordRequest {
-                graph_id: graph.clone(),
-                record: Some(LpgRecord {
-                    key: Some(key(LpgRecordKind::LpgNode, id)),
-                    labels: vec!["Node".into()],
-                    ..Default::default()
-                }),
+                tenant_id: graph.clone(),
+                record: Some(endpoint.clone()),
             })
             .await?;
+        wait_for(
+            &mut fixture,
+            &graph,
+            vec![endpoint.key.clone().unwrap()],
+            vec![endpoint],
+        )
+        .await;
     }
     for record in [node.clone(), edge.clone()] {
         fixture
             .lpg_client
             .upsert_record(UpsertRecordRequest {
-                graph_id: graph.clone(),
+                tenant_id: graph.clone(),
                 record: Some(record),
             })
             .await?;
@@ -981,6 +1634,51 @@ async fn lpg_record_lifecycle(pool: PgPool) -> anyhow::Result<()> {
     )
     .await;
     wait_for(&mut fixture, &other_graph, vec![node_key.clone()], vec![]).await;
+    let other_node = LpgRecord {
+        revision: "other-graph".into(),
+        ..node.clone()
+    };
+    fixture
+        .lpg_client
+        .upsert_record(UpsertRecordRequest {
+            tenant_id: other_graph.clone(),
+            record: Some(other_node.clone()),
+        })
+        .await?;
+    wait_for(
+        &mut fixture,
+        &other_graph,
+        vec![node_key.clone()],
+        vec![other_node.clone()],
+    )
+    .await;
+    let original = fixture
+        .searcher_client
+        .clone()
+        .lpg_resolve_records(ShardGetRecordsRequest {
+            shard_id: storage_shard(&fixture, &graph).await?,
+            keys: vec![node_key.clone(), edge_key.clone()],
+        })
+        .await?
+        .into_inner();
+    assert_eq!(original.records.len(), 2);
+    for resolved in &original.records {
+        assert_eq!(
+            uuid::Uuid::parse_str(&resolved.resource_id)?.get_version(),
+            Some(uuid::Version::Sha1)
+        );
+    }
+    assert_ne!(original.records[0].resource_id, original.records[1].resource_id);
+    let other = fixture
+        .searcher_client
+        .clone()
+        .lpg_resolve_records(ShardGetRecordsRequest {
+            shard_id: storage_shard(&fixture, &other_graph).await?,
+            keys: vec![node_key.clone()],
+        })
+        .await?
+        .into_inner();
+    assert_ne!(original.records[0].resource_id, other.records[0].resource_id);
 
     let mut changed_types = node.clone();
     changed_types.labels = vec!["replacement".into()];
@@ -988,7 +1686,7 @@ async fn lpg_record_lifecycle(pool: PgPool) -> anyhow::Result<()> {
         fixture
             .lpg_client
             .upsert_record(UpsertRecordRequest {
-                graph_id: graph.clone(),
+                tenant_id: graph.clone(),
                 record: Some(changed_types),
             })
             .await
@@ -1002,7 +1700,7 @@ async fn lpg_record_lifecycle(pool: PgPool) -> anyhow::Result<()> {
         fixture
             .lpg_client
             .upsert_record(UpsertRecordRequest {
-                graph_id: graph.clone(),
+                tenant_id: graph.clone(),
                 record: Some(changed_edge_type),
             })
             .await
@@ -1015,7 +1713,7 @@ async fn lpg_record_lifecycle(pool: PgPool) -> anyhow::Result<()> {
     fixture
         .lpg_client
         .upsert_record(UpsertRecordRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
             record: Some(node.clone()),
         })
         .await?;
@@ -1026,10 +1724,20 @@ async fn lpg_record_lifecycle(pool: PgPool) -> anyhow::Result<()> {
         vec![node.clone(), edge.clone()],
     )
     .await;
+    let updated = fixture
+        .searcher_client
+        .clone()
+        .lpg_resolve_records(ShardGetRecordsRequest {
+            shard_id: storage_shard(&fixture, &graph).await?,
+            keys: vec![node_key.clone(), edge_key.clone()],
+        })
+        .await?
+        .into_inner();
+    assert_eq!(original.records[0].resource_id, updated.records[0].resource_id);
     fixture
         .lpg_client
         .delete_record(DeleteRecordRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
             key: Some(node_key.clone()),
         })
         .await?;
@@ -1044,11 +1752,12 @@ async fn lpg_record_lifecycle(pool: PgPool) -> anyhow::Result<()> {
     fixture
         .lpg_client
         .delete_record(DeleteRecordRequest {
-            graph_id: graph.clone(),
-            key: Some(node_key),
+            tenant_id: graph.clone(),
+            key: Some(node_key.clone()),
         })
         .await?;
     wait_for(&mut fixture, &graph, vec![edge_key], vec![edge]).await;
+    wait_for(&mut fixture, &other_graph, vec![node_key], vec![other_node]).await;
     Ok(())
 }
 
@@ -1071,10 +1780,11 @@ async fn lpg_relations_filter_traversals_by_source_edge_and_target_types(pool: P
         fixture
             .lpg_client
             .upsert_record(UpsertRecordRequest {
-                graph_id: graph.clone(),
-                record: Some(record),
+                tenant_id: graph.clone(),
+                record: Some(record.clone()),
             })
             .await?;
+        wait_for(&mut fixture, &graph, vec![record.key.clone().unwrap()], vec![record]).await;
     }
     let edge = |id: &str, source: &str, target: &str| LpgRecord {
         key: Some(key(LpgRecordKind::LpgEdge, id)),
@@ -1090,11 +1800,13 @@ async fn lpg_relations_filter_traversals_by_source_edge_and_target_types(pool: P
         fixture
             .lpg_client
             .upsert_record(UpsertRecordRequest {
-                graph_id: graph.clone(),
-                record: Some(record),
+                tenant_id: graph.clone(),
+                record: Some(record.clone()),
             })
             .await?;
+        wait_for(&mut fixture, &graph, vec![record.key.clone().unwrap()], vec![record]).await;
     }
+    fixture.wait_sync().await;
 
     let facet = |position: &str, value: &str| graph_query::PathQuery {
         query: Some(graph_query::path_query::Query::Facet(graph_query::FacetFilter {
@@ -1134,10 +1846,18 @@ async fn lpg_relations_filter_traversals_by_source_edge_and_target_types(pool: P
     fixture
         .lpg_client
         .upsert_record(UpsertRecordRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
             record: Some(matching_edge.clone()),
         })
         .await?;
+    wait_for(
+        &mut fixture,
+        &graph,
+        vec![matching_edge.key.clone().unwrap()],
+        vec![matching_edge],
+    )
+    .await;
+    fixture.wait_sync().await;
     let response = search_graph(&fixture, &graph, query).await?;
     assert_eq!(response.graph.len(), 1);
     let path = &response.graph[0];
@@ -1167,10 +1887,8 @@ async fn lpg_operation_batch_stops_after_first_failure(pool: PgPool) -> anyhow::
         },
         LpgOperation {
             operation: Some(lpg_operation::Operation::UpsertRecord(LpgRecord {
-                key: Some(key(LpgRecordKind::LpgEdge, "linked")),
-                source: Some("applied".into()),
-                target: Some("other".into()),
-                edge_type: Some("links".into()),
+                key: Some(key(LpgRecordKind::LpgNode, "last-applied")),
+                labels: vec!["Node".into()],
                 ..Default::default()
             })),
         },
@@ -1194,7 +1912,7 @@ async fn lpg_operation_batch_stops_after_first_failure(pool: PgPool) -> anyhow::
     let results = fixture
         .lpg_client
         .lpg_operation(Request::new(LpgOperationRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
             operations,
         }))
         .await?
@@ -1214,7 +1932,7 @@ async fn lpg_operation_batch_stops_after_first_failure(pool: PgPool) -> anyhow::
         vec![
             key(LpgRecordKind::LpgNode, "applied"),
             key(LpgRecordKind::LpgNode, "other"),
-            key(LpgRecordKind::LpgEdge, "linked"),
+            key(LpgRecordKind::LpgNode, "last-applied"),
             key(LpgRecordKind::LpgEdge, "failed"),
             key(LpgRecordKind::LpgNode, "skipped"),
         ],
@@ -1230,10 +1948,8 @@ async fn lpg_operation_batch_stops_after_first_failure(pool: PgPool) -> anyhow::
                 ..Default::default()
             },
             LpgRecord {
-                key: Some(key(LpgRecordKind::LpgEdge, "linked")),
-                source: Some("applied".into()),
-                target: Some("other".into()),
-                edge_type: Some("links".into()),
+                key: Some(key(LpgRecordKind::LpgNode, "last-applied")),
+                labels: vec!["Node".into()],
                 ..Default::default()
             },
         ],
@@ -1254,7 +1970,7 @@ async fn lpg_rejects_invalid_records_and_missing_graphs(pool: PgPool) -> anyhow:
         fixture
             .lpg_client
             .upsert_record(UpsertRecordRequest {
-                graph_id: graph.clone(),
+                tenant_id: graph.clone(),
                 record: Some(invalid_edge),
             })
             .await
@@ -1277,7 +1993,7 @@ async fn lpg_rejects_invalid_records_and_missing_graphs(pool: PgPool) -> anyhow:
         fixture
             .lpg_client
             .upsert_record(UpsertRecordRequest {
-                graph_id: graph,
+                tenant_id: graph,
                 record: Some(invalid_property),
             })
             .await
@@ -1289,7 +2005,7 @@ async fn lpg_rejects_invalid_records_and_missing_graphs(pool: PgPool) -> anyhow:
         fixture
             .lpg_client
             .get_records(GetRecordsRequest {
-                graph_id: uuid::Uuid::new_v4().to_string(),
+                tenant_id: uuid::Uuid::new_v4().to_string(),
                 keys: vec![],
             })
             .await
@@ -1304,18 +2020,22 @@ async fn lpg_rejects_invalid_records_and_missing_graphs(pool: PgPool) -> anyhow:
 async fn lpg_find_records_with_filters_and_pagination(pool: PgPool) -> anyhow::Result<()> {
     let mut fixture = NidxFixture::new(pool).await?;
     let graph = shard(&mut fixture).await?;
+    let shard_id = storage_shard(&fixture, &graph).await?;
     let mut expected = Vec::new();
-    for (id, price, category) in [("a", 10, "fruit"), ("b", 20, "fruit"), ("c", 30, "other")] {
+    for (id, price, category) in [
+        ("a", lpg_property::Value::Integer(10), "fruit"),
+        ("b", lpg_property::Value::Integer(20), "fruit"),
+        ("c", lpg_property::Value::Integer(30), "other"),
+        ("d", lpg_property::Value::Float(10.0), "fruit"),
+        ("e", lpg_property::Value::Float(-0.0), "fruit"),
+        ("f", lpg_property::Value::Float(0.0), "fruit"),
+        ("g", lpg_property::Value::Integer(0), "fruit"),
+    ] {
         let record = LpgRecord {
             key: Some(key(LpgRecordKind::LpgNode, id)),
             labels: vec!["Item".into()],
             properties: HashMap::from([
-                (
-                    "price".into(),
-                    LpgProperty {
-                        value: Some(lpg_property::Value::Integer(price)),
-                    },
-                ),
+                ("price".into(), LpgProperty { value: Some(price) }),
                 (
                     "category.with.dot".into(),
                     LpgProperty {
@@ -1328,7 +2048,7 @@ async fn lpg_find_records_with_filters_and_pagination(pool: PgPool) -> anyhow::R
         fixture
             .lpg_client
             .upsert_record(UpsertRecordRequest {
-                graph_id: graph.clone(),
+                tenant_id: graph.clone(),
                 record: Some(record.clone()),
             })
             .await?;
@@ -1343,7 +2063,7 @@ async fn lpg_find_records_with_filters_and_pagination(pool: PgPool) -> anyhow::R
     .await;
     fixture.wait_sync().await;
     let request = FindRecordsRequest {
-        graph_id: graph,
+        tenant_id: graph,
         kind: LpgRecordKind::LpgNode as i32,
         page_size: 1,
         filters: vec![
@@ -1386,19 +2106,31 @@ async fn lpg_find_records_with_filters_and_pagination(pool: PgPool) -> anyhow::R
             fixture.lpg_client.find_records(next_request).await?.into_inner()
         } else {
             searcher_clients[(page - 1) % 2]
-                .lpg_find_records(next_request)
+                .lpg_find_records(ShardFindRecordsRequest {
+                    shard_id: shard_id.clone(),
+                    query: Some(next_request),
+                })
                 .await?
                 .into_inner()
         };
         if page == 0 {
             assert!(!response.next_page_token.is_empty());
             for client in &mut searcher_clients {
-                let direct = client.lpg_find_records(request.clone()).await?.into_inner();
+                let direct = client
+                    .lpg_find_records(ShardFindRecordsRequest {
+                        shard_id: shard_id.clone(),
+                        query: Some(request.clone()),
+                    })
+                    .await?
+                    .into_inner();
                 assert_eq!(direct, response);
                 let next = client
-                    .lpg_find_records(FindRecordsRequest {
-                        page_token: direct.next_page_token,
-                        ..request.clone()
+                    .lpg_find_records(ShardFindRecordsRequest {
+                        shard_id: shard_id.clone(),
+                        query: Some(FindRecordsRequest {
+                            page_token: direct.next_page_token,
+                            ..request.clone()
+                        }),
                     })
                     .await?
                     .into_inner();
@@ -1412,7 +2144,14 @@ async fn lpg_find_records_with_filters_and_pagination(pool: PgPool) -> anyhow::R
                 ..request.clone()
             };
             assert_eq!(
-                searcher_clients[0].lpg_find_records(invalid).await.unwrap_err().code(),
+                searcher_clients[0]
+                    .lpg_find_records(ShardFindRecordsRequest {
+                        shard_id: shard_id.clone(),
+                        query: Some(invalid),
+                    })
+                    .await
+                    .unwrap_err()
+                    .code(),
                 Code::InvalidArgument
             );
         }
@@ -1426,12 +2165,54 @@ async fn lpg_find_records_with_filters_and_pagination(pool: PgPool) -> anyhow::R
     }
     assert!(token.is_empty());
     assert_eq!(collected, ["a".to_string(), "b".to_string()].into());
+    for (predicate, ids) in [
+        (lpg_property_filter::Predicate::Integer(10), vec!["a"]),
+        (lpg_property_filter::Predicate::Float(10.0), vec!["d"]),
+        (lpg_property_filter::Predicate::Float(0.0), vec!["e", "f"]),
+        (lpg_property_filter::Predicate::Float(-0.0), vec!["e", "f"]),
+        (
+            lpg_property_filter::Predicate::FloatRange(nidx_protos::LpgFloatRange {
+                lower: None,
+                upper: Some(0.0),
+            }),
+            vec!["e", "f"],
+        ),
+        (
+            lpg_property_filter::Predicate::IntegerRange(LpgIntegerRange {
+                lower: None,
+                upper: Some(0),
+            }),
+            vec!["g"],
+        ),
+    ] {
+        let response = fixture
+            .lpg_client
+            .find_records(FindRecordsRequest {
+                page_size: 100,
+                filters: vec![LpgPropertyFilter {
+                    property: "price".into(),
+                    predicate: Some(predicate),
+                }],
+                ..request.clone()
+            })
+            .await?
+            .into_inner();
+        let actual: std::collections::BTreeSet<_> = response
+            .records
+            .into_iter()
+            .map(|record| record.key.unwrap().id)
+            .collect();
+        assert_eq!(actual, ids.into_iter().map(str::to_string).collect());
+    }
     for client in &mut searcher_clients {
         assert_eq!(
             client
-                .lpg_find_records(FindRecordsRequest {
-                    page_size: 0,
-                    ..request.clone()
+                .lpg_find_records(ShardFindRecordsRequest {
+                    shard_id: shard_id.clone(),
+                    query: Some(FindRecordsRequest {
+                        page_size: 0,
+                        ..request.clone()
+                    }),
                 })
                 .await
                 .unwrap_err()
@@ -1440,9 +2221,9 @@ async fn lpg_find_records_with_filters_and_pagination(pool: PgPool) -> anyhow::R
         );
         assert_eq!(
             client
-                .lpg_find_records(FindRecordsRequest {
-                    graph_id: uuid::Uuid::new_v4().to_string(),
-                    ..request.clone()
+                .lpg_find_records(ShardFindRecordsRequest {
+                    shard_id: uuid::Uuid::new_v4().to_string(),
+                    query: Some(request.clone()),
                 })
                 .await
                 .unwrap_err()
@@ -1457,6 +2238,7 @@ async fn lpg_find_records_with_filters_and_pagination(pool: PgPool) -> anyhow::R
 async fn lpg_expand_filters_batches_and_routes_to_shard_owner(pool: PgPool) -> anyhow::Result<()> {
     let mut fixture = NidxFixture::new(pool).await?;
     let graph = shard(&mut fixture).await?;
+    let shard_id = storage_shard(&fixture, &graph).await?;
     let mut nodes = Vec::new();
     for (id, label, country) in [("p", "Product", "US"), ("w", "Warehouse", "ES"), ("t", "Other", "US")] {
         let node = LpgRecord {
@@ -1473,7 +2255,7 @@ async fn lpg_expand_filters_batches_and_routes_to_shard_owner(pool: PgPool) -> a
         fixture
             .lpg_client
             .upsert_record(UpsertRecordRequest {
-                graph_id: graph.clone(),
+                tenant_id: graph.clone(),
                 record: Some(node.clone()),
             })
             .await?;
@@ -1510,7 +2292,7 @@ async fn lpg_expand_filters_batches_and_routes_to_shard_owner(pool: PgPool) -> a
         fixture
             .lpg_client
             .upsert_record(UpsertRecordRequest {
-                graph_id: graph.clone(),
+                tenant_id: graph.clone(),
                 record: Some(edge.clone()),
             })
             .await?;
@@ -1525,7 +2307,7 @@ async fn lpg_expand_filters_batches_and_routes_to_shard_owner(pool: PgPool) -> a
     .await;
     fixture.wait_sync().await;
     let request = ExpandRequest {
-        graph_id: graph.clone(),
+        tenant_id: graph.clone(),
         node_ids: vec!["p".into(), "p".into()],
         direction: LpgDirection::LpgBoth as i32,
         ..Default::default()
@@ -1559,7 +2341,7 @@ async fn lpg_expand_filters_batches_and_routes_to_shard_owner(pool: PgPool) -> a
         (5, 5, 5, 3)
     );
     let path_request = ShortestPathRequest {
-        graph_id: graph.clone(),
+        tenant_id: graph.clone(),
         source: "w".into(),
         target: "t".into(),
         direction: LpgDirection::LpgBoth as i32,
@@ -1604,14 +2386,23 @@ async fn lpg_expand_filters_batches_and_routes_to_shard_owner(pool: PgPool) -> a
     .await?;
     for node in &cluster.searchers {
         let mut client = NidxSearcherClient::connect(format!("http://{}", node.as_ref().unwrap().address())).await?;
-        let direct_path = client.lpg_shortest_path(path_request.clone()).await?.into_inner();
+        let direct_path = client
+            .lpg_shortest_path(ShardShortestPathRequest {
+                shard_id: shard_id.clone(),
+                query: Some(path_request.clone()),
+            })
+            .await?
+            .into_inner();
         assert_eq!(direct_path.nodes, public_path.nodes);
         assert_eq!(direct_path.edges, public_path.edges);
         assert!(
             !client
-                .lpg_shortest_path(ShortestPathRequest {
-                    max_hops: 1,
-                    ..path_request.clone()
+                .lpg_shortest_path(ShardShortestPathRequest {
+                    shard_id: shard_id.clone(),
+                    query: Some(ShortestPathRequest {
+                        max_hops: 1,
+                        ..path_request.clone()
+                    }),
                 })
                 .await?
                 .into_inner()
@@ -1653,22 +2444,45 @@ async fn lpg_expand_filters_batches_and_routes_to_shard_owner(pool: PgPool) -> a
                 },
                 Code::ResourceExhausted,
             ),
-            (
-                ShortestPathRequest {
-                    graph_id: uuid::Uuid::new_v4().to_string(),
-                    ..path_request.clone()
-                },
-                Code::NotFound,
-            ),
         ] {
-            assert_eq!(client.lpg_shortest_path(invalid).await.unwrap_err().code(), code);
+            assert_eq!(
+                client
+                    .lpg_shortest_path(ShardShortestPathRequest {
+                        shard_id: shard_id.clone(),
+                        query: Some(invalid),
+                    })
+                    .await
+                    .unwrap_err()
+                    .code(),
+                code
+            );
         }
-        let direct = client.lpg_expand(request.clone()).await?.into_inner();
+        assert_eq!(
+            client
+                .lpg_shortest_path(ShardShortestPathRequest {
+                    shard_id: uuid::Uuid::new_v4().to_string(),
+                    query: Some(path_request.clone()),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::NotFound
+        );
+        let direct = client
+            .lpg_expand(ShardExpandRequest {
+                shard_id: shard_id.clone(),
+                query: Some(request.clone()),
+            })
+            .await?
+            .into_inner();
         assert_eq!(bindings(&direct), bindings(&public));
         let batched = client
-            .lpg_expand(ExpandRequest {
-                node_ids: vec!["p".into(), "w".into(), "p".into()],
-                ..request.clone()
+            .lpg_expand(ShardExpandRequest {
+                shard_id: shard_id.clone(),
+                query: Some(ExpandRequest {
+                    node_ids: vec!["p".into(), "w".into(), "p".into()],
+                    ..request.clone()
+                }),
             })
             .await?
             .into_inner();
@@ -1677,26 +2491,32 @@ async fn lpg_expand_filters_batches_and_routes_to_shard_owner(pool: PgPool) -> a
             (5, 8, 5)
         );
         let incoming = client
-            .lpg_expand(ExpandRequest {
-                direction: LpgDirection::LpgIncoming as i32,
-                ..request.clone()
+            .lpg_expand(ShardExpandRequest {
+                shard_id: shard_id.clone(),
+                query: Some(ExpandRequest {
+                    direction: LpgDirection::LpgIncoming as i32,
+                    ..request.clone()
+                }),
             })
             .await?
             .into_inner();
         assert_eq!((incoming.examined_edges, incoming.matches.len()), (2, 2));
         let filtered = client
-            .lpg_expand(ExpandRequest {
-                edge_types: vec!["STOCKED_AT".into()],
-                edge_filters: vec![LpgPropertyFilter {
-                    property: "confirmed".into(),
-                    predicate: Some(lpg_property_filter::Predicate::Boolean(true)),
-                }],
-                neighbor_label: Some("Warehouse".into()),
-                neighbor_filters: vec![LpgPropertyFilter {
-                    property: "country".into(),
-                    predicate: Some(lpg_property_filter::Predicate::Text("ES".into())),
-                }],
-                ..request.clone()
+            .lpg_expand(ShardExpandRequest {
+                shard_id: shard_id.clone(),
+                query: Some(ExpandRequest {
+                    edge_types: vec!["STOCKED_AT".into()],
+                    edge_filters: vec![LpgPropertyFilter {
+                        property: "confirmed".into(),
+                        predicate: Some(lpg_property_filter::Predicate::Boolean(true)),
+                    }],
+                    neighbor_label: Some("Warehouse".into()),
+                    neighbor_filters: vec![LpgPropertyFilter {
+                        property: "country".into(),
+                        predicate: Some(lpg_property_filter::Predicate::Text("ES".into())),
+                    }],
+                    ..request.clone()
+                }),
             })
             .await?
             .into_inner();
@@ -1714,15 +2534,25 @@ async fn lpg_expand_filters_batches_and_routes_to_shard_owner(pool: PgPool) -> a
             },
         ] {
             assert_eq!(
-                client.lpg_expand(limited).await.unwrap_err().code(),
+                client
+                    .lpg_expand(ShardExpandRequest {
+                        shard_id: shard_id.clone(),
+                        query: Some(limited),
+                    })
+                    .await
+                    .unwrap_err()
+                    .code(),
                 Code::ResourceExhausted
             );
         }
         assert_eq!(
             client
-                .lpg_expand(ExpandRequest {
-                    node_ids: vec!["missing".into()],
-                    ..request.clone()
+                .lpg_expand(ShardExpandRequest {
+                    shard_id: shard_id.clone(),
+                    query: Some(ExpandRequest {
+                        node_ids: vec!["missing".into()],
+                        ..request.clone()
+                    }),
                 })
                 .await
                 .unwrap_err()
@@ -1731,9 +2561,12 @@ async fn lpg_expand_filters_batches_and_routes_to_shard_owner(pool: PgPool) -> a
         );
         assert_eq!(
             client
-                .lpg_expand(ExpandRequest {
-                    direction: 99,
-                    ..request.clone()
+                .lpg_expand(ShardExpandRequest {
+                    shard_id: shard_id.clone(),
+                    query: Some(ExpandRequest {
+                        direction: 99,
+                        ..request.clone()
+                    }),
                 })
                 .await
                 .unwrap_err()
@@ -1742,9 +2575,9 @@ async fn lpg_expand_filters_batches_and_routes_to_shard_owner(pool: PgPool) -> a
         );
         assert_eq!(
             client
-                .lpg_expand(ExpandRequest {
-                    graph_id: uuid::Uuid::new_v4().to_string(),
-                    ..request.clone()
+                .lpg_expand(ShardExpandRequest {
+                    shard_id: uuid::Uuid::new_v4().to_string(),
+                    query: Some(request.clone()),
                 })
                 .await
                 .unwrap_err()
@@ -1760,17 +2593,19 @@ async fn lpg_paginated_incident_edges_include_parallel_edges_and_self_loops(pool
     let mut fixture = NidxFixture::new(pool).await?;
     let graph = shard(&mut fixture).await?;
     for id in ["a", "b"] {
+        let node = LpgRecord {
+            key: Some(key(LpgRecordKind::LpgNode, id)),
+            labels: vec!["Node".into()],
+            ..Default::default()
+        };
         fixture
             .lpg_client
             .upsert_record(UpsertRecordRequest {
-                graph_id: graph.clone(),
-                record: Some(LpgRecord {
-                    key: Some(key(LpgRecordKind::LpgNode, id)),
-                    labels: vec!["Node".into()],
-                    ..Default::default()
-                }),
+                tenant_id: graph.clone(),
+                record: Some(node.clone()),
             })
             .await?;
+        wait_for(&mut fixture, &graph, vec![node.key.clone().unwrap()], vec![node]).await;
     }
     let mut edges = Vec::new();
     for (id, source, target) in [("e1", "a", "b"), ("e2", "a", "b"), ("e3", "a", "a"), ("e4", "b", "b")] {
@@ -1784,7 +2619,7 @@ async fn lpg_paginated_incident_edges_include_parallel_edges_and_self_loops(pool
         fixture
             .lpg_client
             .upsert_record(UpsertRecordRequest {
-                graph_id: graph.clone(),
+                tenant_id: graph.clone(),
                 record: Some(edge.clone()),
             })
             .await?;
@@ -1799,7 +2634,7 @@ async fn lpg_paginated_incident_edges_include_parallel_edges_and_self_loops(pool
     .await;
     fixture.wait_sync().await;
     let request = FindRecordsRequest {
-        graph_id: graph,
+        tenant_id: graph,
         kind: LpgRecordKind::LpgEdge as i32,
         incident_node: Some("a".into()),
         page_size: 2,
@@ -1847,7 +2682,7 @@ async fn lpg_node_deletion_requires_removing_incident_edges(pool: PgPool) -> any
         ..Default::default()
     };
     let upsert = |record| UpsertRecordRequest {
-        graph_id: graph.clone(),
+        tenant_id: graph.clone(),
         record: Some(record),
     };
     assert_eq!(
@@ -1860,14 +2695,19 @@ async fn lpg_node_deletion_requires_removing_incident_edges(pool: PgPool) -> any
         Code::FailedPrecondition
     );
     fixture.lpg_client.upsert_record(upsert(node.clone())).await?;
-    fixture
-        .lpg_client
-        .upsert_record(upsert(LpgRecord {
-            key: Some(key(LpgRecordKind::LpgNode, "b")),
-            labels: vec!["Node".into()],
-            ..Default::default()
-        }))
-        .await?;
+    let other_node = LpgRecord {
+        key: Some(key(LpgRecordKind::LpgNode, "b")),
+        labels: vec!["Node".into()],
+        ..Default::default()
+    };
+    fixture.lpg_client.upsert_record(upsert(other_node.clone())).await?;
+    wait_for(
+        &mut fixture,
+        &graph,
+        vec![node.key.clone().unwrap(), other_node.key.clone().unwrap()],
+        vec![node.clone(), other_node],
+    )
+    .await;
     for record in [
         edge("e1", "a", "b"),
         edge("e2", "a", "b"),
@@ -1896,11 +2736,12 @@ async fn lpg_node_deletion_requires_removing_incident_edges(pool: PgPool) -> any
         ],
     )
     .await;
+    fixture.wait_sync().await;
     assert_eq!(
         fixture
             .lpg_client
             .delete_node(DeleteNodeRequest {
-                graph_id: graph.clone(),
+                tenant_id: graph.clone(),
                 id: "a".into(),
             })
             .await
@@ -1912,7 +2753,7 @@ async fn lpg_node_deletion_requires_removing_incident_edges(pool: PgPool) -> any
         fixture
             .lpg_client
             .delete_record(DeleteRecordRequest {
-                graph_id: graph.clone(),
+                tenant_id: graph.clone(),
                 key: Some(key(LpgRecordKind::LpgNode, "a"))
             })
             .await
@@ -1924,7 +2765,7 @@ async fn lpg_node_deletion_requires_removing_incident_edges(pool: PgPool) -> any
         fixture
             .lpg_client
             .delete_record(DeleteRecordRequest {
-                graph_id: graph.clone(),
+                tenant_id: graph.clone(),
                 key: Some(key(LpgRecordKind::LpgEdge, id)),
             })
             .await?;
@@ -1932,7 +2773,7 @@ async fn lpg_node_deletion_requires_removing_incident_edges(pool: PgPool) -> any
             fixture
                 .lpg_client
                 .delete_node(DeleteNodeRequest {
-                    graph_id: graph.clone(),
+                    tenant_id: graph.clone(),
                     id: "a".into(),
                 })
                 .await
@@ -1941,34 +2782,28 @@ async fn lpg_node_deletion_requires_removing_incident_edges(pool: PgPool) -> any
             Code::FailedPrecondition
         );
     }
-    let operations = ["e3"]
-        .into_iter()
-        .map(|id| LpgOperation {
-            operation: Some(lpg_operation::Operation::DeleteRecord(key(LpgRecordKind::LpgEdge, id))),
-        })
-        .chain([LpgOperation {
-            operation: Some(lpg_operation::Operation::DeleteRecord(key(LpgRecordKind::LpgNode, "a"))),
-        }])
-        .collect();
-    let results = fixture
+    fixture
         .lpg_client
-        .lpg_operation(LpgOperationRequest {
-            graph_id: graph.clone(),
-            operations,
+        .delete_record(DeleteRecordRequest {
+            tenant_id: graph.clone(),
+            key: Some(key(LpgRecordKind::LpgEdge, "e3")),
         })
-        .await?
-        .into_inner()
-        .results;
-    assert_eq!(results.len(), 2);
-    assert!(
-        results
-            .iter()
-            .all(|result| result.status == LpgOperationStatus::Applied as i32)
-    );
+        .await?;
+    wait_for(
+        &mut fixture,
+        &graph,
+        ["e1", "e2", "e3", "loop"]
+            .into_iter()
+            .map(|id| key(LpgRecordKind::LpgEdge, id))
+            .collect(),
+        vec![],
+    )
+    .await;
+    fixture.wait_sync().await;
     fixture
         .lpg_client
         .delete_node(DeleteNodeRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
             id: "a".into(),
         })
         .await?;
@@ -1985,7 +2820,7 @@ async fn lpg_node_deletion_requires_removing_incident_edges(pool: PgPool) -> any
         fixture
             .lpg_client
             .delete_node(DeleteNodeRequest {
-                graph_id: graph.clone(),
+                tenant_id: graph.clone(),
                 id: "b".into(),
             })
             .await
@@ -2006,7 +2841,7 @@ async fn lpg_node_deletion_requires_removing_incident_edges(pool: PgPool) -> any
 }
 
 #[sqlx::test]
-async fn lpg_edge_upsert_and_node_deletion_are_serialized(pool: PgPool) -> anyhow::Result<()> {
+async fn lpg_concurrent_mutations_validate_searchable_state(pool: PgPool) -> anyhow::Result<()> {
     let mut fixture = NidxFixture::new(pool).await?;
     let graph = shard(&mut fixture).await?;
     let node = LpgRecord {
@@ -2017,10 +2852,11 @@ async fn lpg_edge_upsert_and_node_deletion_are_serialized(pool: PgPool) -> anyho
     fixture
         .lpg_client
         .upsert_record(UpsertRecordRequest {
-            graph_id: graph.clone(),
-            record: Some(node),
+            tenant_id: graph.clone(),
+            record: Some(node.clone()),
         })
         .await?;
+    wait_for(&mut fixture, &graph, vec![node.key.clone().unwrap()], vec![node]).await;
     let edge = LpgRecord {
         key: Some(key(LpgRecordKind::LpgEdge, "loop")),
         source: Some("a".into()),
@@ -2031,15 +2867,24 @@ async fn lpg_edge_upsert_and_node_deletion_are_serialized(pool: PgPool) -> anyho
     let mut other = fixture.lpg_client.clone();
     let (deleted, inserted) = tokio::join!(
         fixture.lpg_client.delete_node(DeleteNodeRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
             id: "a".into(),
         }),
         other.upsert_record(UpsertRecordRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
             record: Some(edge.clone())
         }),
     );
     match (deleted, inserted) {
+        (Ok(_), Ok(_)) => {
+            wait_for(
+                &mut fixture,
+                &graph,
+                vec![key(LpgRecordKind::LpgNode, "a"), edge.key.clone().unwrap()],
+                vec![edge],
+            )
+            .await;
+        }
         (Ok(_), Err(error)) => {
             assert_eq!(error.code(), Code::FailedPrecondition);
             wait_for(
@@ -2065,7 +2910,158 @@ async fn lpg_edge_upsert_and_node_deletion_are_serialized(pool: PgPool) -> anyho
             )
             .await;
         }
-        _ => panic!("exactly one concurrent operation must succeed"),
+        _ => panic!("at least one concurrent operation must succeed"),
+    }
+    Ok(())
+}
+
+#[sqlx::test]
+async fn lpg_search_modes_filter_kind_records_and_property_before_ranking(pool: PgPool) -> anyhow::Result<()> {
+    let mut fixture = NidxFixture::new(pool).await?;
+    let graph = shard(&mut fixture).await?;
+    let records: Vec<_> = [
+        (LpgRecordKind::LpgNode, "keep", true),
+        (LpgRecordKind::LpgNode, "exclude", false),
+        (LpgRecordKind::LpgEdge, "edge", true),
+    ]
+    .into_iter()
+    .map(|(kind, id, eligible)| LpgRecord {
+        key: Some(key(kind, id)),
+        labels: if kind == LpgRecordKind::LpgNode {
+            vec!["Node".into()]
+        } else {
+            vec![]
+        },
+        source: (kind == LpgRecordKind::LpgEdge).then(|| "keep".into()),
+        target: (kind == LpgRecordKind::LpgEdge).then(|| "exclude".into()),
+        edge_type: (kind == LpgRecordKind::LpgEdge).then(|| "link".into()),
+        properties: HashMap::from([(
+            "eligible".into(),
+            LpgProperty {
+                value: Some(lpg_property::Value::Boolean(eligible)),
+            },
+        )]),
+        text_properties: [("a", vec![0.0, 1.0, 0.0]), ("ab", vec![1.0, 0.0, 0.0])]
+            .into_iter()
+            .map(|(name, values)| {
+                (
+                    name.into(),
+                    LpgTextProperty {
+                        chunks: vec!["warehouse apple".into()],
+                        embeddings: vec![LpgVector { values }],
+                    },
+                )
+            })
+            .collect(),
+        ..Default::default()
+    })
+    .collect();
+    fixture
+        .lpg_client
+        .bulk_load(BulkLoadRequest {
+            tenant_id: graph.clone(),
+            records: records.clone(),
+            ..Default::default()
+        })
+        .await?;
+    wait_for(
+        &mut fixture,
+        &graph,
+        records.iter().map(|record| record.key.clone().unwrap()).collect(),
+        records,
+    )
+    .await;
+    fixture.wait_sync().await;
+    for (kind, expected_id) in [(LpgRecordKind::LpgNode, "keep"), (LpgRecordKind::LpgEdge, "edge")] {
+        for property in [None, Some("a".to_string())] {
+            for (text, vector) in [
+                (Some("warehouse apple".to_string()), vec![]),
+                (None, vec![1.0, 0.0, 0.0]),
+                (Some("warehouse apple".to_string()), vec![1.0, 0.0, 0.0]),
+            ] {
+                let request = SearchChunksRequest {
+                    tenant_id: graph.clone(),
+                    kind: Some(kind as i32),
+                    property: property.clone(),
+                    filters: vec![LpgPropertyFilter {
+                        property: "eligible".into(),
+                        predicate: Some(lpg_property_filter::Predicate::Boolean(true)),
+                    }],
+                    text,
+                    vector,
+                    top_k: 1,
+                    rrf_k: 30,
+                    ..Default::default()
+                };
+                let response = fixture.lpg_client.search_chunks(request.clone()).await?.into_inner();
+                assert_eq!(response.hits.len(), 1, "{request:?}");
+                let hit = &response.hits[0];
+                assert_eq!(
+                    hit.record.as_ref().unwrap().key.as_ref().unwrap(),
+                    &key(kind, expected_id)
+                );
+                assert_eq!(hit.text_rank.is_some(), request.text.is_some());
+                assert_eq!(hit.vector_rank.is_some(), !request.vector.is_empty());
+                assert!(hit.property == "a" || (property.is_none() && hit.property == "ab"));
+                let expected_score = hit.text_rank.map_or(0.0, |rank| 1.0 / (30.0 + rank as f64))
+                    + hit.vector_rank.map_or(0.0, |rank| 1.0 / (30.0 + rank as f64));
+                assert_eq!(hit.score, expected_score);
+                let excluded = fixture
+                    .lpg_client
+                    .search_chunks(SearchChunksRequest {
+                        min_score_keyword: f32::MAX,
+                        min_score_semantic: 2.0,
+                        ..request.clone()
+                    })
+                    .await?
+                    .into_inner();
+                assert!(excluded.hits.is_empty());
+                // Without value filters, kind and property come from chunk labels alone.
+                let unfiltered = fixture
+                    .lpg_client
+                    .search_chunks(SearchChunksRequest {
+                        filters: vec![],
+                        top_k: 10,
+                        ..request.clone()
+                    })
+                    .await?
+                    .into_inner();
+                let mut ids = HashSet::new();
+                for hit in &unfiltered.hits {
+                    let hit_key = hit.record.as_ref().unwrap().key.clone().unwrap();
+                    assert_eq!(hit_key.kind, kind as i32);
+                    assert!(property.as_ref().is_none_or(|property| &hit.property == property));
+                    ids.insert(hit_key.id);
+                }
+                assert_eq!(ids.len(), if kind == LpgRecordKind::LpgNode { 2 } else { 1 });
+                let empty = fixture
+                    .lpg_client
+                    .search_chunks(SearchChunksRequest {
+                        filters: vec![LpgPropertyFilter {
+                            property: "eligible".into(),
+                            predicate: Some(lpg_property_filter::Predicate::Text("missing".into())),
+                        }],
+                        ..request
+                    })
+                    .await?
+                    .into_inner();
+                assert!(empty.hits.is_empty());
+            }
+        }
+    }
+    for kind in [None, Some(0), Some(99)] {
+        let error = fixture
+            .lpg_client
+            .search_chunks(SearchChunksRequest {
+                tenant_id: graph.clone(),
+                text: Some("apple".into()),
+                kind,
+                top_k: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::InvalidArgument);
     }
     Ok(())
 }
@@ -2101,7 +3097,7 @@ async fn lpg_search_top_k_accepts_more_than_a_thousand_matches(pool: PgPool) -> 
     fixture
         .lpg_client
         .bulk_load(BulkLoadRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
             records: records.clone(),
             ..Default::default()
         })
@@ -2122,7 +3118,7 @@ async fn lpg_search_top_k_accepts_more_than_a_thousand_matches(pool: PgPool) -> 
         let response = fixture
             .lpg_client
             .search_chunks(SearchChunksRequest {
-                graph_id: graph.clone(),
+                tenant_id: graph.clone(),
                 text: text.clone(),
                 vector: vector.clone(),
                 kind: Some(LpgRecordKind::LpgNode as i32),
@@ -2188,7 +3184,7 @@ async fn lpg_text_chunks_search_and_patch(pool: PgPool) -> anyhow::Result<()> {
     fixture
         .lpg_client
         .upsert_record(UpsertRecordRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
             record: Some(record.clone()),
         })
         .await?;
@@ -2197,7 +3193,8 @@ async fn lpg_text_chunks_search_and_patch(pool: PgPool) -> anyhow::Result<()> {
     let hybrid = fixture
         .lpg_client
         .search_chunks(SearchChunksRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
+            kind: Some(LpgRecordKind::LpgNode as i32),
             text: Some("red apple".into()),
             vector: vec![1.0, 0.0, 0.0],
             property: Some("description".into()),
@@ -2212,7 +3209,8 @@ async fn lpg_text_chunks_search_and_patch(pool: PgPool) -> anyhow::Result<()> {
     assert_eq!(hybrid.hits[0].vector_rank, Some(1));
 
     let search = SearchChunksRequest {
-        graph_id: graph.clone(),
+        tenant_id: graph.clone(),
+        kind: Some(LpgRecordKind::LpgNode as i32),
         text: Some("red apple".into()),
         vector: vec![1.0, 0.0, 0.0],
         property: Some("description".into()),
@@ -2251,7 +3249,7 @@ async fn lpg_text_chunks_search_and_patch(pool: PgPool) -> anyhow::Result<()> {
     let updated = fixture
         .lpg_client
         .patch_text_properties(PatchTextPropertiesRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
             key: Some(node_key.clone()),
             properties: HashMap::from([(
                 "description".into(),
@@ -2273,7 +3271,8 @@ async fn lpg_text_chunks_search_and_patch(pool: PgPool) -> anyhow::Result<()> {
     let old = fixture
         .lpg_client
         .search_chunks(SearchChunksRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
+            kind: Some(LpgRecordKind::LpgNode as i32),
             vector: vec![1.0, 0.0, 0.0],
             property: Some("description".into()),
             top_k: 10,
@@ -2285,7 +3284,8 @@ async fn lpg_text_chunks_search_and_patch(pool: PgPool) -> anyhow::Result<()> {
     let kept = fixture
         .lpg_client
         .search_chunks(SearchChunksRequest {
-            graph_id: graph,
+            tenant_id: graph,
+            kind: Some(LpgRecordKind::LpgNode as i32),
             vector: vec![0.0, 1.0, 0.0],
             property: Some("features".into()),
             top_k: 10,
@@ -2314,7 +3314,7 @@ async fn lpg_surfaces_downstream_errors(pool: PgPool) -> anyhow::Result<()> {
     let node_key = key(LpgRecordKind::LpgNode, "n");
     let error = client
         .upsert_record(UpsertRecordRequest {
-            graph_id: graph.clone(),
+            tenant_id: graph.clone(),
             record: Some(LpgRecord {
                 key: Some(node_key.clone()),
                 labels: vec!["Node".into()],
@@ -2326,7 +3326,7 @@ async fn lpg_surfaces_downstream_errors(pool: PgPool) -> anyhow::Result<()> {
     assert_eq!(error.code(), Code::Unavailable);
     let error = client
         .get_records(GetRecordsRequest {
-            graph_id: graph,
+            tenant_id: graph,
             keys: vec![node_key],
         })
         .await

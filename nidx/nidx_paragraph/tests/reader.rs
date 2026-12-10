@@ -168,6 +168,57 @@ fn create_resource_with_fields(shard_id: String, rid: String, fields: Vec<Field>
 }
 
 #[test]
+fn test_lpg_search_restricts_resources_and_properties_before_top_k() -> anyhow::Result<()> {
+    let rid = "f56c58acb4f94d61a077ffccaadd0001";
+    let (_, resource) = create_resource_with_fields(
+        "shard".into(),
+        rid.into(),
+        ["a/lpg_record_v1", "t/p_61", "t/p_6162"]
+            .into_iter()
+            .map(|field_id| Field {
+                field_id,
+                paragraphs: vec![(
+                    "Distribution warehouse in Donnaborough, Germany.",
+                    field_id
+                        .strip_prefix("t/")
+                        .map(|property| vec![format!("/lpg/node/{property}")])
+                        .unwrap_or_default(),
+                )],
+                labels: vec![],
+            })
+            .collect(),
+    );
+    let expected = resource.paragraphs["t/p_61"].paragraphs.keys().next().unwrap().clone();
+    let reader = test_reader(&resource);
+    let ids = std::collections::HashSet::from([uuid::Uuid::parse_str(rid)?]);
+    for ids in [None, Some(&ids)] {
+        let hits = reader.lpg_search("Donnaborough, Germany.", "/lpg/node", ids, 10, 0.0)?;
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|id| id.starts_with(&format!("{rid}/t/"))));
+        // `p_61` is a string prefix of `p_6162`, but not a parent facet.
+        let hits = reader.lpg_search("Donnaborough, Germany.", "/lpg/node/p_61", ids, 10, 0.0)?;
+        assert_eq!(hits, vec![expected.clone()]);
+        assert!(reader.lpg_search("Donnaborough", "/lpg/edge", ids, 10, 0.0)?.is_empty());
+        assert!(
+            reader
+                .lpg_search("Donnaborough", "/lpg/node", ids, 10, f32::MAX)?
+                .is_empty()
+        );
+        // Queries without lexical tokens must not spend the window on opaque record fields.
+        let hits = reader.lpg_search("...", "/lpg/node", ids, 10, 0.0)?;
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|id| id.starts_with(&format!("{rid}/t/"))));
+    }
+    let other_ids = std::collections::HashSet::from([uuid::Uuid::nil()]);
+    assert!(
+        reader
+            .lpg_search("Donnaborough", "/lpg/node", Some(&other_ids), 10, 0.0)?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
 fn test_skip_tokenization_keeps_paragraph_metadata() -> anyhow::Result<()> {
     let (_, mut resource) = create_resource("shard".into());
     resource.texts.get_mut("title").unwrap().skip_tokenization = true;

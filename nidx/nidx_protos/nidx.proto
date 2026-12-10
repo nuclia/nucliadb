@@ -24,15 +24,17 @@ service NidxSearcher {
 
   rpc ExtractedTexts(ExtractedTextsRequest) returns (ExtractedTextsResponse) {}
   // Internal shard-local LPG read; preserves key order and omits missing records.
-  rpc LPGGetRecords(GetRecordsRequest) returns (GetRecordsResponse) {}
+  rpc LPGGetRecords(ShardGetRecordsRequest) returns (GetRecordsResponse) {}
+  // Internal key lookup; resource UUIDs never appear in the public LPG API.
+  rpc LPGResolveRecords(ShardGetRecordsRequest) returns (ResolveRecordsResponse) {}
   // Direct JSON-index enumeration with a merge/replica-stable resource-ID cursor.
-  rpc LPGFindRecords(FindRecordsRequest) returns (FindRecordsResponse) {}
+  rpc LPGFindRecords(ShardFindRecordsRequest) returns (FindRecordsResponse) {}
   // Shard-local relation adjacency with JSON property filters and record hydration.
-  rpc LPGExpand(ExpandRequest) returns (ExpandResponse) {}
+  rpc LPGExpand(ShardExpandRequest) returns (ExpandResponse) {}
   // Shard-local lightweight traversal; hydrates only the final path.
-  rpc LPGShortestPath(ShortestPathRequest) returns (ShortestPathResponse) {}
+  rpc LPGShortestPath(ShardShortestPathRequest) returns (ShortestPathResponse) {}
   // Shard-local ranked chunk search; hydrates only the final top-k results.
-  rpc LPGSearchChunks(SearchChunksRequest) returns (SearchChunksResponse) {}
+  rpc LPGSearchChunks(ShardSearchChunksRequest) returns (SearchChunksResponse) {}
 
   // Streams
   rpc Paragraphs(nodereader.StreamRequest) returns (stream nodereader.ParagraphItem) {}
@@ -48,6 +50,11 @@ service NidxIndexer {
 }
 
 service NidxLPG {
+  // Idempotent for the same tenant and configuration.
+  rpc CreateGraph(CreateGraphRequest) returns (GraphInfo) {}
+  rpc GetGraph(GraphRequest) returns (GraphInfo) {}
+  rpc ListGraphs(ListGraphsRequest) returns (ListGraphsResponse) {}
+  rpc DeleteGraph(GraphRequest) returns (noderesources.EmptyQuery) {}
   rpc LPGOperation(LpgOperationRequest) returns (LpgOperationResponse) {}
   // Returns after indexer acknowledgement; search visibility is asynchronous.
   rpc BulkLoad(BulkLoadRequest) returns (LpgOperationResponse) {}
@@ -56,6 +63,48 @@ service NidxLPG {
   rpc Expand(ExpandRequest) returns (ExpandResponse) {}
   rpc ShortestPath(ShortestPathRequest) returns (ShortestPathResponse) {}
   rpc SearchChunks(SearchChunksRequest) returns (SearchChunksResponse) {}
+}
+
+message CreateGraphRequest {
+    string tenant_id = 1;
+    map<string, nodewriter.VectorIndexConfig> vectorsets_configs = 2;
+}
+message GraphRequest { string tenant_id = 1; }
+message GraphInfo {
+    string tenant_id = 1;
+    map<string, nodewriter.VectorIndexConfig> vectorsets_configs = 2;
+}
+message ListGraphsRequest {
+    // Defaults to 100; maximum 1000.
+    uint32 page_size = 1;
+    // Last tenant UUID from the previous page. Reads are not a snapshot.
+    string page_token = 2;
+}
+message ListGraphsResponse {
+    repeated GraphInfo graphs = 1;
+    string next_page_token = 2;
+}
+
+// Trusted, shard-local requests. Public LPG requests never identify storage.
+message ShardGetRecordsRequest {
+    string shard_id = 1;
+    repeated LpgRecordKey keys = 2;
+}
+message ShardFindRecordsRequest {
+    string shard_id = 1;
+    FindRecordsRequest query = 2;
+}
+message ShardExpandRequest {
+    string shard_id = 1;
+    ExpandRequest query = 2;
+}
+message ShardShortestPathRequest {
+    string shard_id = 1;
+    ShortestPathRequest query = 2;
+}
+message ShardSearchChunksRequest {
+    string shard_id = 1;
+    SearchChunksRequest query = 2;
 }
 
 message IndexResourceRequest {
@@ -81,6 +130,8 @@ message LpgStringList { repeated string values = 1; }
 message LpgIntegerRange { optional int64 lower = 1; optional int64 upper = 2; }
 message LpgFloatRange { optional double lower = 1; optional double upper = 2; }
 message LpgDateRange { optional string lower = 1; optional string upper = 2; }
+// Absolute, case-sensitive paths. Each path implies membership in its ancestors.
+message LpgTaxonomy { repeated string paths = 1; }
 message LpgProperty {
     oneof value {
         string text = 1;
@@ -94,6 +145,7 @@ message LpgProperty {
         LpgIntegerRange integer_range = 8;
         LpgFloatRange float_range = 9;
         LpgDateRange date_range = 10;
+        LpgTaxonomy taxonomy = 11;
     }
 }
 
@@ -134,15 +186,23 @@ message LpgRecord {
     string revision = 9;
 }
 
-message UpsertRecordRequest { string graph_id = 1; LpgRecord record = 2; }
-message GetRecordsRequest { string graph_id = 1; repeated LpgRecordKey keys = 2; }
+message UpsertRecordRequest { reserved 1; string tenant_id = 20; LpgRecord record = 2; }
+message GetRecordsRequest { reserved 1; string tenant_id = 20; repeated LpgRecordKey keys = 2; }
 // Returned records follow request order; absent keys are omitted.
 message GetRecordsResponse { repeated LpgRecord records = 1; }
-message DeleteRecordRequest { string graph_id = 1; LpgRecordKey key = 2; }
+message ResolvedLpgRecord {
+    string resource_id = 1;
+    LpgRecordKey key = 2;
+    repeated string labels = 3;
+    optional string edge_type = 4;
+}
+message ResolveRecordsResponse { repeated ResolvedLpgRecord records = 1; }
+message DeleteRecordRequest { reserved 1; string tenant_id = 20; LpgRecordKey key = 2; }
 // Nodes with incident edges must have those edges deleted first.
-message DeleteNodeRequest { string graph_id = 1; string id = 2; }
+message DeleteNodeRequest { reserved 1; string tenant_id = 20; string id = 2; }
 message PatchTextPropertiesRequest {
-    string graph_id = 1;
+    reserved 1;
+    string tenant_id = 20;
     LpgRecordKey key = 2;
     map<string, LpgTextPropertyPatch> properties = 3;
     optional string vectorset = 4;
@@ -159,28 +219,37 @@ message LpgTextPropertyUpdate {
     optional string vectorset = 3;
 }
 
+message LpgPropertyUpdate {
+    LpgRecordKey key = 1;
+    map<string, LpgProperty> set_values = 2;
+    repeated string unset_keys = 3;
+}
+
 message LpgOperation {
     oneof operation {
         LpgRecord upsert_record = 1;
         LpgRecordKey delete_record = 2;
         LpgNodeDeletion delete_node = 3;
         LpgTextPropertyUpdate patch_text_properties = 4;
+        LpgPropertyUpdate patch_properties = 5;
     }
 }
 
 message LpgOperationRequest {
-    string graph_id = 1;
+    reserved 1;
+    string tenant_id = 20;
     // Executed in order. A failure stops the batch; prior operations remain applied.
     repeated LpgOperation operations = 2;
 }
 
-// Trusted full upserts; callers guarantee that existing types do not change.
+// Full upserts; visible existing records retain their UUID and immutable types.
 // Every edge endpoint must be a node in this request or have endpoint_labels.
 // Referenced endpoints must already have been indexed; they are not rewritten.
 // Failures may leave a partially applied or uncertain batch.
 // Callers must coordinate writers; mutation serialization is local to one server.
 message BulkLoadRequest {
-    string graph_id = 1;
+    reserved 1;
+    string tenant_id = 20;
     reserved 2;
     // Nodes are applied before edges; results follow the original order.
     repeated LpgRecord records = 3;
@@ -219,16 +288,50 @@ message LpgPropertyFilter {
         // ISO 8601/RFC 3339 instants; timezone-naive values are interpreted as UTC.
         string datetime = 8;
         LpgDateRange date_range = 9;
+        // Any taxonomy path at or below this path; ordinary strings do not match.
+        string taxonomy_in = 10;
+        LpgPropertyComparison comparison = 11;
+    }
+}
+
+message LpgPropertyComparison {
+    enum Operator {
+        LPG_COMPARISON_OPERATOR_UNSPECIFIED = 0;
+        LPG_GREATER_THAN = 1;
+        LPG_GREATER_THAN_OR_EQUAL = 2;
+        LPG_LESS_THAN = 3;
+        LPG_LESS_THAN_OR_EQUAL = 4;
+    }
+    Operator operator = 1;
+    // Must be an integer, float, or datetime. Ordered comparisons are type-exact.
+    LpgProperty value = 2;
+}
+
+// Recursive record filter. Property filters, labels and endpoint fields can
+// be nested under AND/OR/NOT; the owning operation still restricts record kind.
+message LpgFilterExpression {
+    message List { repeated LpgFilterExpression operands = 1; }
+    message Negation { LpgFilterExpression operand = 1; }
+    oneof expr {
+        List and_expr = 1;
+        List or_expr = 2;
+        Negation not_expr = 3;
+        LpgPropertyFilter property = 4;
+        string label = 5;
+        string edge_type = 6;
+        string source = 7;
+        string target = 8;
     }
 }
 
 message FindRecordsRequest {
-    string graph_id = 1;
+    reserved 1;
+    string tenant_id = 20;
     LpgRecordKind kind = 2;
     repeated LpgPropertyFilter filters = 3;
     uint32 page_size = 4;
     // Opaque cursor from the preceding response, with the same query parameters.
-    // Not a snapshot; resource-ID ordering survives segment merges and replica routing.
+    // Not a snapshot. Ordering and continuation state are implementation details.
     string page_token = 5;
     optional string label = 6;
     // Edge-local endpoint filters. incident_node matches source OR target,
@@ -237,6 +340,8 @@ message FindRecordsRequest {
     optional string target = 8;
     optional string incident_node = 9;
     optional string edge_type = 10;
+    // ANDed with filters and the legacy label/endpoint fields above.
+    LpgFilterExpression expression = 11;
 }
 message FindRecordsResponse {
     repeated LpgRecord records = 1;
@@ -251,7 +356,8 @@ enum LpgDirection {
 }
 
 message ExpandRequest {
-    string graph_id = 1;
+    reserved 1;
+    string tenant_id = 20;
     // 1-1000 starting IDs; duplicates are treated as one starting node.
     // Missing starting nodes fail with NOT_FOUND.
     repeated string node_ids = 2;
@@ -267,6 +373,8 @@ message ExpandRequest {
     // Matching (starting node, edge, neighbor) bindings. Default 1000, maximum 10000.
     // Either limit being exceeded fails the entire call with RESOURCE_EXHAUSTED.
     uint32 max_results = 9;
+    LpgFilterExpression edge_expression = 10;
+    LpgFilterExpression neighbor_expression = 11;
 }
 
 message ExpandMatch {
@@ -293,7 +401,8 @@ enum LpgNodeFilterScope {
 }
 
 message ShortestPathRequest {
-    string graph_id = 1;
+    reserved 1;
+    string tenant_id = 20;
     string source = 2;
     string target = 3;
     LpgDirection direction = 4;
@@ -310,6 +419,8 @@ message ShortestPathRequest {
     // Cumulative matching adjacency candidate counts, including repeat examinations.
     // Default 10000, maximum 100000.
     uint32 max_examined_edges = 12;
+    LpgFilterExpression edge_expression = 13;
+    LpgFilterExpression node_expression = 14;
 }
 
 message ShortestPathResponse {
@@ -324,11 +435,15 @@ message ShortestPathResponse {
 }
 
 message SearchChunksRequest {
-    string graph_id = 1;
+    reserved 1;
+    string tenant_id = 20;
     optional string text = 2;
     repeated float vector = 3;
+    // Required: LPG_NODE or LPG_EDGE, in both search modes.
     optional LpgRecordKind kind = 4;
+    // Present: search one text property. Absent: search all text properties.
     optional string property = 5;
+    // Applied to owning records before either modality selects its candidates.
     repeated LpgPropertyFilter filters = 6;
     uint32 top_k = 7;
     string vectorset = 8;
@@ -338,6 +453,7 @@ message SearchChunksRequest {
     // Applied to each modality's candidates before reciprocal-rank fusion.
     float min_score_semantic = 11;
     float min_score_keyword = 12;
+    LpgFilterExpression expression = 13;
 }
 message LpgChunkHit {
     LpgRecord record = 1;

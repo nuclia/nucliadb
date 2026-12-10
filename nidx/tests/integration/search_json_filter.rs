@@ -60,6 +60,7 @@ fn resource_with_json_and_security(
         "t/product".to_string(),
         JsonFieldValue {
             value: json_value.to_string(),
+            ..Default::default()
         },
     );
 

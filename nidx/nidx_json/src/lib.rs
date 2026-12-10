@@ -19,6 +19,7 @@ mod schema;
 pub mod search;
 
 pub use tantivy::DateTime;
+pub use tantivy::schema::Facet;
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -156,7 +157,7 @@ impl JsonSearcher {
 
     #[instrument(name = "json::search", skip_all)]
     pub fn search(&self, request: &JsonSearchRequest) -> anyhow::Result<HashSet<Uuid>> {
-        let query = build_tantivy_query(&request.filter, self.reader.schema.json);
+        let query = build_tantivy_query(&request.filter, &self.reader.schema);
         self.reader.search(&*query)
     }
 
@@ -170,7 +171,7 @@ impl JsonSearcher {
             ids.iter()
                 .map(|id| Term::from_field_bytes(uuid_field, id.simple().to_string().as_bytes())),
         );
-        let filter = build_tantivy_query(&request.filter, self.reader.schema.json);
+        let filter = build_tantivy_query(&request.filter, &self.reader.schema);
         self.reader
             .search(&BooleanQuery::intersection(vec![Box::new(resources), filter]))
     }
@@ -182,7 +183,7 @@ impl JsonSearcher {
         after: Option<Uuid>,
         limit: usize,
     ) -> anyhow::Result<Vec<Uuid>> {
-        let query = build_tantivy_query(&request.filter, self.reader.schema.json);
+        let query = build_tantivy_query(&request.filter, &self.reader.schema);
         self.reader.search_page(&*query, after, limit)
     }
 
@@ -196,6 +197,64 @@ mod lpg_tests {
     use super::*;
     use crate::search::{JsonFilterExpression, JsonPathFilter, JsonPredicate};
     use tantivy::{Index, TantivyDocument, schema::OwnedValue};
+
+    #[test]
+    fn taxonomy_facets_combine_with_json_and_paginated_resource_filters() -> anyhow::Result<()> {
+        let schema = JsonSchema::new();
+        let index = Index::create_in_ram(schema.schema.clone());
+        let mut writer = index.writer(15_000_000)?;
+        for (number, path, dangerous) in [
+            (1, "/taxonomy/conservation/evaluated/indanger/vulnerable", true),
+            (2, "/taxonomy/conservation/evaluated/indanger", false),
+            (3, "/taxonomy/conservation/evaluated/indangerous", true),
+            (4, "/taxonomy/species/evaluated/indanger", true),
+            (5, "/taxonomy/conservation/evaluated/indanger/endangered", true),
+        ] {
+            let id = Uuid::from_u128(number);
+            let mut doc = TantivyDocument::default();
+            doc.add_bytes(schema.rid, id.simple().to_string().as_bytes());
+            for word in schema::encode_rid(id) {
+                doc.add_u64(schema.encoded_rid, word);
+            }
+            doc.add_field_value(
+                schema.json,
+                &OwnedValue::from(serde_json::json!({
+                    "a/lpg_record_v1": {"dangerous": dangerous}
+                })),
+            );
+            doc.add_facet(schema.facets, Facet::from(path));
+            writer.add_document(doc)?;
+        }
+        writer.commit()?;
+        let reader = index.reader()?;
+        let searcher = JsonSearcher {
+            reader: JsonReaderService { schema, index, reader },
+        };
+        let query = JsonSearchRequest {
+            filter: JsonFilterExpression::And(vec![
+                JsonFilterExpression::Facet(Facet::from("/taxonomy/conservation/evaluated/indanger")),
+                JsonFilterExpression::Path(JsonPathFilter {
+                    field_id: "a/lpg_record_v1".into(),
+                    json_path: "dangerous".into(),
+                    predicate: JsonPredicate::Boolean(true),
+                }),
+            ]),
+        };
+        assert_eq!(
+            searcher.search(&query)?,
+            HashSet::from([Uuid::from_u128(1), Uuid::from_u128(5)])
+        );
+        assert_eq!(searcher.search_page(&query, None, 1)?, vec![Uuid::from_u128(1)]);
+        assert_eq!(
+            searcher.search_page(&query, Some(Uuid::from_u128(1)), 1)?,
+            vec![Uuid::from_u128(5)]
+        );
+        assert_eq!(
+            searcher.search_resource_ids(&query, &[Uuid::from_u128(2), Uuid::from_u128(5)])?,
+            HashSet::from([Uuid::from_u128(5)])
+        );
+        Ok(())
+    }
 
     #[test]
     fn neighbor_filter_is_intersected_with_resource_ids() -> anyhow::Result<()> {

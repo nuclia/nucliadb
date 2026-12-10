@@ -118,7 +118,10 @@ impl ParagraphInvertedIndexes {
     }
 
     pub fn ids_for_deletion_key(&self, key: &FieldKey) -> impl Iterator<Item = ParagraphAddr> {
-        self.field_index.get_prefix(key.bytes()).into_iter().map(ParagraphAddr)
+        let mut ids = Vec::new();
+        self.field_index
+            .for_each_prefix(key.bytes(), |id| ids.push(ParagraphAddr(id)));
+        ids.into_iter()
     }
 
     pub fn filter(&self, formula: &Formula) -> Option<FilterBitSet> {
@@ -140,20 +143,28 @@ impl ParagraphInvertedIndexes {
     fn filter_clause(&self, clause: &Clause) -> BitSet {
         match clause {
             Clause::Atom(atom_clause) => {
-                let ids: &mut dyn Iterator<Item = u32> = match atom_clause {
-                    crate::formula::AtomClause::Label(label) => {
-                        &mut self.label_index.get_prefix(&labels_key(label)).into_iter()
-                    }
-                    crate::formula::AtomClause::KeyPrefixSet(field_ids) => &mut field_ids
-                        .iter()
-                        .filter_map(|id| FieldKey::from_field_id(id).map(|k| self.field_index.get(k.bytes())))
-                        .flatten()
-                        .flatten(),
-                };
                 let mut bitset = BitSet::from_bit_vec(BitVec::from_elem(self.records, false));
-                ids.for_each(|id| {
+                let mut insert = |id: u32| {
                     bitset.insert(id as usize);
-                });
+                };
+                match atom_clause {
+                    crate::formula::AtomClause::Label(label) => {
+                        self.label_index.for_each_prefix(&labels_key(label), &mut insert)
+                    }
+                    crate::formula::AtomClause::KeyPrefixSet(field_ids) => {
+                        let mut keys: Vec<_> = field_ids.iter().filter_map(|id| FieldKey::from_field_id(id)).collect();
+                        // Sorted lookups walk the FST with much better locality.
+                        keys.sort_unstable_by(|a, b| a.bytes().cmp(b.bytes()));
+                        for key in keys {
+                            // Resource-only keys span all fields; field keys remain exact.
+                            if key.bytes().len() == 16 {
+                                self.field_index.for_each_prefix(key.bytes(), &mut insert);
+                            } else if let Some(ids) = self.field_index.get(key.bytes()) {
+                                ids.into_iter().for_each(&mut insert);
+                            }
+                        }
+                    }
+                }
                 bitset
             }
             Clause::Compound(expression) => {

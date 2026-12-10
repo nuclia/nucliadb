@@ -339,19 +339,26 @@ message JsonFieldPathFilter {
     string field_id  = 1;  // NucliaDB field id, e.g. "t/title"
     string json_path = 2;  // Dot-separated path inside the JSON, e.g. "product.price"
 
+    // Absent means inclusive, preserving existing clients' range semantics.
     message IntegerRangePredicate {
         optional int64 lower = 1;
         optional int64 upper = 2;
+        optional bool lower_inclusive = 3;
+        optional bool upper_inclusive = 4;
     }
 
     message FloatRangePredicate {
         optional double lower = 1;
         optional double upper = 2;
+        optional bool lower_inclusive = 3;
+        optional bool upper_inclusive = 4;
     }
 
     message DateRangePredicate {
         optional google.protobuf.Timestamp lower = 1;
         optional google.protobuf.Timestamp upper = 2;
+        optional bool lower_inclusive = 3;
+        optional bool upper_inclusive = 4;
     }
 
     oneof predicate {
@@ -376,6 +383,8 @@ message JsonFilterExpression {
         List                  bool_or  = 2;
         JsonFilterExpression  bool_not = 3;
         JsonFieldPathFilter   path     = 4;
+        // Hierarchical facet indexed alongside the JSON resource document.
+        string                facet    = 5;
     }
 }
 

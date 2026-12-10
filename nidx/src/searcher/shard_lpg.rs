@@ -12,7 +12,7 @@ use nidx_json::{JsonSearcher, search::JsonSearchRequest};
 use nidx_protos::prost::*;
 use nidx_protos::{
     ExpandMatch, ExpandRequest, ExpandResponse, ExtractedTextsRequest, FindRecordsRequest, FindRecordsResponse,
-    GetRecordsRequest, GetRecordsResponse, LpgDirection, LpgRecord, LpgRecordKey, LpgRecordKind,
+    GetRecordsResponse, LpgDirection, LpgRecord, LpgRecordKey, LpgRecordKind, ShardGetRecordsRequest,
     extracted_texts_request,
 };
 use nidx_relation::{LpgRelation, RelationSearcher};
@@ -23,8 +23,8 @@ use uuid::Uuid;
 
 use crate::errors::{NidxError, NidxResult};
 use crate::lpg::{
-    FIELD, MAX_EXPAND_RESPONSE_BYTES, decode_record, expand_filter, find_filter, matches_properties,
-    records_from_texts, resource_id,
+    FIELD, MAX_EXPAND_RESPONSE_BYTES, decode_record, expand_filter, find_filter, matches_filter_expression,
+    matches_properties, records_from_texts, resource_id, validate_key,
 };
 
 use super::query_planner::prefilter::proto_to_json_filter;
@@ -84,10 +84,9 @@ fn page_token(request: &FindRecordsRequest, after: Uuid) -> Result<String, Statu
 
 pub(super) async fn find_records(
     index_cache: Arc<IndexCache>,
-    mut request: FindRecordsRequest,
+    shard: Uuid,
+    request: FindRecordsRequest,
 ) -> NidxResult<FindRecordsResponse> {
-    let shard = Uuid::parse_str(&request.graph_id)?;
-    request.graph_id = shard.to_string();
     let (filter, after) = validate_find(&request).map_err(NidxError::GrpcError)?;
     let indexes = index_cache.get_shard_indexes(&shard).await.ok_or(NidxError::NotFound)?;
     let json_index = indexes.json_index().ok_or(NidxError::NotFound)?;
@@ -109,7 +108,7 @@ pub(super) async fn find_records(
     let texts = shard_text::extracted_texts(
         index_cache,
         ExtractedTextsRequest {
-            shard_id: request.graph_id.clone(),
+            shard_id: shard.to_string(),
             field_ids: ids
                 .iter()
                 .map(|id| extracted_texts_request::FieldId {
@@ -123,10 +122,11 @@ pub(super) async fn find_records(
         },
     )
     .await?;
-    page_from_texts(&request, &ids, &texts, has_more)
+    page_from_texts(&shard.to_string(), &request, &ids, &texts, has_more)
 }
 
 fn page_from_texts(
+    shard_id: &str,
     request: &FindRecordsRequest,
     ids: &[Uuid],
     texts: &nidx_protos::ExtractedTextsResponse,
@@ -137,7 +137,7 @@ fn page_from_texts(
     // Leave room for the cursor under the normal 4 MiB transport limit.
     const MAX_PAGE_RECORD_BYTES: usize = 3 * 1024 * 1024;
     for id in ids {
-        let record = record_for_resource(&request.graph_id, request.kind, *id, texts).map_err(NidxError::GrpcError)?;
+        let record = record_for_resource(shard_id, request.kind, *id, texts).map_err(NidxError::GrpcError)?;
         let len = record.encoded_len();
         let entry_bytes = 1 + length_delimiter_len(len) + len;
         if response_bytes + entry_bytes > MAX_PAGE_RECORD_BYTES {
@@ -180,21 +180,26 @@ fn record_for_resource(
         .key
         .as_ref()
         .ok_or_else(|| Status::data_loss("record key missing"))?;
+    validate_key(key).map_err(|_| Status::data_loss("invalid record key"))?;
     if key.kind != kind || resource_id(graph, key).map_err(|_| Status::data_loss("invalid record key"))? != rid {
         return Err(Status::data_loss("LPG record identity mismatch"));
     }
     Ok(record)
 }
 
-pub(super) async fn expand(index_cache: Arc<IndexCache>, mut request: ExpandRequest) -> NidxResult<ExpandResponse> {
+pub(super) async fn expand(
+    index_cache: Arc<IndexCache>,
+    shard: Uuid,
+    request: ExpandRequest,
+) -> NidxResult<ExpandResponse> {
     expand_filter(&request).map_err(NidxError::GrpcError)?;
-    let shard = Uuid::parse_str(&request.graph_id)?;
-    request.graph_id = shard.to_string();
+    let shard_id = shard.to_string();
     let starts: HashSet<_> = request.node_ids.iter().cloned().collect();
-    let mut nodes = get_records(
+    let mut node_resources = HashMap::new();
+    let mut nodes = resolve_records(
         Arc::clone(&index_cache),
-        GetRecordsRequest {
-            graph_id: request.graph_id.clone(),
+        ShardGetRecordsRequest {
+            shard_id: shard_id.clone(),
             keys: starts
                 .iter()
                 .map(|id| LpgRecordKey {
@@ -205,9 +210,12 @@ pub(super) async fn expand(index_cache: Arc<IndexCache>, mut request: ExpandRequ
         },
     )
     .await?
-    .records
     .into_iter()
-    .map(|node| (node.key.as_ref().unwrap().id.clone(), node))
+    .map(|(rid, node)| {
+        let id = node.key.as_ref().unwrap().id.clone();
+        node_resources.insert(id.clone(), rid);
+        (id, node)
+    })
     .collect::<HashMap<_, _>>();
     if nodes.len() != starts.len() {
         return Err(NidxError::GrpcError(Status::not_found(
@@ -220,17 +228,20 @@ pub(super) async fn expand(index_cache: Arc<IndexCache>, mut request: ExpandRequ
     } else {
         request.candidate_limit
     } as usize;
-    let json_index =
-        if !request.edge_filters.is_empty() || !request.neighbor_filters.is_empty() || request.neighbor_label.is_some()
-        {
-            Some(
-                index_cache
-                    .get(&indexes.json_index().ok_or(NidxError::NotFound)?)
-                    .await?,
-            )
-        } else {
-            None
-        };
+    let json_index = if !request.edge_filters.is_empty()
+        || request.edge_expression.is_some()
+        || !request.neighbor_filters.is_empty()
+        || request.neighbor_label.is_some()
+        || request.neighbor_expression.is_some()
+    {
+        Some(
+            index_cache
+                .get(&indexes.json_index().ok_or(NidxError::NotFound)?)
+                .await?,
+        )
+    } else {
+        None
+    };
     let relation_index = index_cache
         .get(&indexes.relation_index().ok_or(NidxError::NotFound)?)
         .await?;
@@ -250,7 +261,7 @@ pub(super) async fn expand(index_cache: Arc<IndexCache>, mut request: ExpandRequ
         let texts = shard_text::extracted_texts(
             Arc::clone(&index_cache),
             ExtractedTextsRequest {
-                shard_id: request.graph_id.clone(),
+                shard_id: shard_id.clone(),
                 field_ids: chunk
                     .iter()
                     .map(|edge| extracted_texts_request::FieldId {
@@ -265,13 +276,8 @@ pub(super) async fn expand(index_cache: Arc<IndexCache>, mut request: ExpandRequ
         )
         .await?;
         for relation in chunk {
-            let edge = record_for_resource(
-                &request.graph_id,
-                LpgRecordKind::LpgEdge as i32,
-                relation.resource_id,
-                &texts,
-            )
-            .map_err(NidxError::GrpcError)?;
+            let edge = record_for_resource(&shard_id, LpgRecordKind::LpgEdge as i32, relation.resource_id, &texts)
+                .map_err(NidxError::GrpcError)?;
             if edge.source.as_ref() != Some(&relation.source)
                 || edge.target.as_ref() != Some(&relation.target)
                 || edge.edge_type.as_ref() != Some(&relation.edge_type)
@@ -295,38 +301,37 @@ pub(super) async fn expand(index_cache: Arc<IndexCache>, mut request: ExpandRequ
         })
         .collect();
     for chunk in keys.chunks(128) {
-        let records = get_records(
+        let records = resolve_records(
             Arc::clone(&index_cache),
-            GetRecordsRequest {
-                graph_id: request.graph_id.clone(),
+            ShardGetRecordsRequest {
+                shard_id: shard_id.clone(),
                 keys: chunk.to_vec(),
             },
         )
-        .await?
-        .records;
+        .await?;
         if records.len() != chunk.len() {
             return Err(NidxError::GrpcError(Status::unavailable(
                 "expansion neighbor disappeared",
             )));
         }
-        for node in records {
-            nodes.insert(node.key.as_ref().unwrap().id.clone(), node);
+        for (rid, node) in records {
+            let id = node.key.as_ref().unwrap().id.clone();
+            node_resources.insert(id.clone(), rid);
+            nodes.insert(id, node);
         }
     }
-    let allowed_neighbors = if !request.neighbor_filters.is_empty() || request.neighbor_label.is_some() {
-        let ids = nodes
-            .values()
-            .map(|node| {
-                resource_id(&request.graph_id, node.key.as_ref().unwrap()).map(|id| Uuid::parse_str(&id).unwrap())
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(NidxError::GrpcError)?;
+    let allowed_neighbors = if !request.neighbor_filters.is_empty()
+        || request.neighbor_label.is_some()
+        || request.neighbor_expression.is_some()
+    {
+        let ids = node_resources.values().copied().collect::<Vec<_>>();
         let filter = JsonSearchRequest {
             filter: proto_to_json_filter(
                 &find_filter(&FindRecordsRequest {
                     kind: LpgRecordKind::LpgNode as i32,
                     filters: request.neighbor_filters.clone(),
                     label: request.neighbor_label.clone(),
+                    expression: request.neighbor_expression.clone(),
                     ..Default::default()
                 })
                 .map_err(NidxError::GrpcError)?,
@@ -334,14 +339,19 @@ pub(super) async fn expand(index_cache: Arc<IndexCache>, mut request: ExpandRequ
         };
         let index = Arc::clone(json_index.as_ref().unwrap());
         let span = Span::current();
-        Some(
-            tokio::task::spawn_blocking(move || {
-                span.in_scope(|| {
-                    let searcher: &JsonSearcher = index.as_ref().into();
-                    searcher.search_resource_ids(&filter, &ids)
-                })
+        let allowed = tokio::task::spawn_blocking(move || {
+            span.in_scope(|| {
+                let searcher: &JsonSearcher = index.as_ref().into();
+                searcher.search_resource_ids(&filter, &ids)
             })
-            .await??,
+        })
+        .await??;
+        Some(
+            node_resources
+                .into_iter()
+                .filter(|(_, rid)| allowed.contains(rid))
+                .map(|(id, _)| id)
+                .collect(),
         )
     } else {
         None
@@ -356,7 +366,7 @@ fn relation_candidates(
     limit: usize,
 ) -> NidxResult<Vec<LpgRelation>> {
     let filter = expand_filter(request).map_err(NidxError::GrpcError)?;
-    let edge_ids = if request.edge_filters.is_empty() {
+    let edge_ids = if request.edge_filters.is_empty() && request.edge_expression.is_none() {
         None
     } else {
         let json = json.ok_or_else(|| NidxError::GrpcError(Status::internal("JSON searcher required")))?;
@@ -399,7 +409,7 @@ fn expansion_response(
     request: &ExpandRequest,
     edges: &[LpgRecord],
     nodes: &HashMap<String, LpgRecord>,
-    allowed_neighbors: Option<&HashSet<Uuid>>,
+    allowed_neighbors: Option<&HashSet<String>>,
 ) -> Result<ExpandResponse, Status> {
     let starts: HashSet<_> = request.node_ids.iter().collect();
     let direction = LpgDirection::try_from(request.direction)
@@ -433,6 +443,15 @@ fn expansion_response(
         if !outgoing && !incoming {
             return Err(Status::data_loss("expansion returned an unrelated edge"));
         }
+        let edge_expression_matches = request
+            .edge_expression
+            .as_ref()
+            .map(|expression| matches_filter_expression(edge, expression))
+            .transpose()?
+            .unwrap_or(true);
+        if !matches_properties(edge, &request.edge_filters)? || !edge_expression_matches {
+            return Err(Status::unavailable("expansion edge changed during search"));
+        }
         for (node_id, neighbor_id) in [
             outgoing.then_some((source, target)),
             (incoming && !(outgoing && source == target)).then_some((target, source)),
@@ -443,17 +462,21 @@ fn expansion_response(
             let neighbor = nodes
                 .get(neighbor_id)
                 .ok_or_else(|| Status::unavailable("expansion neighbor disappeared"))?;
-            if let Some(allowed) = allowed_neighbors {
-                let rid = resource_id(&request.graph_id, neighbor.key.as_ref().unwrap())?;
-                if !allowed.contains(&Uuid::parse_str(&rid).unwrap()) {
-                    continue;
-                }
+            if allowed_neighbors.is_some_and(|allowed| !allowed.contains(neighbor_id)) {
+                continue;
             }
+            let neighbor_expression_matches = request
+                .neighbor_expression
+                .as_ref()
+                .map(|expression| matches_filter_expression(neighbor, expression))
+                .transpose()?
+                .unwrap_or(true);
             if request
                 .neighbor_label
                 .as_ref()
                 .is_some_and(|label| !neighbor.labels.contains(label))
                 || !matches_properties(neighbor, &request.neighbor_filters)?
+                || !neighbor_expression_matches
             {
                 continue;
             }
@@ -494,7 +517,7 @@ mod tests {
 
     fn request() -> FindRecordsRequest {
         FindRecordsRequest {
-            graph_id: Uuid::new_v4().to_string(),
+            tenant_id: Uuid::new_v4().to_string(),
             kind: LpgRecordKind::LpgNode as i32,
             page_size: 2,
             ..Default::default()
@@ -503,7 +526,7 @@ mod tests {
 
     fn expansion_fixture() -> (ExpandRequest, Vec<LpgRecord>, HashMap<String, LpgRecord>) {
         let request = ExpandRequest {
-            graph_id: Uuid::new_v4().to_string(),
+            tenant_id: Uuid::new_v4().to_string(),
             node_ids: vec!["p".into(), "p".into(), "w".into()],
             direction: LpgDirection::LpgBoth as i32,
             ..Default::default()
@@ -590,8 +613,7 @@ mod tests {
     fn expansion_filters_neighbors_without_changing_candidate_count() {
         let (mut req, edges, nodes) = expansion_fixture();
         req.neighbor_label = Some("Warehouse".into());
-        let rid = resource_id(&req.graph_id, nodes["w"].key.as_ref().unwrap()).unwrap();
-        let allowed = HashSet::from([Uuid::parse_str(&rid).unwrap()]);
+        let allowed = HashSet::from(["w".to_string()]);
         let response = expansion_response(&req, &edges, &nodes, Some(&allowed)).unwrap();
         assert_eq!(
             (response.examined_edges, response.matches.len(), response.edges.len()),
@@ -643,7 +665,7 @@ mod tests {
         req.label = Some("different".into());
         assert_eq!(validate_find(&req).err().unwrap().code(), tonic::Code::InvalidArgument);
         req.label = None;
-        req.graph_id = Uuid::new_v4().to_string();
+        req.tenant_id = Uuid::new_v4().to_string();
         assert!(validate_find(&req).is_err());
         req.page_token = STANDARD.encode(
             serde_json::to_vec(&FindCursor {
@@ -670,7 +692,7 @@ mod tests {
                 kind: req.kind,
                 id: id.into(),
             };
-            let rid = resource_id(&req.graph_id, &key).unwrap();
+            let rid = resource_id(&req.tenant_id, &key).unwrap();
             ids.push(Uuid::parse_str(&rid).unwrap());
             let record = LpgRecord {
                 key: Some(key),
@@ -689,7 +711,7 @@ mod tests {
                 .fields
                 .insert(format!("{rid}/{FIELD}"), STANDARD.encode(record.encode_to_vec()));
         }
-        let page = page_from_texts(&req, &ids, &texts, false).unwrap();
+        let page = page_from_texts(&req.tenant_id, &req, &ids, &texts, false).unwrap();
         assert_eq!(page.records.len(), 1);
         assert!(page.encoded_len() < 4 * 1024 * 1024);
         let continued = FindRecordsRequest {
@@ -697,11 +719,13 @@ mod tests {
             ..req.clone()
         };
         assert_eq!(validate_find(&continued).unwrap().1, Some(ids[0]));
-        let tail = page_from_texts(&req, &ids[1..], &texts, false).unwrap();
+        let tail = page_from_texts(&req.tenant_id, &req, &ids[1..], &texts, false).unwrap();
         assert_eq!(tail.records[0].key.as_ref().unwrap().id, "b");
         assert!(tail.next_page_token.is_empty());
         texts.fields.clear();
-        let status: Status = page_from_texts(&req, &ids, &texts, false).unwrap_err().into();
+        let status: Status = page_from_texts(&req.tenant_id, &req, &ids, &texts, false)
+            .unwrap_err()
+            .into();
         assert_eq!(status.code(), tonic::Code::Unavailable);
     }
 
@@ -712,7 +736,7 @@ mod tests {
             kind: req.kind,
             id: "node".into(),
         };
-        let rid = resource_id(&req.graph_id, &key).unwrap();
+        let rid = resource_id(&req.tenant_id, &key).unwrap();
         let ids = [Uuid::parse_str(&rid).unwrap()];
         let record = LpgRecord {
             key: Some(key),
@@ -734,7 +758,7 @@ mod tests {
                 STANDARD.encode(
                     LpgRecord {
                         key: Some(LpgRecordKey {
-                            kind: req.kind,
+                            kind: LpgRecordKind::LpgEdge as i32,
                             id: "wrong".into(),
                         }),
                         ..Default::default()
@@ -748,7 +772,9 @@ mod tests {
                 fields: [(format!("{rid}/{FIELD}"), value)].into(),
                 ..Default::default()
             };
-            let status: Status = page_from_texts(&req, &ids, &texts, false).unwrap_err().into();
+            let status: Status = page_from_texts(&req.tenant_id, &req, &ids, &texts, false)
+                .unwrap_err()
+                .into();
             assert_eq!(status.code(), expected);
         }
     }
@@ -756,25 +782,38 @@ mod tests {
 
 pub(super) async fn get_records(
     index_cache: Arc<IndexCache>,
-    request: GetRecordsRequest,
+    request: ShardGetRecordsRequest,
 ) -> NidxResult<GetRecordsResponse> {
-    let shard = Uuid::parse_str(&request.graph_id)?;
+    Ok(GetRecordsResponse {
+        records: resolve_records(index_cache, request)
+            .await?
+            .into_iter()
+            .map(|(_, record)| record)
+            .collect(),
+    })
+}
+
+pub(super) async fn resolve_records(
+    index_cache: Arc<IndexCache>,
+    request: ShardGetRecordsRequest,
+) -> NidxResult<Vec<(Uuid, LpgRecord)>> {
+    let shard = Uuid::parse_str(&request.shard_id)?;
+    index_cache.get_shard_indexes(&shard).await.ok_or(NidxError::NotFound)?;
+    if request.keys.is_empty() {
+        return Ok(vec![]);
+    }
     let graph = shard.to_string();
-    let ids = request
+    let resource_ids = request
         .keys
         .iter()
         .map(|key| resource_id(&graph, key))
         .collect::<Result<Vec<_>, _>>()
         .map_err(NidxError::GrpcError)?;
-    // Empty reads still verify that this searcher serves the shard.
-    if index_cache.get_shard_indexes(&shard).await.is_none() {
-        return Err(NidxError::NotFound);
-    }
     let texts = shard_text::extracted_texts(
         index_cache,
         ExtractedTextsRequest {
             shard_id: graph,
-            field_ids: ids
+            field_ids: resource_ids
                 .iter()
                 .map(|rid| extracted_texts_request::FieldId {
                     rid: rid.clone(),
@@ -787,5 +826,18 @@ pub(super) async fn get_records(
         },
     )
     .await?;
-    records_from_texts(&ids, &request.keys, &texts).map_err(NidxError::GrpcError)
+    let records = records_from_texts(&resource_ids, &request.keys, &texts)
+        .map_err(NidxError::GrpcError)?
+        .records;
+    let ids = resource_ids
+        .iter()
+        .filter(|rid| {
+            texts
+                .fields
+                .get(&format!("{rid}/{FIELD}"))
+                .is_some_and(|value| !value.is_empty())
+        })
+        .map(|rid| Uuid::parse_str(rid))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ids.into_iter().zip(records).collect())
 }

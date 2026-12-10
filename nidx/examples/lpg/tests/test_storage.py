@@ -22,21 +22,25 @@ import subprocess
 import sys
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import Mock
 from uuid import uuid4
 
 import grpc
 import pytest
-from nidx_protos import nidx_pb2
+from nidx_protos import nidx_pb2, nodewriter_pb2
 
 from nidx.examples.lpg.storage import (
+    BatchOperationError,
     Direction,
-    Graph,
+    LPGraph,
     NidxClient,
     PropertyFilter,
     PropertyValue,
     Record,
+    Taxonomy,
     _from_lpg_property,
+    _to_filter_expression,
     _to_lpg_property,
 )
 
@@ -54,9 +58,278 @@ def ids(records: list[Record]) -> list[str]:
     return [record.id for record in records]
 
 
+def test_graph_listing_created_configurations_and_pagination(nidx: NidxClient) -> None:
+    tenants = [str(uuid4()), str(uuid4())]
+    try:
+        for tenant, dimension in zip(tenants, (3, 8), strict=True):
+            LPGraph.create(nidx, tenant, vector_dimension=dimension)
+        discovered: dict[str, nidx_pb2.GraphInfo] = {}
+        token = ""
+        seen_tokens = set()
+        ordered = []
+        while True:
+            page = nidx.list_graphs(page_size=1, page_token=token)
+            assert len(page.graphs) <= 1
+            for info in page.graphs:
+                discovered[info.tenant_id] = info
+                ordered.append(info.tenant_id)
+            token = page.next_page_token
+            if not token:
+                break
+            assert token not in seen_tokens
+            seen_tokens.add(token)
+        assert ordered == sorted(ordered)
+        for tenant, dimension in zip(tenants, (3, 8), strict=True):
+            assert discovered[tenant].vectorsets_configs["lpg-property-v1"].vector_dimension == dimension
+            assert LPGraph(nidx, tenant, vector_dimension=dimension).tenant == tenant
+        for request in [
+            nidx_pb2.ListGraphsRequest(page_size=1001),
+            nidx_pb2.ListGraphsRequest(page_token="invalid"),
+        ]:
+            with pytest.raises(grpc.RpcError) as error:
+                nidx.lpg_client.ListGraphs(request)
+            assert error.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+        nidx.lpg_client.DeleteGraph(nidx_pb2.GraphRequest(tenant_id=tenants[0]))
+        assert tenants[0] not in {info.tenant_id for info in nidx.list_graphs().graphs}
+    finally:
+        for tenant in tenants:
+            nidx.lpg_client.DeleteGraph(nidx_pb2.GraphRequest(tenant_id=tenant))
+
+
+@pytest.mark.parametrize(
+    "paths",
+    [
+        "/animal/mammal/lion",
+        ["/animal/mammal/lion", "/evaluated/indanger/vulnerable"],
+        ["/animal", "/animal"],
+        [],
+        "/",
+        "/animals/big cats",
+    ],
+)
+def test_taxonomy_property_roundtrip(paths: str | list[str]) -> None:
+    value = Taxonomy(paths)
+    assert _from_lpg_property(_to_lpg_property(value)) == value
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "",
+        "animal/mammal",
+        "//animal",
+        "/animal/",
+        "/animal//mammal",
+        "/animal\\mammal",
+        "/animal\0mammal",
+        "/animal\nmammal",
+    ],
+)
+def test_invalid_taxonomy_paths(path: str) -> None:
+    with pytest.raises(ValueError, match="Taxonomy paths"):
+        Taxonomy(path)
+    with pytest.raises(ValueError, match="Taxonomy paths"):
+        PropertyFilter("specie", "in", value=path).to_proto()
+
+
+def test_json_filter_expression_encoding_and_validation() -> None:
+    expression = _to_filter_expression(
+        {
+            "and": [
+                {"label": "Product"},
+                {
+                    "or": [
+                        {"property": "dangerous", "eq": True},
+                        {"not": {"property": "price", "gt": 10}},
+                    ]
+                },
+                {"property": "taxonomy", "under": "/foo/bar"},
+            ]
+        }
+    )
+    assert expression.WhichOneof("expr") == "and_expr"
+    assert expression.and_expr.operands[0].label == "Product"
+    alternatives = expression.and_expr.operands[1].or_expr.operands
+    assert alternatives[0].property.boolean is True
+    expected_gt = nidx_pb2.LpgPropertyComparison.DESCRIPTOR.enum_types_by_name[
+        "Operator"
+    ].values_by_name["LPG_GREATER_THAN"].number
+    assert alternatives[1].not_expr.operand.property.comparison.operator == expected_gt
+    assert expression.and_expr.operands[2].property.taxonomy_in == "/foo/bar"
+
+    for invalid in (
+        {"and": []},
+        {"property": "price", "gt": True},
+        {"property": "price", "eq": 1, "lt": 2},
+        {"property": "taxonomy", "under": "/foo/"},
+    ):
+        with pytest.raises(ValueError):
+            _to_filter_expression(invalid)
+
+
+def test_batch_operation_error_retains_all_results() -> None:
+    response = nidx_pb2.LpgOperationResponse(
+        results=[
+            nidx_pb2.LpgOperationResult(status=nidx_pb2.LPG_OPERATION_STATUS_APPLIED),
+            nidx_pb2.LpgOperationResult(
+                status=nidx_pb2.LPG_OPERATION_STATUS_FAILED,
+                error_code="INVALID_ARGUMENT",
+                error_message="invalid record",
+            ),
+            nidx_pb2.LpgOperationResult(status=nidx_pb2.LPG_OPERATION_STATUS_SKIPPED),
+        ]
+    )
+    with pytest.raises(BatchOperationError, match="operation 1") as caught:
+        LPGraph._check_batch_results(response, 3)
+    assert caught.value.results == list(response.results)
+
+
+def test_taxonomy_filters_across_graph_reads_and_replacement(nidx: NidxClient) -> None:
+    graph = LPGraph.create(nidx, str(uuid4()))
+    graph.upsert_node("zoo", ["Zoo"], {})
+    cases: list[tuple[str, PropertyValue, bool]] = [
+        ("lion", Taxonomy(["/evaluated/indanger/vulnerable", "/other/rare"]), True),
+        ("cub", Taxonomy("/evaluated/indanger"), True),
+        ("isolated", Taxonomy("/evaluated/indanger/endangered"), True),
+        ("prefix-decoy", Taxonomy("/evaluated/indangerous"), True),
+        ("case-decoy", Taxonomy("/Evaluated/indanger"), True),
+        ("string-decoy", "/evaluated/indanger/vulnerable", True),
+        ("list-decoy", ["/evaluated/indanger/vulnerable"], True),
+        ("safe", Taxonomy("/evaluated/indanger/vulnerable"), False),
+        ("empty", Taxonomy([]), True),
+    ]
+    for id, taxonomy, dangerous in cases:
+        graph.upsert_node(
+            id,
+            ["Animal"],
+            {"conservacio": taxonomy, "dangerous": dangerous},
+            text_chunks={"description": ["animal conservation"]},
+            embeddings={"description": [[1.0, 0.0, 0.0]]},
+        )
+    graph.upsert_node(
+        "namespace-decoy",
+        ["Animal"],
+        {"specie": Taxonomy("/evaluated/indanger/vulnerable"), "dangerous": True},
+        text_chunks={"description": ["animal conservation"]},
+        embeddings={"description": [[1.0, 0.0, 0.0]]},
+    )
+    filters = [
+        PropertyFilter("conservacio", "in", value="/evaluated/indanger"),
+        PropertyFilter("dangerous", "eq", value=True),
+    ]
+    assert ids(graph.find("node", *filters)) == ["cub", "isolated", "lion"]
+    assert graph.find("node", PropertyFilter("conservacio", "in", value="/unknown")) == []
+    assert graph.find("node", *filters, PropertyFilter("dangerous", "eq", value="True")) == []
+    assert ids(graph.find("node", PropertyFilter("conservacio", "in", value="/other"))) == ["lion"]
+    assert "empty" not in ids(graph.find("node", PropertyFilter("conservacio", "in", value="/")))
+    reopened = LPGraph(nidx, graph.tenant)
+    lion = reopened.get("node", "lion")
+    assert lion is not None
+    assert lion.properties["conservacio"] == Taxonomy(["/evaluated/indanger/vulnerable", "/other/rare"])
+    page = graph.find_page("node", *filters, page_size=1)
+    assert page.next_page_token
+    with pytest.raises(grpc.RpcError) as error:
+        graph.find_page(
+            "node",
+            PropertyFilter("conservacio", "in", value="/other"),
+            page_size=1,
+            page_token=page.next_page_token,
+        )
+    assert error.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+    paged = ids(page.records)
+    while page.next_page_token:
+        page = graph.find_page("node", *filters, page_size=1, page_token=page.next_page_token)
+        paged.extend(ids(page.records))
+    assert sorted(paged) == ["cub", "isolated", "lion"]
+    queries: list[tuple[str | None, list[float] | None]] = [
+        ("animal conservation", None),
+        (None, [1.0, 0.0, 0.0]),
+        ("animal conservation", [1.0, 0.0, 0.0]),
+    ]
+    for text, vector in queries:
+        for hits in [
+            graph.search(kind="node", filters=filters, top_k=1, text=text, vector=vector),
+            graph.search_property(
+                kind="node",
+                text_property="description",
+                filters=filters,
+                top_k=1,
+                text=text,
+                vector=vector,
+            ),
+        ]:
+            assert len(hits) == 1
+            assert hits[0].record.id in {"cub", "isolated", "lion"}
+    for id in ["lion", "safe", "namespace-decoy"]:
+        graph.upsert_edge(f"zoo-{id}", "zoo", "CONTAINS", id, {})
+    graph.upsert_edge("lion-cub", "lion", "PARENT_OF", "cub", {})
+    expansion = graph.expand(["zoo"], direction="outgoing", neighbor_filters=filters)
+    assert [match.neighbor.id for match in expansion.matches] == ["lion"]
+    assert expansion.examined_edges == 3
+    with pytest.raises(grpc.RpcError) as error:
+        graph.expand(["zoo"], direction="outgoing", neighbor_filters=filters, candidate_limit=1)
+    assert error.value.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
+    assert graph.shortest_path("zoo", "cub", direction="outgoing", node_filters=filters) is None
+    path = graph.shortest_path(
+        "zoo", "cub", direction="outgoing", node_filters=filters, node_filter_scope="intermediate"
+    )
+    assert path is not None and ids(path.nodes) == ["zoo", "lion", "cub"]
+    assert graph.shortest_path("lion", "lion", direction="both", node_filters=filters) is not None
+    graph.update_text_properties("node", "lion", text_chunks={"description": ["updated conservation"]})
+    assert ids(graph.find("node", *filters)) == ["cub", "isolated", "lion"]
+    graph.upsert_node(
+        "lion", ["Animal"], {"conservacio": Taxonomy("/evaluated/safe"), "dangerous": True}
+    )
+    LPGraph._wait(lambda: ids(graph.find("node", *filters)) == ["cub", "isolated"], "taxonomy replacement")
+    assert ids(graph.find("node", *filters)) == ["cub", "isolated"]
+    assert ids(graph.find("node", PropertyFilter("conservacio", "in", value="/evaluated/safe"))) == [
+        "lion"
+    ]
+    graph.upsert_node("lion", ["Animal"], {"conservacio": "/evaluated/safe"})
+    LPGraph._wait(
+        lambda: not graph.find("node", PropertyFilter("conservacio", "in", value="/evaluated/safe")),
+        "taxonomy removal",
+    )
+    assert graph.find("node", PropertyFilter("conservacio", "in", value="/evaluated/safe")) == []
+
+
+def test_taxonomy_bulk_projection_and_server_validation(nidx: NidxClient) -> None:
+    graph = LPGraph.create(nidx, str(uuid4()))
+    record = nidx_pb2.LpgRecord(
+        key=nidx_pb2.LpgRecordKey(kind=nidx_pb2.LPG_NODE, id="lion"),
+        labels=["Animal"],
+        properties={
+            "conservacio": nidx_pb2.LpgProperty(
+                taxonomy=nidx_pb2.LpgTaxonomy(paths=["/evaluated/indanger/vulnerable"])
+            )
+        },
+    )
+    graph.lpg.BulkLoad(nidx_pb2.BulkLoadRequest(tenant_id=graph.tenant, records=[record]), timeout=30)
+    predicate = PropertyFilter("conservacio", "in", value="/evaluated/indanger")
+    LPGraph._wait(lambda: bool(graph.find("node", predicate)), "bulk taxonomy projection")
+    assert ids(graph.find("node", predicate)) == ["lion"]
+    record.properties["conservacio"].taxonomy.paths[:] = ["/invalid/"]
+    with pytest.raises(grpc.RpcError) as error:
+        graph.lpg.BulkLoad(
+            nidx_pb2.BulkLoadRequest(tenant_id=graph.tenant, records=[record]), timeout=30
+        )
+    assert error.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+    with pytest.raises(grpc.RpcError) as error:
+        graph.lpg.FindRecords(
+            nidx_pb2.FindRecordsRequest(
+                tenant_id=graph.tenant,
+                kind=nidx_pb2.LPG_NODE,
+                page_size=1,
+                filters=[nidx_pb2.LpgPropertyFilter(property="conservacio", taxonomy_in="/invalid/")],
+            ),
+            timeout=30,
+        )
+    assert error.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+
+
 @pytest.fixture
-def connected_graph(nidx: NidxClient) -> Graph:
-    graph = Graph.create(nidx, str(uuid4()))
+def connected_graph(nidx: NidxClient) -> LPGraph:
+    graph = LPGraph.create(nidx, str(uuid4()))
     for id, label, active, age, country in [
         ("A", "Person", True, 30, "ES"),
         ("B", "Person", False, 40, "ES"),
@@ -83,7 +356,7 @@ def connected_graph(nidx: NidxClient) -> Graph:
     return graph
 
 
-def test_expand_records_filters_and_limits(connected_graph: Graph) -> None:
+def test_expand_records_filters_and_limits(connected_graph: LPGraph) -> None:
     graph = connected_graph
     result = graph.expand(
         ["A", "B", "A"],
@@ -149,7 +422,51 @@ def test_expand_records_filters_and_limits(connected_graph: Graph) -> None:
         graph.expand("A", direction="outgoing")
 
 
-def test_shortest_path_records_filters_and_limits(connected_graph: Graph) -> None:
+def test_lpgraph_read_helpers(connected_graph: LPGraph) -> None:
+    graph = connected_graph
+    assert graph.get_node("A") == graph.get("node", "A")
+    assert graph.get_edge("ab1") == graph.get("edge", "ab1")
+    assert [record.id if record else None for record in graph.get_many("node", ["B", "missing", "A"])] == [
+        "B",
+        None,
+        "A",
+    ]
+    assert ids(graph.find_nodes(label="Person")) == ["A", "B", "C", "isolated"]
+    assert sorted(ids(list(graph.iter_nodes(label="Person", page_size=2)))) == [
+        "A",
+        "B",
+        "C",
+        "isolated",
+    ]
+    assert ids(graph.find_edges(source="A", target="B", edge_type="KNOWS")) == ["ab1", "ab2"]
+    assert sorted(ids(list(graph.iter_edges(incident_node="A", page_size=2)))) == [
+        "ab1",
+        "ab2",
+        "ax",
+        "loop",
+    ]
+
+
+def test_lpgraph_batch_write_helpers(nidx: NidxClient) -> None:
+    graph = LPGraph.create(nidx, str(uuid4()))
+    record = Record(graph.tenant, "node", "batch-node", {}, labels=["Batch"])
+    results = graph.bulk_load([record])
+    assert len(results) == 1
+    LPGraph._wait(lambda: graph.get_node(record.id) == record, "bulk-loaded record")
+
+    graph.write_batch(
+        [
+            nidx_pb2.LpgOperation(
+                delete_record=nidx_pb2.LpgRecordKey(kind=nidx_pb2.LPG_NODE, id=record.id)
+            )
+        ]
+    )
+    LPGraph._wait(lambda: graph.get_node(record.id) is None, "batch-deleted record")
+    with pytest.raises(ValueError, match="between 1 and 1000"):
+        graph.bulk_load([])
+
+
+def test_shortest_path_records_filters_and_limits(connected_graph: LPGraph) -> None:
     graph = connected_graph
     path = graph.shortest_path(
         "A",
@@ -207,6 +524,107 @@ def test_shortest_path_records_filters_and_limits(connected_graph: Graph) -> Non
         "A", "A", direction="outgoing", node_label="Company", node_filter_scope="intermediate"
     )
     assert zero is not None and ids(zero.nodes) == ["A"] and not zero.edges
+
+
+def test_filter_expressions_and_property_updates(connected_graph: LPGraph) -> None:
+    graph = connected_graph
+    where = {
+        "and": [
+            {"label": "Person"},
+            {
+                "or": [
+                    {"property": "age", "gt": 39},
+                    {"not": {"property": "country", "eq": "ES"}},
+                ]
+            },
+        ]
+    }
+    assert ids(graph.find_nodes(where=where)) == ["B", "C"]
+    assert ids(graph.find_nodes(where={"property": "age", "gte": 40})) == ["B"]
+    assert ids(graph.find_nodes(where={"property": "age", "gt": 40})) == []
+    assert ids(
+        graph.find_edges(
+            where={
+                "and": [
+                    {"edge_type": "KNOWS"},
+                    {"source": "A"},
+                    {"target": "B"},
+                    {"property": "trusted", "eq": True},
+                ]
+            }
+        )
+    ) == ["ab1"]
+
+    expanded = graph.expand(
+        ["A"],
+        direction="outgoing",
+        edge_where={
+            "and": [
+                {"edge_type": "KNOWS"},
+                {"property": "trusted", "eq": True},
+            ]
+        },
+        neighbor_where={
+            "and": [
+                {"label": "Person"},
+                {"property": "age", "gte": 35},
+            ]
+        },
+    )
+    assert [(match.edge.id, match.neighbor.id) for match in expanded.matches] == [("ab1", "B")]
+
+    path = graph.shortest_path(
+        "A",
+        "C",
+        direction="outgoing",
+        edge_where={
+            "and": [
+                {"edge_type": "KNOWS"},
+                {"property": "trusted", "eq": True},
+            ]
+        },
+        node_where={
+            "and": [
+                {"label": "Person"},
+                {"property": "age", "gte": 30},
+            ]
+        },
+        max_hops=2,
+    )
+    assert path is not None and ids(path.nodes) == ["A", "B", "C"]
+
+    searchable = graph.upsert_node(
+        "search-enabled",
+        ["Person"],
+        {"age": 50},
+        text_chunks={"description": ["rare red marker"]},
+    )
+    graph.upsert_node(
+        "search-disabled",
+        ["Person"],
+        {"age": 10},
+        text_chunks={"description": ["rare red marker"]},
+    )
+    hits = graph.search_property(
+        kind="node",
+        text_property="description",
+        text="rare",
+        where={"and": [{"label": "Person"}, {"property": "age", "gte": 20}]},
+    )
+    assert [hit.record.id for hit in hits] == [searchable.id]
+
+    updated = graph.update_node(
+        "search-enabled", set={"age": 51, "active": True}, unset=["not_present"]
+    )
+    assert updated.properties == {"age": 51, "active": True}
+    assert updated.text_chunks == {"description": ["rare red marker"]}
+    assert graph.update_node("A", set={"age": 31}, unset=["country"]).properties == {
+        "active": True,
+        "age": 31,
+        "rating": 4.5,
+    }
+    updated_edge = graph.update_edge("ab1", set={"trusted": False}, unset=["since"])
+    assert updated_edge.properties == {"trusted": False, "score": 0.9}
     assert graph.shortest_path("A", "A", direction="outgoing", node_label="Company") is None
     for bounded in (
         lambda: graph.shortest_path(
@@ -225,7 +643,7 @@ def test_shortest_path_records_filters_and_limits(connected_graph: Graph) -> Non
 
 
 def test_records_filters_and_reopen(nidx: NidxClient) -> None:
-    graph = Graph.create(nidx, str(uuid4()))
+    graph = LPGraph.create(nidx, str(uuid4()))
     product = graph.upsert_node(
         "P1",
         ["Product", "Sellable"],
@@ -263,13 +681,13 @@ def test_records_filters_and_reopen(nidx: NidxClient) -> None:
     ) == ["P1"]
     assert graph.topology() == []  # Isolated nodes need no artificial self-edge.
 
-    reopened = Graph(nidx, graph.tenant, graph.shard_id)
+    reopened = LPGraph(nidx, graph.tenant)
     assert reopened.get("node", "P1") == product
     assert ids(reopened.find("node")) == ["P1", "W1"]
 
 
 def test_datetime_and_string_list_properties(nidx: NidxClient) -> None:
-    graph = Graph.create(nidx, str(uuid4()))
+    graph = LPGraph.create(nidx, str(uuid4()))
     aware = datetime(2026, 11, 24, 15, 42, 10, 123456, tzinfo=timezone(timedelta(hours=2)))
     naive = datetime(2026, 11, 24, 15, 42, 10)
     node = graph.upsert_node(
@@ -290,7 +708,7 @@ def test_datetime_and_string_list_properties(nidx: NidxClient) -> None:
     assert _to_lpg_property(aware).WhichOneof("value") == "datetime"
     assert _to_lpg_property([]).WhichOneof("value") == "strings"
     updated = graph.upsert_node("A", ["Person"], {"created": naive, "tags": []})
-    reopened = Graph(nidx, graph.tenant, graph.shard_id)
+    reopened = LPGraph(nidx, graph.tenant)
     assert reopened.get("node", "A") == updated
 
 
@@ -307,7 +725,7 @@ def test_invalid_datetime_and_unsupported_property_types() -> None:
 
 
 def test_date_filters_across_graph_reads(nidx: NidxClient) -> None:
-    graph = Graph.create(nidx, str(uuid4()))
+    graph = LPGraph.create(nidx, str(uuid4()))
     instant = datetime(2026, 11, 24, 12, 0, 0, 123456, tzinfo=timezone.utc)
     offset = instant.astimezone(timezone(timedelta(hours=2)))
     later = (instant + timedelta(microseconds=1)).replace(tzinfo=None)
@@ -338,7 +756,9 @@ def test_date_filters_across_graph_reads(nidx: NidxClient) -> None:
     ) == ["A", "B"]
     assert ids(graph.find("node", PropertyFilter("created", "range", lower=tomorrow))) == ["C"]
     assert ids(graph.find("node", PropertyFilter("created", "range", upper=instant))) == ["A"]
-    assert [hit.record.id for hit in graph.search(text="filtering", filters=[exact])] == ["A"]
+    assert [hit.record.id for hit in graph.search(kind="node", text="filtering", filters=[exact])] == [
+        "A"
+    ]
     assert ids(graph.topology(PropertyFilter("since", "eq", value=offset))) == ["ab"]
 
     expansion = graph.expand(
@@ -386,7 +806,7 @@ def test_date_filters_across_graph_reads(nidx: NidxClient) -> None:
         with pytest.raises(grpc.RpcError) as error:
             graph.lpg.FindRecords(
                 nidx_pb2.FindRecordsRequest(
-                    graph_id=graph.shard_id,
+                    tenant_id=graph.tenant,
                     kind=nidx_pb2.LPG_NODE,
                     filters=[predicate],
                 ),
@@ -422,7 +842,7 @@ def test_node_and_edge_type_cardinality() -> None:
 
 
 def test_parallel_edges_typed_graph_prefilter_and_replacement(nidx: NidxClient) -> None:
-    graph = Graph.create(nidx, str(uuid4()))
+    graph = LPGraph.create(nidx, str(uuid4()))
     graph.upsert_node("P1", ["Product"], {"category": "electronics"})
     graph.upsert_node("W1", ["Warehouse"], {"country": "Spain"})
     graph.upsert_node("W2", ["Warehouse"], {"country": "France"})
@@ -448,7 +868,7 @@ def test_parallel_edges_typed_graph_prefilter_and_replacement(nidx: NidxClient) 
 
 
 def test_text_vector_and_hybrid_chunk_search(nidx: NidxClient) -> None:
-    graph = Graph.create(nidx, str(uuid4()))
+    graph = LPGraph.create(nidx, str(uuid4()))
     product = graph.upsert_node(
         "P1",
         ["Product"],
@@ -489,23 +909,24 @@ def test_text_vector_and_hybrid_chunk_search(nidx: NidxClient) -> None:
     assert [(hit.property, hit.text) for hit in general_property_hits] == [
         ("features", "crisp sweet fruit")
     ]
-    specific_property_hits = graph.search(text="crisp sweet", kind="node", text_property="features")
+    specific_property_hits = graph.search_property(
+        text="crisp sweet", kind="node", text_property="features"
+    )
     assert [(hit.property, hit.text) for hit in specific_property_hits] == [
         ("features", "crisp sweet fruit")
     ]
-    general_property_vector_hits = graph.search(vector=[0.0, 0.0, 1.0])
+    general_property_vector_hits = graph.search(kind="node", vector=[0.0, 0.0, 1.0])
     assert {hit.property for hit in general_property_vector_hits} == {
         "description",
         "features",
-        "inspection",
-        "note",
     }
-    specific_property_vector_hits = graph.search(
+    assert all(hit.record.kind == "node" for hit in general_property_vector_hits)
+    specific_property_vector_hits = graph.search_property(
         vector=[0.0, 0.0, 1.0], kind="node", text_property="features"
     )
     assert specific_property_vector_hits[0].property == "features"
 
-    text_hits = graph.search(
+    text_hits = graph.search_property(
         text="red apple",
         kind="node",
         text_property="description",
@@ -521,7 +942,7 @@ def test_text_vector_and_hybrid_chunk_search(nidx: NidxClient) -> None:
     assert text_hits[0].text_rank == 1
     assert text_hits[0].vector_rank is None
 
-    vector_hits = graph.search(
+    vector_hits = graph.search_property(
         vector=[0.0, 1.0, 0.0],
         kind="node",
         text_property="description",
@@ -533,7 +954,7 @@ def test_text_vector_and_hybrid_chunk_search(nidx: NidxClient) -> None:
     assert vector_hits[0].text_rank is None
     assert vector_hits[0].vector_rank == 1
 
-    hybrid_hits = graph.search(
+    hybrid_hits = graph.search_property(
         text="red apple",
         vector=[0.0, 1.0, 0.0],
         kind="node",
@@ -549,7 +970,7 @@ def test_text_vector_and_hybrid_chunk_search(nidx: NidxClient) -> None:
     )
     assert by_chunk[1].score == pytest.approx(1 / (60 + by_chunk[1].vector_rank))
 
-    edge_hits = graph.search(vector=[0.0, 0.0, 1.0], kind="edge", text_property="note", top_k=5)
+    edge_hits = graph.search_property(vector=[0.0, 0.0, 1.0], kind="edge", text_property="note", top_k=5)
     assert edge_hits[0].record == edge
     assert edge_hits[0].property == "note"
     assert edge_hits[0].chunk_index == 0
@@ -557,12 +978,12 @@ def test_text_vector_and_hybrid_chunk_search(nidx: NidxClient) -> None:
     assert [(hit.property, hit.text) for hit in all_edge_property_hits] == [
         ("inspection", "sealed package")
     ]
-    specific_edge_property_hits = graph.search(
+    specific_edge_property_hits = graph.search_property(
         vector=[1.0, 0.0, 0.0], kind="edge", text_property="inspection"
     )
     assert specific_edge_property_hits[0].property == "inspection"
 
-    other_tenant = Graph.create(nidx, str(uuid4()))
+    other_tenant = LPGraph.create(nidx, str(uuid4()))
     other = other_tenant.upsert_node(
         "P1",
         ["Product"],
@@ -570,9 +991,13 @@ def test_text_vector_and_hybrid_chunk_search(nidx: NidxClient) -> None:
         text_chunks={"description": ["red apple from Spain"]},
         embeddings={"description": [[1.0, 0.0, 0.0]]},
     )
-    isolated = other_tenant.search(vector=[1.0, 0.0, 0.0], kind="node", text_property="description")
+    isolated = other_tenant.search_property(
+        vector=[1.0, 0.0, 0.0], kind="node", text_property="description"
+    )
     assert [hit.record for hit in isolated] == [other]
-    main_tenant_hits = graph.search(vector=[1.0, 0.0, 0.0], kind="node", text_property="description")
+    main_tenant_hits = graph.search_property(
+        vector=[1.0, 0.0, 0.0], kind="node", text_property="description"
+    )
     assert main_tenant_hits
     assert {hit.record.tenant for hit in main_tenant_hits} == {graph.tenant}
 
@@ -584,15 +1009,19 @@ def test_text_vector_and_hybrid_chunk_search(nidx: NidxClient) -> None:
         embeddings={"description": [[0.0, 1.0, 0.0]]},
     )
     assert graph.get("node", "P1") == changed
-    replaced_text_hits = graph.search(text="red apple", kind="node", text_property="description")
+    replaced_text_hits = graph.search_property(
+        text="red apple", kind="node", text_property="description"
+    )
     assert [hit.record.id for hit in replaced_text_hits] == ["P2"]
     assert replaced_text_hits[0].text == "red pepper from France"
-    old_vector_results = graph.search(vector=[1.0, 0.0, 0.0], kind="node", text_property="description")
+    old_vector_results = graph.search_property(
+        vector=[1.0, 0.0, 0.0], kind="node", text_property="description"
+    )
     assert old_vector_results[0].record == vegetable
 
 
 def test_text_chunks_and_embeddings_can_be_added_independently(nidx: NidxClient) -> None:
-    graph = Graph.create(nidx, str(uuid4()))
+    graph = LPGraph.create(nidx, str(uuid4()))
     with pytest.raises(ValueError, match="missing node"):
         graph.update_text_properties("node", "missing", text_chunks={"description": ["text"]})
     node = graph.upsert_node("P1", ["Product"], {"category": "fruit"})
@@ -617,9 +1046,15 @@ def test_text_chunks_and_embeddings_can_be_added_independently(nidx: NidxClient)
     )
     assert node.properties == {"category": "fruit"}
     assert edge.properties == {"quantity": 5}
-    assert graph.search(text="crisp sweet", kind="node", text_property="features")[0].record == node
-    assert graph.search(text="sealed package", kind="edge", text_property="inspection")[0].record == edge
-    assert graph.search(vector=[1.0, 0.0, 0.0], kind="node", text_property="description") == []
+    assert (
+        graph.search_property(text="crisp sweet", kind="node", text_property="features")[0].record
+        == node
+    )
+    assert (
+        graph.search_property(text="sealed package", kind="edge", text_property="inspection")[0].record
+        == edge
+    )
+    assert graph.search_property(vector=[1.0, 0.0, 0.0], kind="node", text_property="description") == []
     with pytest.raises(ValueError, match="non-text property"):
         graph.update_text_properties("node", "P1", embeddings={"unknown": [[1.0, 0.0, 0.0]]})
 
@@ -639,21 +1074,25 @@ def test_text_chunks_and_embeddings_can_be_added_independently(nidx: NidxClient)
             "inspection": [[1.0, 0.0, 0.0]],
         },
     )
-    assert (
-        graph.search(vector=[1.0, 0.0, 0.0], kind="node", text_property="description")[0].record == node
-    )
-    assert (
-        graph.search(vector=[1.0, 0.0, 0.0], kind="edge", text_property="inspection")[0].record == edge
-    )
+    for kind, property, expected in [("node", "description", node), ("edge", "inspection", edge)]:
+        LPGraph._wait(
+            lambda: any(
+                hit.record == expected
+                for hit in graph.search_property(
+                    vector=[1.0, 0.0, 0.0], kind=kind, text_property=property
+                )
+            ),
+            f"{kind} {property} vector",
+        )
 
     graph.update_text_properties("node", "P1", text_chunks={"tagline": ["limited edition"]})
-    assert graph.search(vector=[1.0, 0.0, 0.0], kind="node", text_property="description")
-    assert graph.search(vector=[0.0, 1.0, 0.0], kind="node", text_property="features")
-    assert graph.search(text="limited edition", kind="node", text_property="tagline")
+    assert graph.search_property(vector=[1.0, 0.0, 0.0], kind="node", text_property="description")
+    assert graph.search_property(vector=[0.0, 1.0, 0.0], kind="node", text_property="features")
+    assert graph.search_property(text="limited edition", kind="node", text_property="tagline")
 
     graph.update_text_properties("node", "P1", text_chunks={"description": ["blue berry"]})
-    assert graph.search(vector=[1.0, 0.0, 0.0], kind="node", text_property="description") == []
-    assert graph.search(vector=[0.0, 1.0, 0.0], kind="node", text_property="features")
+    assert graph.search_property(vector=[1.0, 0.0, 0.0], kind="node", text_property="description") == []
+    assert graph.search_property(vector=[0.0, 1.0, 0.0], kind="node", text_property="features")
 
 
 @pytest.mark.parametrize(
@@ -672,44 +1111,78 @@ def test_invalid_text_chunk_embeddings(
     chunks: dict[str, list[str]],
     vectors: Mapping[str, Sequence[Sequence[float]]],
 ) -> None:
-    graph = Graph.create(nidx, str(uuid4()))
+    graph = LPGraph.create(nidx, str(uuid4()))
     with pytest.raises(ValueError):
         graph.upsert_node("P1", ["Product"], {}, text_chunks=chunks, embeddings=vectors)
 
 
 def test_invalid_hybrid_search_queries(nidx: NidxClient) -> None:
-    graph = Graph.create(nidx, str(uuid4()))
+    graph = LPGraph.create(nidx, str(uuid4()))
     with pytest.raises(ValueError, match="Provide"):
-        graph.search()
+        graph.search(kind="node")
     with pytest.raises(ValueError, match="exactly 3"):
-        graph.search(vector=[1.0, 0.0])
+        graph.search(kind="node", vector=[1.0, 0.0])
     with pytest.raises(ValueError, match="Zero vectors"):
-        graph.search(vector=[0.0, 0.0, 0.0])
+        graph.search(kind="node", vector=[0.0, 0.0, 0.0])
     with pytest.raises(ValueError, match="top_k"):
-        graph.search(text="query", top_k=0)
+        graph.search(kind="node", text="query", top_k=0)
 
 
-def _mock_graph(*, max_records: int = 1000) -> Graph:
+def _mock_graph(*, max_records: int = 1000) -> LPGraph:
     tenant = str(uuid4())
     client = Mock()
-    client.api.GetShard.return_value.metadata.kbid = tenant
-    client.api.ListVectorSets.return_value.vectorsets = ["test"]
+    client.lpg_client.GetGraph.return_value = nidx_pb2.GraphInfo(
+        tenant_id=tenant,
+        vectorsets_configs={"test": nodewriter_pb2.VectorIndexConfig(vector_dimension=3)},
+    )
     client.lpg_client.GetRecords.return_value = nidx_pb2.GetRecordsResponse()
     client.lpg_client.SearchChunks.return_value = nidx_pb2.SearchChunksResponse()
-    return Graph(
-        client, tenant, str(uuid4()), vectorset="test", vector_dimension=3, max_records=max_records
+    return LPGraph(client, tenant, vectorset="test", vector_dimension=3, max_records=max_records)
+
+
+def test_graph_creation_and_reopening_use_tenant_id() -> None:
+    tenant = str(uuid4())
+    client = Mock()
+    client.lpg_client.GetGraph.return_value = nidx_pb2.GraphInfo(
+        tenant_id=tenant,
+        vectorsets_configs={"test": nodewriter_pb2.VectorIndexConfig(vector_dimension=3)},
     )
+    client.lpg_client.GetRecords.return_value = nidx_pb2.GetRecordsResponse()
+    graph = LPGraph.create(client, tenant, vectorset="test")
+    assert client.lpg_client.CreateGraph.call_args.args[0].tenant_id == tenant
+    assert client.lpg_client.GetGraph.call_args.args[0].tenant_id == tenant
+    assert client.lpg_client.GetRecords.call_args.args[0].tenant_id == tenant
+    assert not hasattr(graph, "shard_id")
+    reopened = LPGraph(client, tenant, vectorset="test")
+    assert reopened.tenant == tenant
+    client.api.GetShard.assert_not_called()
+    client.api.NewShard.assert_not_called()
+
+
+def test_reopen_rejects_mismatched_graph_configuration() -> None:
+    tenant = str(uuid4())
+    client = Mock()
+    client.lpg_client.GetGraph.return_value = nidx_pb2.GraphInfo(
+        tenant_id=tenant,
+        vectorsets_configs={"test": nodewriter_pb2.VectorIndexConfig(vector_dimension=4)},
+    )
+    with pytest.raises(ValueError, match="different vector dimension"):
+        LPGraph(client, tenant, vectorset="test")
+    client.lpg_client.GetRecords.assert_not_called()
 
 
 def test_search_minimum_scores_are_forwarded() -> None:
     graph = _mock_graph(max_records=1)
     client = graph.nidx
-    graph.search(text="query", vector=[1.0, 0.0, 0.0], min_score_semantic=0.75, min_score_keyword=2.5)
+    graph.search(
+        kind="node", text="query", vector=[1.0, 0.0, 0.0], min_score_semantic=0.75, min_score_keyword=2.5
+    )
     request = client.lpg_client.SearchChunks.call_args.args[0]
+    assert request.tenant_id == graph.tenant
     assert request.top_k == 10
     assert request.min_score_semantic == pytest.approx(0.75)
     assert request.min_score_keyword == pytest.approx(2.5)
-    graph.search(text="query")
+    graph.search(kind="node", text="query")
     request = client.lpg_client.SearchChunks.call_args.args[0]
     assert request.min_score_semantic == 0.0
     assert request.min_score_keyword == 0.0
@@ -717,8 +1190,107 @@ def test_search_minimum_scores_are_forwarded() -> None:
         for value in [float("nan"), float("inf"), float("-inf"), True, "0.5"]:
             client.lpg_client.SearchChunks.reset_mock()
             with pytest.raises(ValueError, match=parameter):
-                graph.search(text="query", **{parameter: value})
+                graph.search(kind="node", text="query", **{parameter: value})
             client.lpg_client.SearchChunks.assert_not_called()
+
+
+@pytest.mark.parametrize("code", [grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DATA_LOSS])
+def test_visibility_wait_retries_only_unavailable(code: grpc.StatusCode) -> None:
+    class ReadError(grpc.RpcError):
+        def code(self) -> grpc.StatusCode:
+            return code
+
+    error = ReadError()
+    check = Mock(side_effect=[error, True])
+    if code != grpc.StatusCode.UNAVAILABLE:
+        with pytest.raises(ReadError):
+            LPGraph._wait(check, "record")
+        check.assert_called_once()
+        return
+    LPGraph._wait(check, "record")
+    assert check.call_count == 2
+    with pytest.raises(TimeoutError, match="record") as caught:
+        LPGraph._wait(Mock(side_effect=error), "record", timeout=0)
+    assert caught.value.__cause__ is error
+
+
+@pytest.mark.parametrize("code", [grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DATA_LOSS])
+def test_node_deletion_retries_only_transient_incident_edge_reads(code: grpc.StatusCode) -> None:
+    class ReadError(grpc.RpcError):
+        def code(self) -> grpc.StatusCode:
+            return code
+
+    graph = _mock_graph()
+    client = graph.nidx.lpg_client
+    node = nidx_pb2.LpgRecord(
+        key=nidx_pb2.LpgRecordKey(kind=nidx_pb2.LPG_NODE, id="P1"),
+        labels=["Product"],
+    )
+    client.GetRecords.side_effect = [
+        nidx_pb2.GetRecordsResponse(records=[node]),
+        nidx_pb2.GetRecordsResponse(),
+    ]
+    client.FindRecords.side_effect = [ReadError(), nidx_pb2.FindRecordsResponse()]
+    client.LPGOperation.return_value = nidx_pb2.LpgOperationResponse(
+        results=[nidx_pb2.LpgOperationResult(status=nidx_pb2.LPG_OPERATION_STATUS_APPLIED)]
+    )
+    if code == grpc.StatusCode.UNAVAILABLE:
+        graph.delete_node("P1")
+        assert client.FindRecords.call_count == 2
+        client.LPGOperation.assert_called_once()
+    else:
+        with pytest.raises(ReadError):
+            graph.delete_node("P1")
+        client.LPGOperation.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["node", "edge"])
+@pytest.mark.parametrize("mode", ["property", "generic"])
+def test_search_modes_require_kind_and_preserve_options(kind: str, mode: str) -> None:
+    graph = _mock_graph()
+    search = graph.search_property if mode == "property" else graph.search
+    options = {"text_property": "description"} if mode == "property" else {}
+    predicate = PropertyFilter("eligible", "eq", value=True)
+    for text, vector in [("warehouse", None), (None, [1.0, 0.0, 0.0]), ("warehouse", [1.0, 0.0, 0.0])]:
+        search(
+            kind=kind,
+            text=text,
+            vector=vector,
+            filters=[predicate],
+            top_k=7,
+            rrf_k=30,
+            min_score_semantic=0.8,
+            min_score_keyword=1.5,
+            **options,
+        )
+        request = graph.lpg.SearchChunks.call_args.args[0]
+        assert request.kind == (nidx_pb2.LPG_NODE if kind == "node" else nidx_pb2.LPG_EDGE)
+        assert request.HasField("property") == (mode == "property")
+        if mode == "property":
+            assert request.property == "description"
+        assert request.HasField("text") == (text is not None)
+        assert list(request.vector) == (vector or [])
+        assert list(request.filters) == [predicate.to_proto()]
+        assert request.top_k == 7
+        assert request.rrf_k == 30
+        assert request.min_score_semantic == pytest.approx(0.8)
+        assert request.min_score_keyword == pytest.approx(1.5)
+    with pytest.raises(TypeError, match="kind"):
+        search(text="warehouse", **options)
+    with pytest.raises(ValueError, match="Unknown record kind"):
+        search(kind=None, text="warehouse", **options)
+    with pytest.raises(ValueError, match="Unknown record kind"):
+        search(kind="invalid", text="warehouse", **options)
+
+
+def test_property_search_requires_a_nonempty_property() -> None:
+    graph = _mock_graph()
+    with pytest.raises(TypeError, match="text_property"):
+        graph.search_property(kind="node", text="warehouse")
+    for text_property in ["", " "]:
+        with pytest.raises(ValueError):
+            graph.search_property(kind="node", text_property=text_property, text="warehouse")
+    graph.lpg.SearchChunks.assert_not_called()
 
 
 def test_find_pages_are_explicit_and_independent_of_total_record_limit() -> None:
@@ -780,8 +1352,8 @@ def test_find_convenience_preserves_sorting_limits_and_cursor_loop_checks() -> N
 
 
 def test_node_replacement_and_tenant_isolation(nidx: NidxClient) -> None:
-    first = Graph.create(nidx, str(uuid4()))
-    second = Graph.create(nidx, str(uuid4()))
+    first = LPGraph.create(nidx, str(uuid4()))
+    second = LPGraph.create(nidx, str(uuid4()))
     first.upsert_node("P1", ["Product"], {"price": 150, "old": "remove me"})
     other = second.upsert_node("P1", ["Client"], {"price": 999})
     updated = first.upsert_node("P1", ["Product"], {"price": 80})
@@ -791,8 +1363,9 @@ def test_node_replacement_and_tenant_isolation(nidx: NidxClient) -> None:
     assert second.find("node") == [other]
     with pytest.raises(ValueError, match="Node labels/types are immutable"):
         first.upsert_node("P1", ["Discounted"], {"price": 80})
-    with pytest.raises(ValueError, match="does not belong"):
-        Graph(nidx, first.tenant, second.shard_id)
+    with pytest.raises(grpc.RpcError) as error:
+        LPGraph(nidx, str(uuid4()))
+    assert error.value.code() == grpc.StatusCode.NOT_FOUND
     first.upsert_node("W1", ["Warehouse"], {})
     second.upsert_node("W1", ["Warehouse"], {})
     first.upsert_edge("E1", "P1", "STOCKED_AT", "W1", {"quantity": 10})
@@ -808,7 +1381,7 @@ def test_node_replacement_and_tenant_isolation(nidx: NidxClient) -> None:
 
 
 def test_node_deletion_requires_removing_incident_edges(nidx: NidxClient) -> None:
-    graph = Graph.create(nidx, str(uuid4()))
+    graph = LPGraph.create(nidx, str(uuid4()))
     graph.upsert_node("P1", ["Product"], {})
     graph.upsert_node("W1", ["Warehouse"], {})
     graph.upsert_node("C1", ["Client"], {})
@@ -823,7 +1396,7 @@ def test_node_deletion_requires_removing_incident_edges(nidx: NidxClient) -> Non
     assert before is not None
     assert ids(graph.find("edge")) == ["E1", "E2", "E3", "E4", "E5"]
 
-    reopened = Graph(nidx, graph.tenant, graph.shard_id)
+    reopened = LPGraph(nidx, graph.tenant)
     for edge_id in ["E1", "E2", "E3", "E5"]:
         with pytest.raises(ValueError, match="incident edges"):
             reopened.delete_node("P1")
@@ -837,7 +1410,7 @@ def test_node_deletion_requires_removing_incident_edges(nidx: NidxClient) -> Non
 
 
 def test_invalid_endpoints_and_candidate_limit(nidx: NidxClient) -> None:
-    graph = Graph.create(nidx, str(uuid4()))
+    graph = LPGraph.create(nidx, str(uuid4()))
     graph.upsert_node("P1", ["Product"], {})
     with pytest.raises(ValueError, match="missing"):
         graph.upsert_edge("E1", "P1", "STOCKED_AT", "missing", {})
@@ -845,7 +1418,7 @@ def test_invalid_endpoints_and_candidate_limit(nidx: NidxClient) -> None:
     graph.upsert_node("W1", ["Warehouse"], {})
     graph.upsert_edge("E1", "P1", "STOCKED_AT", "W1", {})
     graph.upsert_edge("E2", "P1", "STOCKED_AT", "W1", {})
-    bounded = Graph(nidx, graph.tenant, graph.shard_id, max_records=1)
+    bounded = LPGraph(nidx, graph.tenant, max_records=1)
     with pytest.raises(RuntimeError, match="limit exceeded"):
         bounded.find("node")
     with pytest.raises(RuntimeError, match="limit exceeded"):
@@ -856,20 +1429,64 @@ def test_invalid_endpoints_and_candidate_limit(nidx: NidxClient) -> None:
     assert unchanged is not None
 
 
+def test_loader_creates_and_reuses_tenant_graph(
+    nidx: NidxClient, lpg_address: str, tmp_path: Path
+) -> None:
+    tenant = str(uuid4())
+    path = tmp_path / "data.jsonl"
+    path.write_text(
+        json.dumps(
+            {
+                "kind": "node",
+                "id": "P1",
+                "labels": ["Product"],
+                "properties": {"name": "Monitor"},
+                "text_chunks": {"description": ["warehouse monitor"]},
+                "embeddings": {"description": [[1.0, 0.0, 0.0]]},
+            }
+        )
+        + "\n"
+    )
+    command = [
+        sys.executable,
+        "-m",
+        "nidx.examples.lpg.load_data",
+        "--address",
+        lpg_address,
+        "--tenant",
+        tenant,
+        "--input",
+        str(path),
+        "--startup-wait",
+        "0",
+    ]
+    try:
+        for _ in range(2):
+            result = subprocess.run(command, capture_output=True, text=True, timeout=90)
+            assert result.returncode == 0, result.stderr
+            assert json.loads(result.stdout) == {"tenant": tenant, "nodes": 1, "edges": 0}
+            graph = LPGraph(nidx, tenant, vector_dimension=3)
+            LPGraph._wait(lambda: bool(graph.search(kind="node", text="monitor")), "loaded text")
+            record = graph.get("node", "P1")
+            assert record is not None and record.properties["name"] == "Monitor"
+    finally:
+        nidx.lpg_client.DeleteGraph(nidx_pb2.GraphRequest(tenant_id=tenant), timeout=30)
+
+
 def test_client_reconnect_and_demo(nidx: NidxClient, lpg_address: str) -> None:
     original = NidxClient(lpg_address)
     try:
-        graph = Graph.create(original, str(uuid4()))
+        graph = LPGraph.create(original, str(uuid4()))
         product = graph.upsert_node("P1", ["Product"], {"price": 150})
         graph.upsert_node("W1", ["Warehouse"], {})
         edge = graph.upsert_edge("E1", "P1", "STOCKED_AT", "W1", {"quantity": 10})
-        tenant, shard_id = graph.tenant, graph.shard_id
+        tenant = graph.tenant
     finally:
         original.close()
 
     restarted = NidxClient(lpg_address)
     try:
-        reopened = Graph(restarted, tenant, shard_id)
+        reopened = LPGraph(restarted, tenant)
         assert reopened.get("node", "P1") == product
         assert reopened.get("edge", "E1") == edge
         assert reopened.topology(PropertyFilter("quantity", "eq", value=10)) == [edge]
@@ -895,7 +1512,7 @@ def test_client_reconnect_and_demo(nidx: NidxClient, lpg_address: str) -> None:
         "Oni",
         "Kento",
         "Arnau",
-        "Matteu Jonglez",
+        "Matthieu Jonglez",
     }
     people = {person["name"]: person for person in result["people"]}
     assert people["Ramon"]["role"] == "manager"
@@ -912,6 +1529,11 @@ def test_client_reconnect_and_demo(nidx: NidxClient, lpg_address: str) -> None:
     assert result["updated_text_properties"]["text_chunks"]["focus"] == [
         "nucliadb graph search, indexing, and retrieval"
     ]
+    assert set(result["taxonomy"]["people"]) == {"Ferran", "Joan Antoni"}
+    assert result["taxonomy"]["paths"]["ferran"] == [
+        "/engineering/nucliadb/software-engineer",
+        "/teams/nucliadb",
+    ]
     for mode in ("text", "vector", "hybrid"):
         assert {hit["name"] for hit in result["search"][mode]} == {"Ferran", "Joan Antoni"}
     assert all(
@@ -926,7 +1548,7 @@ def test_client_reconnect_and_demo(nidx: NidxClient, lpg_address: str) -> None:
         "Kento",
         "Arnau",
     }
-    assert result["shortest_path"]["people"] == ["Ferran", "Ramon", "Matteu Jonglez"]
+    assert result["shortest_path"]["people"] == ["Ferran", "Ramon", "Matthieu Jonglez"]
     assert result["shortest_path"]["relationships"] == ["REPORTS_TO", "REPORTS_TO"]
     cypher = result["cypher"]
     assert cypher["lookup"]["rows"][0]["p"]["name"] == "Ferran"
@@ -936,19 +1558,20 @@ def test_client_reconnect_and_demo(nidx: NidxClient, lpg_address: str) -> None:
     assert {row["other"]["name"] for row in cypher["coworkers"]["rows"]} == (set(people) - {"Ferran"})
     assert len(cypher["relationship_filter"]["rows"]) == 7
     assert any(
-        row["a"]["name"] == "Ramon" and row["b"]["name"] == "Matteu Jonglez"
+        row["a"]["name"] == "Ramon" and row["b"]["name"] == "Matthieu Jonglez"
         for row in cypher["relationship_filter"]["rows"]
     )
     assert cypher["employee_count"]["rows"] == [{"c.name": "Progress", "employees": 8}]
     assert [node["name"] for node in cypher["shortest_path"]["rows"][0]["path"]["nodes"]] == [
         "Ferran",
         "Ramon",
-        "Matteu Jonglez",
+        "Matthieu Jonglez",
     ]
     assert "incident edges" in result["deletion"]["initial_error"]
     assert result["deletion"]["removed_edges"] == ["arnau-reports-to", "arnau-works-for"]
     assert result["deletion"]["node_exists"] is False
-    graph = Graph(nidx, result["graph"]["tenant"], result["graph"]["shard_id"])
+    assert set(result["graph"]) == {"tenant"}
+    graph = LPGraph(nidx, result["graph"]["tenant"])
     assert graph.get("node", "arnau") is None
     assert graph.get("node", "ramon") is not None
     assert graph.get("edge", "arnau-reports-to") is None
@@ -965,6 +1588,7 @@ def test_client_reconnect_and_demo(nidx: NidxClient, lpg_address: str) -> None:
         PropertyFilter("x", "range", lower=5, upper=2),
         PropertyFilter("x", "eq", value=float("nan")),
         PropertyFilter("x", "eq", value=2**63),
+        PropertyFilter("x", "in", value=True),
         PropertyFilter("x", "range", lower=datetime(2026, 1, 1), upper=2),
         PropertyFilter("x", "range", lower=datetime(2026, 1, 2), upper=datetime(2026, 1, 1)),
     ],

@@ -14,6 +14,7 @@
 //
 
 mod fuzzy_query;
+mod lpg;
 mod query_io;
 mod query_parser;
 mod reader;

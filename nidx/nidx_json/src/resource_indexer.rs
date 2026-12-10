@@ -15,7 +15,7 @@
 
 use anyhow::anyhow;
 use nidx_tantivy::TantivyIndexer;
-use tantivy::schema::OwnedValue;
+use tantivy::schema::{Facet, OwnedValue};
 use uuid::Uuid;
 
 use crate::schema::{JsonSchema, encode_rid};
@@ -50,6 +50,11 @@ pub fn index_json_fields(
         doc.add_u64(schema.encoded_rid, word);
     }
     doc.add_field_value(schema.json, &OwnedValue::Object(nested));
+    for json_info in resource.json_fields.values() {
+        for facet in &json_info.facets {
+            doc.add_facet(schema.facets, Facet::from_text(facet)?);
+        }
+    }
 
     writer.add_document(doc)?;
 

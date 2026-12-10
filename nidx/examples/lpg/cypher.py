@@ -184,7 +184,7 @@ class Cypher:
     def __init__(
         self,
         client: LpgReader,
-        graph_id: str,
+        tenant_id: str,
         *,
         max_records: int = 10000,
         max_rpcs: int = 10000,
@@ -192,9 +192,9 @@ class Cypher:
         max_hops: int = 6,
         timeout: float = 5,
     ) -> None:
-        if not graph_id or min(max_records, max_rpcs, max_results, max_hops) < 1 or timeout <= 0:
-            raise ValueError("graph_id and positive query limits are required")
-        self.client, self.graph_id = client, graph_id
+        if not tenant_id or min(max_records, max_rpcs, max_results, max_hops) < 1 or timeout <= 0:
+            raise ValueError("tenant_id and positive query limits are required")
+        self.client, self.tenant_id = client, tenant_id
         self.max_records, self.max_rpcs = max_records, max_rpcs
         self.max_results, self.max_hops, self.timeout = max_results, max_hops, timeout
 
@@ -266,7 +266,7 @@ class _Execution:
         while True:
             self._rpc()
             request = nidx_pb2.FindRecordsRequest(
-                graph_id=self.query.graph_id,
+                tenant_id=self.query.tenant_id,
                 kind=kind,
                 page_size=min(1000, self.query.max_records),
                 page_token=token,
@@ -292,7 +292,7 @@ class _Execution:
             self._rpc()
             response = self.query.client.GetRecords(
                 nidx_pb2.GetRecordsRequest(
-                    graph_id=self.query.graph_id,
+                    tenant_id=self.query.tenant_id,
                     keys=[nidx_pb2.LpgRecordKey(kind=nidx_pb2.LPG_NODE, id=id)],
                 ),
                 timeout=self.query.timeout,
@@ -356,7 +356,7 @@ class _Execution:
         for offset in range(0, len(ids), MAX_EXPAND_NODES):
             self._rpc()
             request = nidx_pb2.ExpandRequest(
-                graph_id=self.query.graph_id,
+                tenant_id=self.query.tenant_id,
                 node_ids=ids[offset : offset + MAX_EXPAND_NODES],
                 direction=direction,
                 edge_types=edge_types,
@@ -492,7 +492,7 @@ class _Execution:
         try:
             response = self.query.client.ShortestPath(
                 nidx_pb2.ShortestPathRequest(
-                    graph_id=self.query.graph_id,
+                    tenant_id=self.query.tenant_id,
                     source=start.key.id,
                     target=end.key.id,
                     direction=nidx_pb2.LPG_BOTH,
@@ -524,7 +524,7 @@ def _json_value(value: object) -> object:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--address", required=True, help="Nidx API gRPC address")
-    parser.add_argument("--graph-id", required=True, help="LPG graph/shard ID")
+    parser.add_argument("--tenant", required=True, help="Tenant UUID")
     parser.add_argument("--query", required=True, help="Supported Cypher query")
     parser.add_argument("--parameters", default="{}", help="JSON object of Cypher parameters")
     args = parser.parse_args()
@@ -532,7 +532,7 @@ def main() -> None:
     if not isinstance(parameters, dict):
         parser.error("--parameters must be a JSON object")
     with grpc.insecure_channel(args.address) as channel:
-        rows = Cypher(nidx_pb2_grpc.NidxLPGStub(channel), args.graph_id).execute(args.query, parameters)
+        rows = Cypher(nidx_pb2_grpc.NidxLPGStub(channel), args.tenant).execute(args.query, parameters)
     print(
         json.dumps([{key: _json_value(value) for key, value in row.items()} for row in rows], indent=2)
     )

@@ -16,17 +16,23 @@ from uuid import UUID, uuid4
 
 import grpc
 import pytest
-from nidx_protos import nidx_pb2, nidx_pb2_grpc, nodereader_pb2, noderesources_pb2, nodewriter_pb2
+from nidx_protos import nidx_pb2, nidx_pb2_grpc, nodewriter_pb2
 
 from nidx.examples.lpg import load_data
 from nidx.examples.lpg.generate_data import Config, write_dataset
+from nucliadb_protos import utils_pb2
 
 
-class FakeService(nidx_pb2_grpc.NidxApiServicer, nidx_pb2_grpc.NidxLPGServicer):
+class FakeService(nidx_pb2_grpc.NidxLPGServicer):
     def __init__(self) -> None:
-        self.graph_id = str(uuid4())
         self.tenant = str(uuid4())
-        self.created: list[nodewriter_pb2.NewShardRequest] = []
+        self.graph_exists = True
+        self.created: list[nidx_pb2.CreateGraphRequest] = []
+        self.configs = {
+            "lpg-property-v1": nodewriter_pb2.VectorIndexConfig(
+                similarity=utils_pb2.COSINE, vector_dimension=3
+            )
+        }
         self.records: dict[tuple[int, str], nidx_pb2.LpgRecord] = {}
         self.requests: list[nidx_pb2.BulkLoadRequest] = []
         self.fail_index: int | None = None
@@ -34,6 +40,7 @@ class FakeService(nidx_pb2_grpc.NidxApiServicer, nidx_pb2_grpc.NidxLPGServicer):
         self.read_requests = 0
         self.transport_failure = False
         self.fail_after_apply = False
+        self.fail_create_after_apply = False
         self.vectorsets = ["lpg-property-v1"]
         self.before_bulk: Callable[[], None] | None = None
         self.after_bulk: Callable[[], None] | None = None
@@ -43,7 +50,7 @@ class FakeService(nidx_pb2_grpc.NidxApiServicer, nidx_pb2_grpc.NidxLPGServicer):
         request: nidx_pb2.BulkLoadRequest,
         context: grpc.ServicerContext,
     ) -> nidx_pb2.LpgOperationResponse:
-        assert request.graph_id == self.graph_id
+        assert self.graph_exists and request.tenant_id == self.tenant
         node_ids = {record.key.id for record in request.records if record.key.kind == nidx_pb2.LPG_NODE}
         assert len({(record.key.kind, record.key.id) for record in request.records}) == len(
             request.records
@@ -83,26 +90,33 @@ class FakeService(nidx_pb2_grpc.NidxApiServicer, nidx_pb2_grpc.NidxLPGServicer):
             context.abort(grpc.StatusCode.UNAVAILABLE, "response lost after indexing")
         return response
 
-    def NewShard(
-        self, request: nodewriter_pb2.NewShardRequest, context: grpc.ServicerContext
-    ) -> noderesources_pb2.ShardCreated:
+    def CreateGraph(
+        self, request: nidx_pb2.CreateGraphRequest, context: grpc.ServicerContext
+    ) -> nidx_pb2.GraphInfo:
         if not request.vectorsets_configs:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "Can't create shard without a vector index")
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "A graph requires a vector index")
+        if self.graph_exists and request.tenant_id == self.tenant:
+            if request.vectorsets_configs != self.configs:
+                context.abort(grpc.StatusCode.ALREADY_EXISTS, "LPGraph configuration differs")
+        else:
+            self.tenant = request.tenant_id
+            self.graph_exists = True
+            self.configs = dict(request.vectorsets_configs)
+            self.vectorsets = list(self.configs)
         self.created.append(request)
-        return noderesources_pb2.ShardCreated(id=self.graph_id)
+        if self.fail_create_after_apply:
+            context.abort(grpc.StatusCode.UNAVAILABLE, "response lost after graph creation")
+        return nidx_pb2.GraphInfo(tenant_id=self.tenant, vectorsets_configs=self.configs)
 
-    def GetShard(
-        self, request: nodereader_pb2.GetShardRequest, context: grpc.ServicerContext
-    ) -> noderesources_pb2.Shard:
-        assert request.shard_id.id == self.graph_id
-        return noderesources_pb2.Shard(
-            shard_id=self.graph_id, metadata=noderesources_pb2.ShardMetadata(kbid=self.tenant)
+    def GetGraph(
+        self, request: nidx_pb2.GraphRequest, context: grpc.ServicerContext
+    ) -> nidx_pb2.GraphInfo:
+        if not self.graph_exists or request.tenant_id != self.tenant:
+            context.abort(grpc.StatusCode.NOT_FOUND, "LPGraph not found")
+        return nidx_pb2.GraphInfo(
+            tenant_id=self.tenant,
+            vectorsets_configs={name: self.configs[name] for name in self.vectorsets},
         )
-
-    def ListVectorSets(
-        self, request: noderesources_pb2.ShardId, context: grpc.ServicerContext
-    ) -> noderesources_pb2.VectorSetList:
-        return noderesources_pb2.VectorSetList(vectorsets=self.vectorsets)
 
     def GetRecords(
         self, request: nidx_pb2.GetRecordsRequest, context: grpc.ServicerContext
@@ -120,7 +134,6 @@ def remote() -> Iterator[tuple[FakeService, str]]:
     service = FakeService()
     with ThreadPoolExecutor(max_workers=2) as pool:
         server = grpc.server(pool)
-        nidx_pb2_grpc.add_NidxApiServicer_to_server(service, server)
         nidx_pb2_grpc.add_NidxLPGServicer_to_server(service, server)
         port = server.add_insecure_port("127.0.0.1:0")
         assert port
@@ -149,19 +162,19 @@ def run_load(
     dataset: load_data.Dataset,
     *,
     create: bool = False,
-    shard_wait: float = 0,
+    startup_wait: float = 0,
 ) -> str:
+    if create:
+        service.graph_exists = False
     with grpc.insecure_channel(address) as channel:
         return load_data.load(
-            nidx_pb2_grpc.NidxApiStub(channel),
             nidx_pb2_grpc.NidxLPGStub(channel),
             dataset,
-            graph_id=None if create else service.graph_id,
-            tenant=service.tenant if create else None,
+            tenant=service.tenant,
             vectorset="lpg-property-v1",
             batch_size=4,
             timeout=5,
-            shard_wait=shard_wait,
+            startup_wait=startup_wait,
         )
 
 
@@ -175,17 +188,17 @@ def test_remote_load(
     service, address = remote
     dataset = dataset_factory(dimension)
     assert dataset.vector_dimension == dimension
-    assert run_load(service, address, dataset, create=create) == service.graph_id
+    assert run_load(service, address, dataset, create=create) == service.tenant
     assert len(service.records) == 30
     assert all(1 <= len(request.records) <= 4 for request in service.requests)
-    assert all(request.graph_id == service.graph_id for request in service.requests)
+    assert all(request.tenant_id == service.tenant for request in service.requests)
     product = service.records[nidx_pb2.LPG_NODE, "P00000001"]
     assert product.properties["tags"].WhichOneof("value") == "strings"
     assert product.properties["available"].WhichOneof("value") == "boolean"
     assert product.properties["price"].WhichOneof("value") == "float"
     assert bool(product.text_properties["description"].embeddings) == bool(dimension)
     if create:
-        assert service.created[0].kbid == service.tenant
+        assert service.created[0].tenant_id == service.tenant
         configs = service.created[0].vectorsets_configs
         assert configs["lpg-property-v1"].vector_dimension == (dimension or 3)
         if not dimension:
@@ -271,11 +284,11 @@ def test_load_consumes_batches_lazily(
     yielded: list[int] = []
 
     def tracked_batches(
-        dataset: load_data.Dataset, graph_id: str, batch_size: int
+        dataset: load_data.Dataset, tenant_id: str, batch_size: int
     ) -> Iterator[nidx_pb2.BulkLoadRequest]:
         current_pass = len(yielded)
         yielded.append(0)
-        for request in original(dataset, graph_id, batch_size):
+        for request in original(dataset, tenant_id, batch_size):
             if current_pass == 1:
                 assert len(service.requests) == yielded[current_pass]
             yielded[current_pass] += 1
@@ -309,6 +322,7 @@ def test_checkpoint_resume_after_uncertain_batch_with_new_batch_size(
     tmp_path: Path, remote: tuple[FakeService, str], capsys: pytest.CaptureFixture[str]
 ) -> None:
     service, address = remote
+    service.graph_exists = False
     path = tmp_path / "unordered.jsonl"
     checkpoint_path = tmp_path / "checkpoint.sqlite"
     write_dataset(path, Config(products=3, warehouses=2, clients=2, vector_dimension=3))
@@ -323,7 +337,7 @@ def test_checkpoint_resume_after_uncertain_batch_with_new_batch_size(
         address,
         "--checkpoint",
         str(checkpoint_path),
-        "--shard-wait",
+        "--startup-wait",
         "0",
     ]
 
@@ -341,7 +355,6 @@ def test_checkpoint_resume_after_uncertain_batch_with_new_batch_size(
     assert "response lost after indexing" in first.stderr
     assert len(service.records) == 8
     with load_data.open_checkpoint(checkpoint_path, resume=True) as checkpoint:
-        assert checkpoint.state["graph_id"] == service.graph_id
         assert checkpoint.state["tenant"] == service.tenant
         assert checkpoint.state["acknowledged"] == 4
         assert checkpoint.state["status"] == "in_flight"
@@ -359,7 +372,6 @@ def test_checkpoint_resume_after_uncertain_batch_with_new_batch_size(
         check=True,
     )
     assert json.loads(resumed.stdout) == {
-        "graph_id": service.graph_id,
         "tenant": service.tenant,
         "nodes": 7,
         "edges": 23,
@@ -390,10 +402,11 @@ def test_checkpoint_resume_after_uncertain_batch_with_new_batch_size(
     capsys.readouterr()
 
 
-def test_resume_before_shard_creation_reuses_saved_tenant(
+def test_resume_before_graph_creation_reuses_saved_tenant(
     tmp_path: Path, remote: tuple[FakeService, str]
 ) -> None:
     service, address = remote
+    service.graph_exists = False
     path = tmp_path / "dataset.jsonl"
     checkpoint_path = tmp_path / "checkpoint.sqlite"
     write_dataset(path, Config(products=3, warehouses=2, clients=2))
@@ -407,7 +420,7 @@ def test_resume_before_shard_creation_reuses_saved_tenant(
         address,
         "--checkpoint",
         str(checkpoint_path),
-        "--shard-wait",
+        "--startup-wait",
         "0",
     ]
     failed = subprocess.run(
@@ -419,10 +432,10 @@ def test_resume_before_shard_creation_reuses_saved_tenant(
     assert not service.created
     with load_data.open_checkpoint(checkpoint_path, resume=True) as checkpoint:
         assert checkpoint.state["status"] == "ready"
-        assert checkpoint.state["graph_id"] is None
+        assert checkpoint.state["graph_ready"] is False
         assert checkpoint.state["tenant"] == service.tenant
     resumed = subprocess.run([*command, "--resume"], capture_output=True, text=True, check=True)
-    assert json.loads(resumed.stdout)["graph_id"] == service.graph_id
+    assert json.loads(resumed.stdout)["tenant"] == service.tenant
     assert len(service.created) == 1
     assert len(service.records) == 30
 
@@ -440,26 +453,27 @@ def test_checkpoint_rejects_mismatches_and_concurrent_use(
                 pytest.fail("Checkpoint lock not enforced")
         with load_data.read_dataset(path) as dataset, grpc.insecure_channel(address) as channel:
             kwargs = {
-                "api": nidx_pb2_grpc.NidxApiStub(channel),
                 "lpg": nidx_pb2_grpc.NidxLPGStub(channel),
                 "dataset": dataset,
-                "tenant": None,
+                "tenant": service.tenant,
                 "vectorset": "lpg-property-v1",
                 "batch_size": 10,
                 "timeout": 5,
                 "checkpoint": checkpoint,
             }
-            load_data.load(graph_id=service.graph_id, **kwargs)
+            load_data.load(**kwargs)
             before = len(service.requests)
-            with pytest.raises(ValueError, match="graph ID does not match"):
-                load_data.load(graph_id=str(uuid4()), **kwargs)
+            kwargs["tenant"] = str(uuid4())
+            with pytest.raises(ValueError, match="tenant ID does not match"):
+                load_data.load(**kwargs)
+            kwargs["tenant"] = service.tenant
             kwargs["vectorset"] = "other"
             with pytest.raises(ValueError, match="dataset or vectorset"):
-                load_data.load(graph_id=None, **kwargs)
+                load_data.load(**kwargs)
             kwargs["vectorset"] = "lpg-property-v1"
             dataset.digest = "different"
             with pytest.raises(ValueError, match="dataset or vectorset"):
-                load_data.load(graph_id=None, **kwargs)
+                load_data.load(**kwargs)
             assert len(service.requests) == before
     with pytest.raises(FileExistsError):
         with load_data.open_checkpoint(checkpoint_path, resume=False):
@@ -489,8 +503,8 @@ def test_hard_interrupt_during_rpc_keeps_uncertain_checkpoint(
         str(path),
         "--address",
         address,
-        "--graph-id",
-        service.graph_id,
+        "--tenant",
+        service.tenant,
         "--checkpoint",
         str(checkpoint_path),
         "--batch-size",
@@ -611,9 +625,7 @@ def test_interrupted_bootstrap_snapshot_restores_resume_position(
             "argv",
             [
                 *command[2:],
-                "--graph-id",
-                service.graph_id,
-                "--expected-tenant",
+                "--tenant",
                 service.tenant,
                 "--resume-after",
                 "4",
@@ -650,11 +662,9 @@ def test_checkpoint_rejects_changed_file_before_remote_writes(
     with load_data.open_checkpoint(checkpoint_path, resume=False) as checkpoint:
         with load_data.read_dataset(path) as dataset, grpc.insecure_channel(address) as channel:
             load_data.load(
-                nidx_pb2_grpc.NidxApiStub(channel),
                 nidx_pb2_grpc.NidxLPGStub(channel),
                 dataset,
-                graph_id=service.graph_id,
-                tenant=None,
+                tenant=service.tenant,
                 vectorset="lpg-property-v1",
                 batch_size=10,
                 timeout=5,
@@ -668,10 +678,8 @@ def test_checkpoint_rejects_changed_file_before_remote_writes(
         with load_data.read_dataset(path) as dataset, grpc.insecure_channel(address) as channel:
             with pytest.raises(ValueError, match="dataset or vectorset"):
                 load_data.load(
-                    nidx_pb2_grpc.NidxApiStub(channel),
                     nidx_pb2_grpc.NidxLPGStub(channel),
                     dataset,
-                    graph_id=None,
                     tenant=None,
                     vectorset="lpg-property-v1",
                     batch_size=10,
@@ -681,67 +689,53 @@ def test_checkpoint_rejects_changed_file_before_remote_writes(
     assert len(service.requests) == before
 
 
-def test_uncertain_shard_creation_requires_explicit_verified_graph(
+def test_uncertain_graph_creation_is_retried_idempotently(
     tmp_path: Path, remote: tuple[FakeService, str]
 ) -> None:
     service, address = remote
+    service.graph_exists = False
+    service.fail_create_after_apply = True
     path = tmp_path / "dataset.jsonl"
     checkpoint_path = tmp_path / "checkpoint.sqlite"
     write_dataset(path, Config(products=3, warehouses=2, clients=2))
     with load_data.read_dataset(path) as dataset, grpc.insecure_channel(address) as channel:
         with load_data.open_checkpoint(checkpoint_path, resume=False) as checkpoint:
-            checkpoint.save(
-                digest=dataset.digest,
-                nodes=dataset.node_count,
-                edges=dataset.edge_count,
-                vectorset="lpg-property-v1",
-                tenant=service.tenant,
-                graph_id=None,
-                acknowledged=0,
-                status="creating_shard",
-            )
-            api = nidx_pb2_grpc.NidxApiStub(channel)
             lpg = nidx_pb2_grpc.NidxLPGStub(channel)
-            with pytest.raises(ValueError, match="outcome is uncertain"):
+            with pytest.raises(grpc.RpcError, match="response lost after graph creation"):
                 load_data.load(
-                    api,
                     lpg,
                     dataset,
-                    graph_id=None,
-                    tenant=None,
+                    tenant=service.tenant,
                     vectorset="lpg-property-v1",
                     batch_size=10,
                     timeout=5,
                     checkpoint=checkpoint,
                 )
+            assert checkpoint.state["status"] == "creating_graph"
+            assert service.graph_exists
+            service.fail_create_after_apply = False
             with pytest.raises(ValueError, match="tenant ID does not match"):
                 load_data.load(
-                    api,
                     lpg,
                     dataset,
-                    graph_id=service.graph_id,
-                    tenant=None,
+                    tenant=str(uuid4()),
                     vectorset="lpg-property-v1",
                     batch_size=10,
                     timeout=5,
                     checkpoint=checkpoint,
-                    expected_tenant=str(uuid4()),
                 )
             assert not service.requests
             load_data.load(
-                api,
                 lpg,
                 dataset,
-                graph_id=service.graph_id,
                 tenant=None,
                 vectorset="lpg-property-v1",
                 batch_size=10,
                 timeout=5,
                 checkpoint=checkpoint,
-                expected_tenant=service.tenant,
             )
-            assert checkpoint.state["graph_id"] == service.graph_id
             assert checkpoint.state["status"] == "ready"
+            assert len(service.created) == 2
             assert len(service.records) == 30
 
 
@@ -753,18 +747,15 @@ def test_checkpoint_bootstraps_legacy_acknowledged_count(
     checkpoint_path = tmp_path / "checkpoint.sqlite"
     write_dataset(path, Config(products=3, warehouses=2, clients=2))
     with load_data.read_dataset(path) as dataset, grpc.insecure_channel(address) as channel:
-        api = nidx_pb2_grpc.NidxApiStub(channel)
         lpg = nidx_pb2_grpc.NidxLPGStub(channel)
         for record in list(dataset.records(nidx_pb2.LPG_NODE))[:4]:
             service.records[record.key.kind, record.key.id] = record
         with load_data.open_checkpoint(checkpoint_path, resume=False) as checkpoint:
             with pytest.raises(ValueError, match="requires an existing graph and retry_uncertain"):
                 load_data.load(
-                    api,
                     lpg,
                     dataset,
-                    graph_id=service.graph_id,
-                    tenant=None,
+                    tenant=service.tenant,
                     vectorset="lpg-property-v1",
                     batch_size=10,
                     timeout=5,
@@ -772,11 +763,9 @@ def test_checkpoint_bootstraps_legacy_acknowledged_count(
                     resume_after=4,
                 )
             load_data.load(
-                api,
                 lpg,
                 dataset,
-                graph_id=service.graph_id,
-                tenant=None,
+                tenant=service.tenant,
                 vectorset="lpg-property-v1",
                 batch_size=10,
                 timeout=5,
@@ -788,6 +777,51 @@ def test_checkpoint_bootstraps_legacy_acknowledged_count(
             assert checkpoint.state["acknowledged"] == 30
         assert sum(len(request.records) for request in service.requests) == 26
         assert len(service.records) == 30
+
+
+@pytest.mark.parametrize("bootstrap", [False, True])
+def test_missing_checkpoint_graph_is_not_recreated(
+    tmp_path: Path, remote: tuple[FakeService, str], bootstrap: bool
+) -> None:
+    service, address = remote
+    path = tmp_path / "dataset.jsonl"
+    write_dataset(path, Config(products=3, warehouses=2, clients=2))
+    with (
+        load_data.read_dataset(path) as dataset,
+        load_data.open_checkpoint(tmp_path / "checkpoint.sqlite", resume=False) as checkpoint,
+        grpc.insecure_channel(address) as channel,
+    ):
+        lpg = nidx_pb2_grpc.NidxLPGStub(channel)
+        kwargs = dict(
+            lpg=lpg,
+            dataset=dataset,
+            tenant=service.tenant,
+            vectorset="lpg-property-v1",
+            batch_size=10,
+            timeout=5,
+            checkpoint=checkpoint,
+        )
+        if not bootstrap:
+            load_data.load(**kwargs)
+        service.graph_exists = False
+        before = len(service.requests)
+        with pytest.raises(ValueError, match="Checkpoint graph is missing"):
+            load_data.load(
+                **kwargs,
+                resume_after=4 if bootstrap else None,
+                retry_uncertain=bootstrap,
+            )
+        assert not service.created
+        assert len(service.requests) == before
+
+
+def test_legacy_checkpoint_is_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "checkpoint.sqlite"
+    with load_data.open_checkpoint(path, resume=False) as checkpoint:
+        checkpoint.save(version=1)
+    with pytest.raises(ValueError, match="legacy shard-based checkpoint"):
+        with load_data.open_checkpoint(path, resume=True):
+            pytest.fail("A shard-based checkpoint was accepted")
 
 
 def test_cli_bootstraps_checkpoint_from_existing_progress(
@@ -809,9 +843,7 @@ def test_cli_bootstraps_checkpoint_from_existing_progress(
             str(path),
             "--address",
             address,
-            "--graph-id",
-            service.graph_id,
-            "--expected-tenant",
+            "--tenant",
             service.tenant,
             "--checkpoint",
             str(checkpoint_path),
@@ -846,14 +878,14 @@ def test_bulk_cli(tmp_path: Path, remote: tuple[FakeService, str]) -> None:
             str(path),
             "--address",
             address,
-            "--shard-wait",
+            "--startup-wait",
             "0",
         ],
         check=True,
         capture_output=True,
         text=True,
     )
-    assert json.loads(result.stdout)["graph_id"] == service.graph_id
+    assert json.loads(result.stdout)["tenant"] == service.tenant
     assert len(service.records) == 30
     assert service.requests
     assert '"percent": 100.0' in result.stderr
@@ -978,7 +1010,7 @@ def test_reading_progress_counts_utf8_bytes(tmp_path: Path, capsys: pytest.Captu
 
 
 @pytest.mark.parametrize("create,wait", [(True, 5), (True, 0), (False, 5)])
-def test_shard_wait(
+def test_startup_wait(
     dataset_factory: Callable[[int], load_data.Dataset],
     remote: tuple[FakeService, str],
     monkeypatch: pytest.MonkeyPatch,
@@ -992,24 +1024,24 @@ def test_shard_wait(
     def sleep(seconds: float) -> None:
         assert service.created
         assert not service.requests
-        assert service.graph_id in capsys.readouterr().err
+        assert service.tenant in capsys.readouterr().err
         sleeps.append(seconds)
 
     monkeypatch.setattr(load_data.time, "sleep", sleep)
-    run_load(service, address, dataset_factory(0), create=create, shard_wait=wait)
+    run_load(service, address, dataset_factory(0), create=create, startup_wait=wait)
     assert sleeps == ([wait] if create and wait else [])
     assert len(service.records) == 30
 
 
 @pytest.mark.parametrize("wait", [-1, float("nan"), float("inf")])
-def test_invalid_shard_wait(
+def test_invalid_startup_wait(
     dataset_factory: Callable[[int], load_data.Dataset],
     remote: tuple[FakeService, str],
     wait: float,
 ) -> None:
     service, address = remote
-    with pytest.raises(ValueError, match="shard_wait must be finite and nonnegative"):
-        run_load(service, address, dataset_factory(0), create=True, shard_wait=wait)
+    with pytest.raises(ValueError, match="startup_wait must be finite and nonnegative"):
+        run_load(service, address, dataset_factory(0), create=True, startup_wait=wait)
     assert not service.created
     assert not service.requests
 
@@ -1030,7 +1062,7 @@ def test_load_does_not_wait_for_search_visibility(
 ) -> None:
     service, address = remote
     service.search_unavailable = True
-    assert run_load(service, address, dataset_factory(3), create=True) == service.graph_id
+    assert run_load(service, address, dataset_factory(3), create=True) == service.tenant
     assert len(service.records) == 30
     assert service.read_requests == 0
 
@@ -1056,7 +1088,17 @@ def test_missing_vectorset_submits_no_writes(
 ) -> None:
     service, address = remote
     service.vectorsets = []
-    with pytest.raises(ValueError, match="Graph lacks vectorset"):
+    with pytest.raises(ValueError, match="LPGraph lacks vectorset"):
+        run_load(service, address, dataset_factory(3))
+    assert not service.requests
+
+
+def test_vectorset_dimension_mismatch_submits_no_writes(
+    dataset_factory: Callable[[int], load_data.Dataset], remote: tuple[FakeService, str]
+) -> None:
+    service, address = remote
+    service.configs["lpg-property-v1"].vector_dimension = 4
+    with pytest.raises(ValueError, match="different vector dimension"):
         run_load(service, address, dataset_factory(3))
     assert not service.requests
 
@@ -1172,13 +1214,13 @@ def test_batch_byte_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
     with load_data.read_dataset(path) as dataset:
         record = dataset.node("0")
-        single_size = nidx_pb2.BulkLoadRequest(graph_id="graph", records=[record]).ByteSize()
+        single_size = nidx_pb2.BulkLoadRequest(tenant_id="tenant", records=[record]).ByteSize()
         monkeypatch.setattr(load_data, "MAX_REQUEST_BYTES", single_size)
-        requests = list(load_data.batches(dataset, "graph", 10))
+        requests = list(load_data.batches(dataset, "tenant", 10))
         assert [len(request.records) for request in requests] == [1, 1, 1]
         monkeypatch.setattr(load_data, "MAX_REQUEST_BYTES", single_size - 1)
         with pytest.raises(ValueError, match="request limit"):
-            list(load_data.batches(dataset, "graph", 10))
+            list(load_data.batches(dataset, "tenant", 10))
 
 
 def test_endpoint_batch_limits(
@@ -1186,20 +1228,20 @@ def test_endpoint_batch_limits(
 ) -> None:
     dataset = dataset_factory(0)
     for batch_size in (1, 2):
-        requests = list(load_data.batches(dataset, "graph", batch_size))
+        requests = list(load_data.batches(dataset, "tenant", batch_size))
         assert all(len(request.records) <= batch_size for request in requests)
         assert sum(len(request.records) for request in requests) == 30
     edge = next(dataset.records(nidx_pb2.LPG_EDGE))
     endpoints = {endpoint: dataset.node_labels(endpoint) for endpoint in (edge.source, edge.target)}
     required_size = nidx_pb2.BulkLoadRequest(
-        graph_id="graph", records=[edge], endpoint_labels=endpoints
+        tenant_id="tenant", records=[edge], endpoint_labels=endpoints
     ).ByteSize()
     monkeypatch.setattr(load_data, "MAX_REQUEST_BYTES", required_size - 1)
     with pytest.raises(ValueError, match="request limit"):
-        list(load_data.batches(dataset, "graph", 1000))
+        list(load_data.batches(dataset, "tenant", 1000))
 
 
-def test_oversized_request_fails_before_shard_creation(
+def test_oversized_request_fails_before_graph_creation(
     dataset_factory: Callable[[int], load_data.Dataset],
     remote: tuple[FakeService, str],
     monkeypatch: pytest.MonkeyPatch,
@@ -1209,15 +1251,13 @@ def test_oversized_request_fails_before_shard_creation(
     with grpc.insecure_channel(address) as channel:
         with pytest.raises(ValueError, match="request limit"):
             load_data.load(
-                nidx_pb2_grpc.NidxApiStub(channel),
                 nidx_pb2_grpc.NidxLPGStub(channel),
                 dataset_factory(0),
-                graph_id=None,
                 tenant=service.tenant,
                 vectorset="lpg-property-v1",
                 batch_size=2,
                 timeout=5,
-                shard_wait=0,
+                startup_wait=0,
             )
     assert not service.created
     assert not service.requests
@@ -1236,7 +1276,7 @@ def test_self_loop_endpoint_is_referenced_once(tmp_path: Path) -> None:
     path = tmp_path / "self-loop.jsonl"
     path.write_text(json.dumps(node) + "\n" + json.dumps(edge) + "\n")
     with load_data.read_dataset(path) as dataset:
-        requests = list(load_data.batches(dataset, "graph", 1))
+        requests = list(load_data.batches(dataset, "tenant", 1))
         assert len(requests) == 2
         assert list(requests[0].records) == [dataset.node("P1")]
         assert list(requests[1].records) == [next(dataset.records(nidx_pb2.LPG_EDGE))]
@@ -1244,10 +1284,14 @@ def test_self_loop_endpoint_is_referenced_once(tmp_path: Path) -> None:
         assert list(requests[1].endpoint_labels["P1"].values) == ["Node"]
 
 
-@pytest.mark.parametrize("target", ["automatic", "tenant", "graph"])
+@pytest.mark.parametrize("target", ["automatic", "tenant", "existing"])
 @pytest.mark.parametrize("dimension", [0, 384])
 def test_cli(tmp_path: Path, remote: tuple[FakeService, str], target: str, dimension: int) -> None:
     service, address = remote
+    if target == "tenant":
+        service.graph_exists = False
+    elif target == "existing":
+        service.configs["lpg-property-v1"].vector_dimension = dimension or 3
     path = tmp_path / "cli.jsonl"
     write_dataset(path, Config(products=3, warehouses=2, clients=2, vector_dimension=dimension))
     command = [
@@ -1258,33 +1302,28 @@ def test_cli(tmp_path: Path, remote: tuple[FakeService, str], target: str, dimen
         str(path),
         "--address",
         address,
-        "--shard-wait",
+        "--startup-wait",
         "0",
     ]
-    if target == "tenant":
+    if target in ("tenant", "existing"):
         command.extend(["--tenant", service.tenant])
-    elif target == "graph":
-        command.extend(["--graph-id", service.graph_id])
     result = subprocess.run(command, capture_output=True, text=True, check=True)
     summary = json.loads(result.stdout)
-    if target == "graph":
+    tenant = summary.pop("tenant")
+    assert str(UUID(tenant)) == tenant == service.tenant
+    if target == "existing":
         assert not service.created
-        assert "tenant" not in summary
     else:
-        tenant = summary.pop("tenant")
-        assert str(UUID(tenant)) == tenant
-        assert service.created[0].kbid == tenant
+        assert service.created[0].tenant_id == tenant
         assert service.created[0].vectorsets_configs["lpg-property-v1"].vector_dimension == (
             dimension or 3
         )
-        progress = [json.loads(line) for line in result.stderr.splitlines() if line.startswith("{")]
-        identity = next(update for update in progress if "created" in update)
-        assert identity["tenant"] == tenant
-        if target == "tenant":
-            assert tenant == service.tenant
-        else:
+        if target == "automatic":
             assert UUID(tenant).version == 4
-    assert summary == {"graph_id": service.graph_id, "nodes": 7, "edges": 23}
+    progress = [json.loads(line) for line in result.stderr.splitlines() if line.startswith("{")]
+    identity = next(update for update in progress if "create_requested" in update)
+    assert identity == {"tenant": tenant, "create_requested": target != "existing"}
+    assert summary == {"nodes": 7, "edges": 23}
     assert '"acknowledged": 30' in result.stderr
     path.write_text("not json\n")
     service.created.clear()

@@ -26,13 +26,13 @@ use uuid::Uuid;
 
 use crate::indexer::batch::{MAX_BATCH_BYTES, MAX_RESOURCES};
 use crate::lpg::{
-    FIELD, expand_filter, find_filter, parse_datetime, property_path, resource_id, validate_search,
-    validate_shortest_path,
+    FIELD, chunk_label, expand_filter, find_filter, normalize_float_zero, parse_datetime, property_path, resource_id,
+    validate_key, validate_search, validate_shortest_path,
 };
 use crate::{
     NidxMetadata,
     errors::NidxError,
-    metadata::{Index, IndexKind, Shard},
+    metadata::{Index, IndexKind, LpgGraph, Shard},
     settings::LpgSettings,
 };
 use nidx_vector::config::VectorConfig;
@@ -40,52 +40,12 @@ use nidx_vector::config::VectorConfig;
 const RELATION_FIELD: &str = "a/metadata";
 const MAX_LPG_OPERATIONS: usize = 1000;
 
-#[derive(Clone)]
-struct PreparedUpsert {
-    request: IndexResourceRequest,
-    rid: String,
-    record: LpgRecord,
-    fence: String,
+fn tenant_id(id: &str) -> Result<Uuid, Status> {
+    Uuid::parse_str(id).map_err(|_| Status::invalid_argument("invalid tenant ID"))
 }
 
-fn prepared_upsert(request: IndexResourceRequest) -> Result<PreparedUpsert, Status> {
-    let resource = request
-        .resource
-        .as_ref()
-        .ok_or_else(|| Status::data_loss("missing prepared resource"))?;
-    let rid = resource
-        .resource
-        .as_ref()
-        .ok_or_else(|| Status::data_loss("missing prepared ID"))?
-        .uuid
-        .clone();
-    let text = &resource
-        .texts
-        .get(FIELD)
-        .ok_or_else(|| Status::data_loss("missing prepared record"))?
-        .text;
-    let bytes = STANDARD
-        .decode(text)
-        .map_err(|_| Status::data_loss("invalid prepared record"))?;
-    let record = LpgRecord::decode(bytes.as_slice()).map_err(|_| Status::data_loss("invalid prepared record"))?;
-    let json: serde_json::Value = serde_json::from_str(
-        &resource
-            .json_fields
-            .get(FIELD)
-            .ok_or_else(|| Status::data_loss("missing prepared fence"))?
-            .value,
-    )
-    .map_err(|_| Status::data_loss("invalid prepared fence"))?;
-    let fence = json["fence"]
-        .as_str()
-        .ok_or_else(|| Status::data_loss("missing prepared fence"))?
-        .to_owned();
-    Ok(PreparedUpsert {
-        request,
-        rid,
-        record,
-        fence,
-    })
+fn graph_info(graph: &LpgGraph) -> Result<GraphInfo, Status> {
+    GraphInfo::decode(graph.configuration.as_slice()).map_err(|_| Status::data_loss("invalid graph configuration"))
 }
 
 async fn submit_all<T: Clone, S, SF>(items: &[T], mut submit: S) -> Result<(), Status>
@@ -155,9 +115,13 @@ impl LpgServer {
     }
 
     async fn graph(&self, id: &str) -> Result<String, Status> {
-        let id = Uuid::parse_str(id).map_err(|_| Status::invalid_argument("invalid graph ID"))?;
-        Shard::get(&self.meta.pool, id).await.map_err(NidxError::from)?;
-        Ok(id.to_string())
+        let graph = LpgGraph::get(&self.meta.pool, tenant_id(id)?)
+            .await
+            .map_err(NidxError::from)?;
+        Shard::get(&self.meta.pool, graph.shard_id)
+            .await
+            .map_err(NidxError::from)?;
+        Ok(graph.shard_id.to_string())
     }
 
     fn endpoints(&self) -> Result<&LpgSettings, Status> {
@@ -205,137 +169,37 @@ impl LpgServer {
         Ok((index.name.clone(), config.vector_type.dimension()))
     }
 
-    async fn wait_visible(&self, graph: &str, rid: &str, expected: Option<(&LpgRecord, &str)>) -> Result<(), Status> {
+    async fn resolve_records(&self, graph: &str, keys: Vec<LpgRecordKey>) -> Result<Vec<ResolvedLpgRecord>, Status> {
+        for key in &keys {
+            validate_key(key)?;
+        }
         let mut client = NidxSearcherClient::new(endpoint(&self.endpoints()?.searcher_address)?.connect_lazy());
         let wait = async {
             loop {
-                let check = async {
-                    let texts = client
-                        .extracted_texts(ExtractedTextsRequest {
-                            shard_id: graph.into(),
-                            field_ids: vec![extracted_texts_request::FieldId {
-                                rid: rid.into(),
-                                field_type: "a".into(),
-                                field_name: "lpg_record_v1".into(),
-                                split: None,
-                            }],
-                            paragraph_ids: vec![],
-                        })
-                        .await?
-                        .into_inner();
-                    let value = texts.fields.get(&format!("{rid}/{FIELD}")).filter(|v| !v.is_empty());
-                    let json_filter = expected.map(|(_, fence)| JsonFilterExpression {
-                        expr: Some(json_filter_expression::Expr::Path(JsonFieldPathFilter {
-                            field_id: FIELD.into(),
-                            json_path: "fence".into(),
-                            predicate: Some(json_field_path_filter::Predicate::Text(fence.into())),
-                        })),
-                    });
-                    let search = client
-                        .search(SearchRequest {
-                            shard_ids: vec![graph.into()],
-                            paragraph: true,
-                            result_per_page: 1,
-                            field_filter: Some(FilterExpression {
-                                expr: Some(filter_expression::Expr::Resource(filter_expression::ResourceFilter {
-                                    resource_id: rid.into(),
-                                })),
-                            }),
-                            json_filter,
-                            ..Default::default()
-                        })
-                        .await?
-                        .into_inner();
-                    if search.shard_ids != [graph.to_string()] {
-                        return Err(Status::unavailable("incomplete shard search"));
-                    }
-                    let found = search.paragraph.as_ref().is_some_and(|p| !p.results.is_empty());
-                    let relation_search = client
-                        .graph_search(GraphSearchRequest {
-                            shard_ids: vec![graph.into()],
-                            query: Some(GraphQuery {
-                                path: Some(graph_query::PathQuery {
-                                    query: Some(graph_query::path_query::Query::Facet(graph_query::FacetFilter {
-                                        facet: format!("/lpg/edge/{rid}"),
-                                    })),
-                                }),
-                            }),
-                            top_k: 2,
-                            ..Default::default()
-                        })
-                        .await?
-                        .into_inner();
-                    if relation_search.shard_ids != [graph.to_string()] {
-                        return Err(Status::unavailable("incomplete relation-index search"));
-                    }
-                    let relation_visible = match expected {
-                        Some((record, _))
-                            if record
-                                .key
-                                .as_ref()
-                                .is_some_and(|key| key.kind == LpgRecordKind::LpgEdge as i32) =>
-                        {
-                            let Some(path) = relation_search.graph.first() else {
-                                return Ok(false);
-                            };
-                            let Some(source) = relation_search.nodes.get(path.source as usize) else {
-                                return Err(Status::data_loss("relation index returned an invalid source"));
-                            };
-                            let Some(target) = relation_search.nodes.get(path.destination as usize) else {
-                                return Err(Status::data_loss("relation index returned an invalid target"));
-                            };
-                            let Some(relation) = relation_search.relations.get(path.relation as usize) else {
-                                return Err(Status::data_loss("relation index returned an invalid edge"));
-                            };
-                            relation_search.graph.len() == 1
-                                && source.value == record.source.as_deref().unwrap_or_default()
-                                && target.value == record.target.as_deref().unwrap_or_default()
-                                && relation.label == record.edge_type.as_deref().unwrap_or_default()
-                                && path
-                                    .facets
-                                    .contains(&lpg_type_facet("edge", record.edge_type.as_deref().unwrap_or_default()))
-                        }
-                        _ => relation_search.graph.is_empty(),
-                    };
-                    match (expected, value) {
-                        (None, None) => Ok(!found && relation_visible),
-                        (Some((record, _)), Some(value)) => {
-                            let bytes = STANDARD
-                                .decode(value)
-                                .map_err(|_| Status::data_loss("invalid LPG envelope"))?;
-                            let actual = LpgRecord::decode(bytes.as_slice())
-                                .map_err(|_| Status::data_loss("invalid LPG record"))?;
-                            Ok(found && actual == *record && relation_visible)
-                        }
-                        _ => Ok(false),
-                    }
-                }
-                .await;
-                match check {
-                    Ok(true) => return Ok(()),
-                    Err(error) if !matches!(error.code(), tonic::Code::NotFound | tonic::Code::Unavailable) => {
-                        return Err(error);
-                    }
-                    _ => tokio::time::sleep(Duration::from_millis(100)).await,
-                }
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(30), wait)
-            .await
-            .map_err(|_| Status::deadline_exceeded("LPG mutation was indexed but is not yet visible"))?
-    }
-
-    async fn get_one(&self, graph: &str, key: LpgRecordKey) -> Result<Option<LpgRecord>, Status> {
-        let wait = async {
-            loop {
-                match self
-                    .get_records(Request::new(GetRecordsRequest {
-                        graph_id: graph.into(),
-                        keys: vec![key.clone()],
-                    }))
+                match client
+                    .lpg_resolve_records(ShardGetRecordsRequest {
+                        shard_id: graph.into(),
+                        keys: keys.clone(),
+                    })
                     .await
                 {
-                    Ok(response) => return Ok(response.into_inner().records.into_iter().next()),
+                    Ok(response) => {
+                        return response
+                            .into_inner()
+                            .records
+                            .into_iter()
+                            .map(|resolved| {
+                                Uuid::parse_str(&resolved.resource_id)
+                                    .map_err(|_| Status::data_loss("invalid LPG resource ID"))?;
+                                let key = resolved
+                                    .key
+                                    .as_ref()
+                                    .ok_or_else(|| Status::data_loss("resolved LPG record key missing"))?;
+                                validate_key(key).map_err(|_| Status::data_loss("invalid resolved LPG record key"))?;
+                                Ok(resolved)
+                            })
+                            .collect();
+                    }
                     Err(error) if error.code() == tonic::Code::NotFound => {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
@@ -346,6 +210,10 @@ impl LpgServer {
         tokio::time::timeout(Duration::from_secs(30), wait)
             .await
             .map_err(|_| Status::deadline_exceeded("searcher did not become ready"))?
+    }
+
+    async fn get_one(&self, graph: &str, key: LpgRecordKey) -> Result<Option<ResolvedLpgRecord>, Status> {
+        Ok(self.resolve_records(graph, vec![key]).await?.into_iter().next())
     }
 
     async fn edge_endpoint_labels(
@@ -373,10 +241,10 @@ impl LpgServer {
         &self,
         graph: &str,
         record: &LpgRecord,
+        rid: &str,
         known_node_labels: Option<&HashMap<String, Vec<String>>>,
     ) -> Result<IndexResourceRequest, Status> {
         let key = validate_record(record)?;
-        let rid = resource_id(graph, key)?;
         let vectorset = self.vectorset(graph, record).await?;
         let endpoint_labels = if key.kind == LpgRecordKind::LpgEdge as i32 {
             Some((
@@ -388,13 +256,11 @@ impl LpgServer {
         } else {
             None
         };
-        let fence = Uuid::new_v4().simple().to_string();
         let resource = project(
             graph,
             record,
-            &rid,
+            rid,
             vectorset.as_deref(),
-            &fence,
             endpoint_labels
                 .as_ref()
                 .map(|(source, target)| (source.as_slice(), target.as_slice())),
@@ -412,33 +278,30 @@ impl LpgServer {
         Ok(request)
     }
 
-    async fn write_record(&self, graph: &str, record: &LpgRecord) -> Result<(), Status> {
-        let prepared = prepared_upsert(self.prepare_record(graph, record, None).await?)?;
+    async fn write_record(&self, graph: &str, record: &LpgRecord, rid: &str) -> Result<(), Status> {
+        let request = self.prepare_record(graph, record, rid, None).await?;
         let mut client = NidxIndexerClient::new(endpoint(&self.endpoints()?.indexer_address)?.connect_lazy());
-        check_index_status(client.index_resource(prepared.request).await?.into_inner())?;
-        self.wait_visible(graph, &prepared.rid, Some((&prepared.record, &prepared.fence)))
-            .await
+        check_index_status(client.index_resource(request).await?.into_inner())
     }
 
-    async fn delete_one(&self, graph: &str, key: &LpgRecordKey) -> Result<(), Status> {
-        let rid = resource_id(graph, key)?;
+    async fn delete_one(&self, graph: &str, rid: &str) -> Result<(), Status> {
         let request = IndexMessage {
             shard: graph.into(),
-            resource: rid.clone(),
+            resource: rid.into(),
             typemessage: TypeMessage::Deletion as i32,
             ..Default::default()
         };
         let mut client = NidxIndexerClient::new(endpoint(&self.endpoints()?.indexer_address)?.connect_lazy());
-        check_index_status(client.index(request).await?.into_inner())?;
-        self.wait_visible(graph, &rid, None).await
+        check_index_status(client.index(request).await?.into_inner())
     }
 
     async fn put_locked(&self, graph: &str, record: &LpgRecord) -> Result<(), Status> {
         let key = validate_record(record)?;
+        let rid = resource_id(graph, key)?;
         if let Some(existing) = self.get_one(graph, key.clone()).await? {
-            validate_immutable_types(&existing, record)?;
+            validate_immutable_types(&existing.labels, existing.edge_type.as_deref(), record)?;
         }
-        self.write_record(graph, record).await
+        self.write_record(graph, record, &rid).await
     }
 
     async fn patch_text_properties_locked(
@@ -449,11 +312,12 @@ impl LpgServer {
         let key = update
             .key
             .ok_or_else(|| Status::invalid_argument("record key required"))?;
-        let response = self
-            .get_records(Request::new(GetRecordsRequest {
-                graph_id: graph.into(),
+        let mut client = NidxSearcherClient::new(endpoint(&self.endpoints()?.searcher_address)?.connect_lazy());
+        let response = client
+            .lpg_get_records(ShardGetRecordsRequest {
+                shard_id: graph.into(),
                 keys: vec![key.clone()],
-            }))
+            })
             .await?
             .into_inner();
         let mut record = response
@@ -469,6 +333,47 @@ impl LpgServer {
         Ok(record)
     }
 
+    async fn patch_properties_locked(&self, graph: &str, update: LpgPropertyUpdate) -> Result<LpgRecord, Status> {
+        let key = update
+            .key
+            .ok_or_else(|| Status::invalid_argument("record key required"))?;
+        validate_key(&key)?;
+        if update.set_values.is_empty() && update.unset_keys.is_empty() {
+            return Err(Status::invalid_argument("property patch must set or unset a property"));
+        }
+        let unset_keys: HashSet<_> = update.unset_keys.iter().collect();
+        if unset_keys.len() != update.unset_keys.len()
+            || update.unset_keys.iter().any(String::is_empty)
+            || update.set_values.keys().any(|name| unset_keys.contains(name))
+        {
+            return Err(Status::invalid_argument(
+                "property patch keys must be nonempty, unique, and disjoint",
+            ));
+        }
+        let mut client = NidxSearcherClient::new(endpoint(&self.endpoints()?.searcher_address)?.connect_lazy());
+        let response = client
+            .lpg_get_records(ShardGetRecordsRequest {
+                shard_id: graph.into(),
+                keys: vec![key.clone()],
+            })
+            .await?
+            .into_inner();
+        let mut record = response
+            .records
+            .into_iter()
+            .next()
+            .ok_or_else(|| Status::not_found("record not found"))?;
+        for (name, value) in update.set_values {
+            record.properties.insert(name, value);
+        }
+        for name in update.unset_keys {
+            record.properties.remove(&name);
+        }
+        validate_record(&record)?;
+        self.put_locked(graph, &record).await?;
+        Ok(record)
+    }
+
     async fn apply_operation_locked(&self, graph: &str, operation: LpgOperation) -> Result<Option<LpgRecord>, Status> {
         match operation.operation {
             Some(lpg_operation::Operation::UpsertRecord(record)) => {
@@ -476,11 +381,13 @@ impl LpgServer {
                 Ok(None)
             }
             Some(lpg_operation::Operation::DeleteRecord(key)) => {
-                resource_id(graph, &key)?;
+                validate_key(&key)?;
                 if key.kind == LpgRecordKind::LpgNode as i32 {
                     self.delete_node_locked(graph, &key.id).await?;
                 } else {
-                    self.delete_one(graph, &key).await?;
+                    if let Some(existing) = self.get_one(graph, key).await? {
+                        self.delete_one(graph, &existing.resource_id).await?;
+                    }
                 }
                 Ok(None)
             }
@@ -491,20 +398,27 @@ impl LpgServer {
             Some(lpg_operation::Operation::PatchTextProperties(update)) => {
                 self.patch_text_properties_locked(graph, update).await.map(Some)
             }
+            Some(lpg_operation::Operation::PatchProperties(update)) => {
+                self.patch_properties_locked(graph, update).await.map(Some)
+            }
             None => Err(Status::invalid_argument("operation required")),
         }
     }
 
     async fn incident_edges(&self, graph: &str, id: &str, page_size: u32) -> Result<FindRecordsResponse, Status> {
-        self.find_records(Request::new(FindRecordsRequest {
-            graph_id: graph.into(),
-            kind: LpgRecordKind::LpgEdge as i32,
-            incident_node: Some(id.into()),
-            page_size,
-            ..Default::default()
-        }))
-        .await
-        .map(Response::into_inner)
+        let mut client = NidxSearcherClient::new(endpoint(&self.endpoints()?.searcher_address)?.connect_lazy());
+        client
+            .lpg_find_records(ShardFindRecordsRequest {
+                shard_id: graph.into(),
+                query: Some(FindRecordsRequest {
+                    kind: LpgRecordKind::LpgEdge as i32,
+                    incident_node: Some(id.into()),
+                    page_size,
+                    ..Default::default()
+                }),
+            })
+            .await
+            .map(Response::into_inner)
     }
 
     async fn delete_node_locked(&self, graph: &str, id: &str) -> Result<(), Status> {
@@ -512,16 +426,16 @@ impl LpgServer {
             kind: LpgRecordKind::LpgNode as i32,
             id: id.into(),
         };
-        resource_id(graph, &key)?;
-        if self.get_one(graph, key.clone()).await?.is_none() {
+        validate_key(&key)?;
+        let Some(existing) = self.get_one(graph, key).await? else {
             return Ok(());
-        }
+        };
         if !self.incident_edges(graph, id, 1).await?.records.is_empty() {
             return Err(Status::failed_precondition(
                 "node has incident edges; delete them first",
             ));
         }
-        self.delete_one(graph, &key).await
+        self.delete_one(graph, &existing.resource_id).await
     }
 }
 
@@ -549,6 +463,7 @@ fn validate_record(record: &LpgRecord) -> Result<&LpgRecordKey, Status> {
         .key
         .as_ref()
         .ok_or_else(|| Status::invalid_argument("record key required"))?;
+    validate_key(key)?;
     match LpgRecordKind::try_from(key.kind) {
         Ok(LpgRecordKind::LpgNode)
             if record.source.is_none() && record.target.is_none() && record.edge_type.is_none() =>
@@ -591,6 +506,11 @@ fn validate_record(record: &LpgRecord) -> Result<&LpgRecordKey, Status> {
             Some(Value::Datetime(v)) => {
                 parse_datetime(v)?;
             }
+            Some(Value::Taxonomy(v)) => {
+                for path in &v.paths {
+                    crate::lpg::validate_taxonomy_path(path)?;
+                }
+            }
             _ => {}
         }
     }
@@ -613,17 +533,17 @@ fn validate_record(record: &LpgRecord) -> Result<&LpgRecordKey, Status> {
     Ok(key)
 }
 
-fn validate_immutable_types(existing: &LpgRecord, incoming: &LpgRecord) -> Result<(), Status> {
-    let kind = existing.key.as_ref().map(|key| key.kind);
+fn validate_immutable_types(labels: &[String], edge_type: Option<&str>, incoming: &LpgRecord) -> Result<(), Status> {
+    let kind = incoming.key.as_ref().map(|key| key.kind);
     if kind == Some(LpgRecordKind::LpgNode as i32)
-        && existing.labels.iter().map(String::as_str).collect::<HashSet<_>>()
+        && labels.iter().map(String::as_str).collect::<HashSet<_>>()
             != incoming.labels.iter().map(String::as_str).collect::<HashSet<_>>()
     {
         return Err(Status::failed_precondition(
             "node types are immutable; delete and recreate the node",
         ));
     }
-    if kind == Some(LpgRecordKind::LpgEdge as i32) && existing.edge_type != incoming.edge_type {
+    if kind == Some(LpgRecordKind::LpgEdge as i32) && edge_type != incoming.edge_type.as_deref() {
         return Err(Status::failed_precondition(
             "edge type is immutable; delete and recreate the edge",
         ));
@@ -657,7 +577,6 @@ fn bulk_order(records: &[LpgRecord], endpoint_labels: &HashMap<String, LpgString
     let mut order = Vec::with_capacity(records.len());
     for (index, record) in records.iter().enumerate() {
         let key = validate_record(record)?;
-        resource_id("", key)?;
         if !keys.insert((key.kind, key.id.clone())) {
             return Err(Status::invalid_argument("duplicate record key in bulk request"));
         }
@@ -696,7 +615,7 @@ fn indexed_properties(record: &LpgRecord) -> Result<serde_json::Value, Status> {
         let value = match property.value.as_ref() {
             Some(Value::Text(v)) => serde_json::json!(v),
             Some(Value::Integer(v)) => serde_json::json!(v),
-            Some(Value::Float(v)) => serde_json::json!(v),
+            Some(Value::Float(v)) => serde_json::json!(normalize_float_zero(*v)),
             Some(Value::Boolean(v)) => serde_json::json!(v),
             Some(Value::Strings(v)) => serde_json::json!(v.values),
             Some(Value::Datetime(v)) => serde_json::json!(
@@ -706,7 +625,13 @@ fn indexed_properties(record: &LpgRecord) -> Result<serde_json::Value, Status> {
             ),
             _ => continue,
         };
-        properties.insert(property_path(name), value);
+        // Tantivy coerces numeric types, so keep integer and float values on distinct paths.
+        let path = match property.value.as_ref() {
+            Some(Value::Integer(_)) => format!("{}_int", property_path(name)),
+            Some(Value::Float(_)) => format!("{}_float", property_path(name)),
+            _ => property_path(name),
+        };
+        properties.insert(path, value);
     }
     Ok(serde_json::json!({
         "kind": record.key.as_ref().map(|key| key.kind).unwrap_or_default(),
@@ -718,16 +643,79 @@ fn indexed_properties(record: &LpgRecord) -> Result<serde_json::Value, Status> {
     }))
 }
 
+/// Projects one validated LPG node or edge into an indexer `Resource`.
+///
+/// Identity and field layout:
+///
+/// - `graph` is the shard ID. `rid` is the index resource UUID, not the
+///   client-supplied `(record.key.kind, record.key.id)`. Callers derive a
+///   deterministic UUIDv5 (32 lowercase hex digits) from the graph and client
+///   key. `Resource.resource.uuid` and every indexed field/paragraph belong
+///   to this `rid`.
+/// - `a/lpg_record_v1` contains the complete protobuf record encoded as
+///   standard base64. Its text field ID is `{rid}/a/lpg_record_v1`; it has no
+///   paragraph. Tokenization is skipped: this field is for record hydration,
+///   not keyword search.
+/// - The JSON field `a/lpg_record_v1` indexes `kind`, `labels`,
+///   `source`, `target`, `edge_type`, and supported scalar/list properties.
+///   Property names become `p_{hex UTF-8 bytes}` under `properties`, with an
+///   `_int` or `_float` suffix for numeric values to preserve their types; null and
+///   range values are only retained in the encoded record. JSON results are
+///   resource UUIDs for record filtering.
+///   Taxonomy properties use property-namespaced facets on the same JSON
+///   document; their original paths remain in the encoded record.
+/// - Each text property uses field `t/{property_path(name)}`. Chunks are joined
+///   by newlines and each paragraph ID is `{rid}/{field}/{start}-{end}`.
+///   Offsets are half-open Unicode scalar-value offsets into the joined text;
+///   the newline advances the next start by one. The paragraph's `index` is
+///   the chunk index. An embedding, if present, is indexed in the selected
+///   vectorset with *the same ID* as its paragraph, so keyword and vector
+///   hits identify the same chunk. For example, property `title` with chunks
+///   `["Hi", "fox"]` uses field `t/p_7469746c65` and paragraph/vector IDs
+///   `{rid}/t/p_7469746c65/0-2` and `{rid}/t/p_7469746c65/3-6`.
+/// - Every chunk paragraph and vector carries one label,
+///   `/lpg/{node|edge}/{property_path(name)}` (see `chunk_label`). Search
+///   filters kind and property with this label (a facet in the paragraph
+///   index, a label posting list in the vector index) instead of joining
+///   against JSON resource UUIDs, which is orders of magnitude slower for
+///   large graphs. The UUID join is only used for property-value filters.
+/// - An edge additionally creates one relation in `a/metadata`: its source
+///   and target values are the client node IDs (not their resource UUIDs),
+///   its relation label is the edge type, and its owning resource is the edge
+///   `rid`. Facets include `/lpg/edge/{rid}` and
+///   `/lpg/type/{edge|source|target}/{base64url-no-pad UTF-8 type}`; source
+///   and target facets use the respective endpoint labels. Nodes have no
+///   relation entry.
+///
+/// Retrieval depends on these IDs: key lookup derives the resource UUID directly;
+/// find obtains UUIDs from JSON. Both read and decode `{rid}/a/lpg_record_v1`.
+/// Chunk search filters by chunk label (plus JSON resource UUIDs when
+/// property-value filters are given), combines paragraph and vector hits by their
+/// shared ID, then hydrates the record and matches the field and offsets back
+/// to the original property and chunk. Expansion matches client node IDs in
+/// the relation index, uses the edge resource UUID to hydrate each edge, and
+/// derives neighbor resource IDs from their keys. Shortest path uses the same
+/// relation-candidate and record-resolution mechanisms.
+///
+/// The `*_to_delete` entries replace the previous projection for this `rid`
+/// across text, JSON, paragraphs and all vectorsets; edge relations are
+/// replaced by their `a/metadata` field.
 fn project(
     graph: &str,
     record: &LpgRecord,
     rid: &str,
     vectorset: Option<&str>,
-    fence: &str,
     endpoint_labels: Option<(&[String], &[String])>,
 ) -> Result<Resource, Status> {
+    let mut taxonomy_facets = Vec::new();
+    for (name, property) in &record.properties {
+        if let Some(lpg_property::Value::Taxonomy(value)) = &property.value {
+            for path in &value.paths {
+                taxonomy_facets.push(crate::lpg::taxonomy_facet(name, path)?);
+            }
+        }
+    }
     let encoded = STANDARD.encode(record.encode_to_vec());
-    let end = i32::try_from(encoded.len()).map_err(|_| Status::invalid_argument("record is too large"))?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| Status::internal(e.to_string()))?;
@@ -791,25 +779,8 @@ fn project(
         json_fields: HashMap::from([(
             FIELD.to_owned(),
             JsonFieldValue {
-                value: {
-                    let mut json = indexed_properties(record)?;
-                    json["fence"] = serde_json::Value::String(fence.into());
-                    json.to_string()
-                },
-            },
-        )]),
-        paragraphs: HashMap::from([(
-            FIELD.to_owned(),
-            IndexParagraphs {
-                paragraphs: HashMap::from([(
-                    format!("{rid}/{FIELD}/0-{end}"),
-                    IndexParagraph {
-                        field: FIELD.to_owned(),
-                        start: 0,
-                        end,
-                        ..Default::default()
-                    },
-                )]),
+                value: indexed_properties(record)?.to_string(),
+                facets: taxonomy_facets,
             },
         )]),
         texts_to_delete: vec![rid.to_owned()],
@@ -822,6 +793,7 @@ fn project(
     };
     for (property_name, property) in &record.text_properties {
         let field = format!("t/{}", property_path(property_name));
+        let label = chunk_label(record.key.as_ref().unwrap().kind, Some(property_name));
         resource.texts.insert(
             field.clone(),
             TextInformation {
@@ -844,6 +816,7 @@ fn project(
                 start: pstart,
                 end: pend,
                 index: index as u64,
+                labels: vec![label.clone()],
                 ..Default::default()
             };
             if let Some(embedding) = property.embeddings.get(index) {
@@ -919,9 +892,110 @@ fn apply_text_patch(record: &mut LpgRecord, patches: HashMap<String, LpgTextProp
 
 #[tonic::async_trait]
 impl NidxLpg for LpgServer {
+    async fn create_graph(&self, request: Request<CreateGraphRequest>) -> Result<Response<GraphInfo>, Status> {
+        let req = request.into_inner();
+        let tenant = tenant_id(&req.tenant_id)?;
+        if req.vectorsets_configs.is_empty() {
+            return Err(Status::invalid_argument("at least one vectorset is required"));
+        }
+        let mut configs = Vec::with_capacity(req.vectorsets_configs.len());
+        for (name, config) in &req.vectorsets_configs {
+            if name.is_empty() {
+                return Err(Status::invalid_argument("vectorset names must be nonempty"));
+            }
+            configs.push((
+                name.clone(),
+                VectorConfig::from_paragraph_proto(config.clone())
+                    .map_err(|error| Status::invalid_argument(error.to_string()))?,
+            ));
+        }
+        let info = GraphInfo {
+            tenant_id: tenant.to_string(),
+            vectorsets_configs: req.vectorsets_configs,
+        };
+        let mut tx = self.meta.transaction().await.map_err(NidxError::from)?;
+        LpgGraph::lock(&mut *tx, tenant).await.map_err(NidxError::from)?;
+        match LpgGraph::get(&mut *tx, tenant).await {
+            Ok(existing) => {
+                Shard::get(&mut *tx, existing.shard_id).await.map_err(NidxError::from)?;
+                if graph_info(&existing)? != info {
+                    return Err(Status::failed_precondition(
+                        "tenant graph already exists with different configuration",
+                    ));
+                }
+            }
+            Err(sqlx::Error::RowNotFound) => {
+                let shard = super::shards::create_shard_in_transaction(&mut tx, tenant, configs).await?;
+                LpgGraph {
+                    tenant_id: tenant,
+                    shard_id: shard.id,
+                    configuration: info.encode_to_vec(),
+                }
+                .create(&mut *tx)
+                .await
+                .map_err(NidxError::from)?;
+            }
+            Err(error) => return Err(NidxError::from(error).into()),
+        }
+        tx.commit().await.map_err(NidxError::from)?;
+        Ok(Response::new(info))
+    }
+
+    async fn get_graph(&self, request: Request<GraphRequest>) -> Result<Response<GraphInfo>, Status> {
+        let tenant = tenant_id(&request.into_inner().tenant_id)?;
+        let graph = LpgGraph::get(&self.meta.pool, tenant).await.map_err(NidxError::from)?;
+        Shard::get(&self.meta.pool, graph.shard_id)
+            .await
+            .map_err(NidxError::from)?;
+        Ok(Response::new(graph_info(&graph)?))
+    }
+
+    async fn list_graphs(&self, request: Request<ListGraphsRequest>) -> Result<Response<ListGraphsResponse>, Status> {
+        let req = request.into_inner();
+        let page_size = if req.page_size == 0 { 100 } else { req.page_size };
+        if page_size > 1000 {
+            return Err(Status::invalid_argument("graph page size must be at most 1000"));
+        }
+        let after = if req.page_token.is_empty() {
+            None
+        } else {
+            Some(tenant_id(&req.page_token)?)
+        };
+        let mut graphs = LpgGraph::list(&self.meta.pool, after, i64::from(page_size) + 1)
+            .await
+            .map_err(NidxError::from)?;
+        let next_page_token = if graphs.len() > page_size as usize {
+            graphs.truncate(page_size as usize);
+            graphs.last().unwrap().tenant_id.to_string()
+        } else {
+            String::new()
+        };
+        let graphs = graphs.iter().map(graph_info).collect::<Result<Vec<_>, _>>()?;
+        Ok(Response::new(ListGraphsResponse {
+            graphs,
+            next_page_token,
+        }))
+    }
+
+    async fn delete_graph(&self, request: Request<GraphRequest>) -> Result<Response<EmptyQuery>, Status> {
+        let tenant = tenant_id(&request.into_inner().tenant_id)?;
+        let mut tx = self.meta.transaction().await.map_err(NidxError::from)?;
+        LpgGraph::lock(&mut *tx, tenant).await.map_err(NidxError::from)?;
+        match LpgGraph::get(&mut *tx, tenant).await {
+            Ok(graph) => {
+                super::shards::delete_shard_in_transaction(&mut tx, graph.shard_id).await?;
+                LpgGraph::delete(&mut *tx, tenant).await.map_err(NidxError::from)?;
+            }
+            Err(sqlx::Error::RowNotFound) => {}
+            Err(error) => return Err(NidxError::from(error).into()),
+        }
+        tx.commit().await.map_err(NidxError::from)?;
+        Ok(Response::new(EmptyQuery {}))
+    }
+
     async fn bulk_load(&self, request: Request<BulkLoadRequest>) -> Result<Response<LpgOperationResponse>, Status> {
         let req = request.into_inner();
-        let graph = self.graph(&req.graph_id).await?;
+        let graph = self.graph(&req.tenant_id).await?;
         let lock = self.graph_lock(&graph).await;
         let _guard = lock.lock().await;
         let order = bulk_order(&req.records, &req.endpoint_labels)?;
@@ -935,8 +1009,23 @@ impl NidxLpg for LpgServer {
             (key.kind == LpgRecordKind::LpgNode as i32).then(|| (key.id.clone(), record.labels.clone()))
         }));
         let mut prepared = Vec::with_capacity(req.records.len());
+        let keys = req.records.iter().map(|record| record.key.clone().unwrap()).collect();
+        let mut existing = self
+            .resolve_records(&graph, keys)
+            .await?
+            .into_iter()
+            .map(|resolved| {
+                let key = resolved.key.as_ref().unwrap();
+                ((key.kind, key.id.clone()), resolved)
+            })
+            .collect::<HashMap<_, _>>();
         for record in &req.records {
-            prepared.push(self.prepare_record(&graph, record, Some(&node_labels)).await?);
+            let key = record.key.as_ref().unwrap();
+            let rid = resource_id(&graph, key)?;
+            if let Some(existing) = existing.remove(&(key.kind, key.id.clone())) {
+                validate_immutable_types(&existing.labels, existing.edge_type.as_deref(), record)?;
+            }
+            prepared.push(self.prepare_record(&graph, record, &rid, Some(&node_labels)).await?);
         }
         let resources = order
             .into_iter()
@@ -979,7 +1068,7 @@ impl NidxLpg for LpgServer {
     ) -> Result<Response<SearchChunksResponse>, Status> {
         let mut req = request.into_inner();
         validate_search(&req)?;
-        let graph = self.graph(&req.graph_id).await?;
+        let graph = self.graph(&req.tenant_id).await?;
         if !req.vector.is_empty() {
             let (name, dimension) = self.vector_configuration(&graph, &req.vectorset).await?;
             if req.vector.len() != dimension {
@@ -989,33 +1078,46 @@ impl NidxLpg for LpgServer {
             }
             req.vectorset = name;
         }
-        req.graph_id = graph;
         let mut client = NidxSearcherClient::new(endpoint(&self.endpoints()?.searcher_address)?.connect_lazy());
-        client.lpg_search_chunks(req).await
+        client
+            .lpg_search_chunks(ShardSearchChunksRequest {
+                shard_id: graph,
+                query: Some(req),
+            })
+            .await
     }
 
     async fn find_records(
         &self,
         request: Request<FindRecordsRequest>,
     ) -> Result<Response<FindRecordsResponse>, Status> {
-        let req = request.into_inner();
+        let mut req = request.into_inner();
         find_filter(&req)?;
         if !(1..=1000).contains(&req.page_size) {
             return Err(Status::invalid_argument("page_size must be between 1 and 1000"));
         }
-        let graph = self.graph(&req.graph_id).await?;
+        req.tenant_id = tenant_id(&req.tenant_id)?.to_string();
+        let graph = self.graph(&req.tenant_id).await?;
         let mut client = NidxSearcherClient::new(endpoint(&self.endpoints()?.searcher_address)?.connect_lazy());
         client
-            .lpg_find_records(FindRecordsRequest { graph_id: graph, ..req })
+            .lpg_find_records(ShardFindRecordsRequest {
+                shard_id: graph,
+                query: Some(req),
+            })
             .await
     }
 
     async fn expand(&self, request: Request<ExpandRequest>) -> Result<Response<ExpandResponse>, Status> {
         let req = request.into_inner();
         expand_filter(&req)?;
-        let graph = self.graph(&req.graph_id).await?;
+        let graph = self.graph(&req.tenant_id).await?;
         let mut client = NidxSearcherClient::new(endpoint(&self.endpoints()?.searcher_address)?.connect_lazy());
-        client.lpg_expand(ExpandRequest { graph_id: graph, ..req }).await
+        client
+            .lpg_expand(ShardExpandRequest {
+                shard_id: graph,
+                query: Some(req),
+            })
+            .await
     }
 
     async fn shortest_path(
@@ -1024,10 +1126,13 @@ impl NidxLpg for LpgServer {
     ) -> Result<Response<ShortestPathResponse>, Status> {
         let req = request.into_inner();
         validate_shortest_path(&req)?;
-        let graph = self.graph(&req.graph_id).await?;
+        let graph = self.graph(&req.tenant_id).await?;
         let mut client = NidxSearcherClient::new(endpoint(&self.endpoints()?.searcher_address)?.connect_lazy());
         client
-            .lpg_shortest_path(ShortestPathRequest { graph_id: graph, ..req })
+            .lpg_shortest_path(ShardShortestPathRequest {
+                shard_id: graph,
+                query: Some(req),
+            })
             .await
     }
 
@@ -1041,7 +1146,7 @@ impl NidxLpg for LpgServer {
                 "operations must contain between 1 and {MAX_LPG_OPERATIONS} items"
             )));
         }
-        let graph = self.graph(&req.graph_id).await?;
+        let graph = self.graph(&req.tenant_id).await?;
         let lock = self.graph_lock(&graph).await;
         let _guard = lock.lock().await;
         let mut results = Vec::with_capacity(req.operations.len());
@@ -1076,14 +1181,14 @@ impl NidxLpg for LpgServer {
 
     async fn get_records(&self, request: Request<GetRecordsRequest>) -> Result<Response<GetRecordsResponse>, Status> {
         let req = request.into_inner();
-        let graph = self.graph(&req.graph_id).await?;
+        let graph = self.graph(&req.tenant_id).await?;
         for key in &req.keys {
-            resource_id(&graph, key)?;
+            validate_key(key)?;
         }
         let mut client = NidxSearcherClient::new(endpoint(&self.endpoints()?.searcher_address)?.connect_lazy());
         client
-            .lpg_get_records(GetRecordsRequest {
-                graph_id: graph,
+            .lpg_get_records(ShardGetRecordsRequest {
+                shard_id: graph,
                 keys: req.keys,
             })
             .await
@@ -1384,25 +1489,22 @@ mod tests {
             kind: LpgRecordKind::LpgEdge as i32,
             id: "x/y".into(),
         };
-        assert_ne!(
-            resource_id("graph1", &node_key).unwrap(),
-            resource_id("graph1", &edge_key).unwrap()
-        );
-        assert_ne!(
-            resource_id("graph1", &node_key).unwrap(),
-            resource_id("graph2", &node_key).unwrap()
-        );
         let node = LpgRecord {
             key: Some(node_key),
             labels: vec!["Entity".into(), "Product".into()],
             ..Default::default()
         };
         validate_record(&node).unwrap();
-        let rid = resource_id("graph1", node.key.as_ref().unwrap()).unwrap();
-        let resource = project("graph1", &node, &rid, None, "test-fence", None).unwrap();
+        let rid = Uuid::new_v4().simple().to_string();
+        let resource = project("graph1", &node, &rid, None, None).unwrap();
         assert_eq!(
             LpgRecord::decode(STANDARD.decode(&resource.texts[FIELD].text).unwrap().as_slice()).unwrap(),
             node
+        );
+        assert!(resource.paragraphs.is_empty());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&resource.json_fields[FIELD].value).unwrap(),
+            indexed_properties(&node).unwrap()
         );
         assert_eq!(resource.texts_to_delete, vec![rid]);
         let invalid = LpgRecord {
@@ -1453,11 +1555,13 @@ mod tests {
         };
         let mut reordered = node.clone();
         reordered.labels.reverse();
-        assert!(validate_immutable_types(&node, &reordered).is_ok());
+        assert!(validate_immutable_types(&node.labels, node.edge_type.as_deref(), &reordered).is_ok());
         let mut changed_node = node.clone();
         changed_node.labels = vec!["Product".into()];
         assert_eq!(
-            validate_immutable_types(&node, &changed_node).unwrap_err().code(),
+            validate_immutable_types(&node.labels, node.edge_type.as_deref(), &changed_node)
+                .unwrap_err()
+                .code(),
             tonic::Code::FailedPrecondition
         );
         let edge = LpgRecord {
@@ -1472,10 +1576,12 @@ mod tests {
         };
         let mut changed_edge = edge.clone();
         changed_edge.target = Some("c".into());
-        assert!(validate_immutable_types(&edge, &changed_edge).is_ok());
+        assert!(validate_immutable_types(&edge.labels, edge.edge_type.as_deref(), &changed_edge).is_ok());
         changed_edge.edge_type = Some("SUPPLIES".into());
         assert_eq!(
-            validate_immutable_types(&edge, &changed_edge).unwrap_err().code(),
+            validate_immutable_types(&edge.labels, edge.edge_type.as_deref(), &changed_edge)
+                .unwrap_err()
+                .code(),
             tonic::Code::FailedPrecondition
         );
     }
@@ -1494,17 +1600,9 @@ mod tests {
         };
         let source_labels = vec!["Product".to_string(), "Sellable".to_string()];
         let target_labels = vec!["Client".to_string()];
-        let rid = resource_id("graph", edge.key.as_ref().unwrap()).unwrap();
+        let rid = Uuid::new_v4().simple().to_string();
 
-        let resource = project(
-            "graph",
-            &edge,
-            &rid,
-            None,
-            "test-fence",
-            Some((&source_labels, &target_labels)),
-        )
-        .unwrap();
+        let resource = project("graph", &edge, &rid, None, Some((&source_labels, &target_labels))).unwrap();
         let relations = &resource.field_relations[RELATION_FIELD].relations;
         assert_eq!(relations.len(), 1);
         let relation = relations[0].relation.as_ref().unwrap();
@@ -1609,7 +1707,9 @@ mod tests {
             ..Default::default()
         };
         let json = indexed_properties(&record).unwrap();
-        assert_eq!(json["properties"][property_path("a.b/猫")], 42);
+        assert_eq!(json["kind"], LpgRecordKind::LpgNode as i32);
+        assert!(json.get("id").is_none());
+        assert_eq!(json["properties"][format!("{}_int", property_path("a.b/猫"))], 42);
         assert!(json["properties"].get(property_path("unset")).is_none());
         let filter = LpgPropertyFilter {
             property: "a.b/猫".into(),
@@ -1661,9 +1761,10 @@ mod tests {
             ..Default::default()
         };
         validate_record(&record).unwrap();
-        let rid = resource_id("graph", record.key.as_ref().unwrap()).unwrap();
-        let resource = project("graph", &record, &rid, Some("v"), "test-fence", None).unwrap();
+        let rid = Uuid::new_v4().simple().to_string();
+        let resource = project("graph", &record, &rid, Some("v"), None).unwrap();
         assert!(resource.texts[FIELD].skip_tokenization);
+        assert!(!resource.paragraphs.contains_key(FIELD));
         let field = format!("t/{}", property_path("desc"));
         assert!(!resource.texts[&field].skip_tokenization);
         let paragraphs = &resource.paragraphs[&field].paragraphs;
