@@ -291,10 +291,6 @@ def inline_content_type(content_type: str) -> str | None:
     return base
 
 
-def is_inline_safe(content_type: str) -> bool:
-    return inline_content_type(content_type) is not None
-
-
 async def download_api(sf: StorageField, range_request: str | None = None, inline: bool = False):
     metadata: ObjectMetadata | None = await sf.exists()
     if metadata is None:

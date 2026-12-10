@@ -24,7 +24,6 @@ from httpx import AsyncClient
 from nucliadb.ingest.orm.resource import Resource
 from nucliadb.reader.api.v1.download import (
     inline_content_type,
-    is_inline_safe,
     parse_media_range,
     safe_http_header_encode,
 )
@@ -262,8 +261,8 @@ async def test_resource_download_field_file_content_disposition(
         ("audio/x-wav", True),
     ],
 )
-def test_is_inline_safe(content_type, expected):
-    assert is_inline_safe(content_type) is expected
+def test_inline_content_type_allowed(content_type, expected):
+    assert (inline_content_type(content_type) is not None) is expected
 
 
 @pytest.mark.parametrize(
