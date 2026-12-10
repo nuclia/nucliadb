@@ -123,6 +123,28 @@ NUCLIA_LEARNING_CHAT_HISTORY_HEADER = "NUCLIA-LEARNING-CHAT-HISTORY"
 predict_observer = metrics.Observer(
     "predict_engine",
     labels={"type": ""},
+    buckets=[
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.075,
+        0.1,
+        0.25,
+        0.5,
+        0.75,
+        1.0,
+        2.5,
+        5.0,
+        7.5,
+        10.0,
+        15.0,
+        20.0,
+        30.0,
+        45.0,
+        60.0,
+        metrics.INF,
+    ],
     error_mappings={
         "over_limits": LimitsExceededError,
         "predict_api_error": SendToPredictError,
@@ -434,7 +456,7 @@ class PredictEngine:
         return SummarizedResponse.model_validate(data)
 
     @predict_observer.wrap({"type": "rerank"})
-    async def rerank(self, kbid: str, item: RerankModel) -> RerankResponse:
+    async def rerank(self, kbid: str, item: RerankModel, timeout: float = 60) -> RerankResponse:
         try:
             self.check_nua_key_is_configured_for_onprem()
         except NUAKeyMissingError:
@@ -446,6 +468,7 @@ class PredictEngine:
             url=self.get_predict_url(RERANK, kbid),
             json=item.model_dump(),
             headers=self.get_predict_headers(kbid),
+            timeout=aiohttp.ClientTimeout(total=timeout),
         )
         await self.check_response(kbid, resp, expected_status=200)
         data = await resp.json()
@@ -604,7 +627,7 @@ class DummyPredictEngine(PredictEngine):
             response.resources[rid] = SummarizedResource(summary="\n\n".join(rsummary), tokens=10)
         return response
 
-    async def rerank(self, kbid: str, item: RerankModel) -> RerankResponse:
+    async def rerank(self, kbid: str, item: RerankModel, timeout: float = 60) -> RerankResponse:
         self.calls.append(("rerank", (kbid, item)))
         # as we don't have information about the retrieval scores, return a
         # random score given by the dict iteration

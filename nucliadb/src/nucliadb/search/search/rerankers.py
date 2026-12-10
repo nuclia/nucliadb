@@ -25,6 +25,7 @@ from typing import assert_never
 
 from nucliadb.search.predict import ProxiedPredictAPIError, SendToPredictError
 from nucliadb.search.search.query_parser import models as parser_models
+from nucliadb.search.settings import settings
 from nucliadb.search.utilities import get_predict
 from nucliadb_models.internal.predict import RerankModel
 from nucliadb_models.search import (
@@ -148,8 +149,11 @@ class PredictReranker(Reranker):
             context=context,
         )
         try:
-            response = await predict.rerank(options.kbid, request)
+            response = await predict.rerank(
+                options.kbid, request, timeout=settings.predict_reranker_timeout
+            )
         except (SendToPredictError, ProxiedPredictAPIError):
+            logger.info("Predict reranker failed, falling back to original order", exc_info=True)
             # predict failed, we can't rerank
             reranked = [
                 RankedItem(
