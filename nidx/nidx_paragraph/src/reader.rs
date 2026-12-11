@@ -109,24 +109,21 @@ impl ParagraphReaderService {
         let mut time_tracker = TimeTracker::start();
 
         let text = &request.body;
-        let results = request.result_per_page as usize;
         let (keyword_query, termc, fuzzy_query) = search_query(request, prefilter, &self.index, &self.schema);
         let facets = request.facets();
         debug!("Query parsing took {:?}", time_tracker.checkpoint());
 
         let searcher = Searcher {
             request,
-            results,
+            top_k: request.top_k,
             facets,
             text,
             only_faceted: request.only_faceted,
         };
-        // println!("Regular search with query: {:#?}", keyword_query);
         let mut response = searcher.do_search(termc.clone(), keyword_query, self, request.min_score)?;
         debug!("Keyword search took {:?}", time_tracker.checkpoint());
 
-        if response.results.is_empty() && request.result_per_page > 0 && request.min_score == 0 as f32 {
-            // println!("Fuzzy search with query: {:#?}", fuzzy_query);
+        if response.results.is_empty() && request.top_k > 0 && request.min_score == 0 as f32 {
             let fuzzied = searcher.do_search(termc, fuzzy_query, self, request.min_score)?;
             response = fuzzied;
             debug!("Fallback fuzzy query took {:?}", time_tracker.checkpoint());
@@ -220,7 +217,7 @@ impl Iterator for BatchProducer {
 
 struct Searcher<'a> {
     request: &'a ParagraphSearchRequest,
-    results: usize,
+    top_k: usize,
     facets: Vec<Facet>,
     text: &'a str,
     only_faceted: bool,
@@ -266,7 +263,7 @@ impl Searcher<'_> {
             }))
         } else if self.facets.is_empty() {
             // Only query no facets
-            let extra_result = self.results + 1;
+            let extra_result = self.top_k + 1;
             match self.request.order {
                 Some(order) => {
                     let sort_field = order.sort_by();
@@ -281,7 +278,7 @@ impl Searcher<'_> {
                         termc: termc.get_termc(),
                         text_service: service,
                         query: self.text,
-                        results_per_page: self.results as i32,
+                        results_per_page: self.top_k as i32,
                         searcher,
                         sort_field,
                     }))
@@ -298,14 +295,14 @@ impl Searcher<'_> {
                         termc: termc.get_termc(),
                         text_service: service,
                         query: self.text,
-                        results_per_page: self.results as i32,
+                        results_per_page: self.top_k as i32,
                         searcher,
                         min_score,
                     }))
                 }
             }
         } else {
-            let extra_result = self.results + 1;
+            let extra_result = self.top_k + 1;
 
             match self.request.order {
                 Some(order) => {
@@ -321,7 +318,7 @@ impl Searcher<'_> {
                         termc: termc.get_termc(),
                         text_service: service,
                         query: self.text,
-                        results_per_page: self.results as i32,
+                        results_per_page: self.top_k as i32,
                         searcher,
                         sort_field,
                     }))
@@ -338,7 +335,7 @@ impl Searcher<'_> {
                         termc: termc.get_termc(),
                         text_service: service,
                         query: self.text,
-                        results_per_page: self.results as i32,
+                        results_per_page: self.top_k as i32,
                         searcher,
                         min_score,
                     }))
