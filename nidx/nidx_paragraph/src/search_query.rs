@@ -31,32 +31,32 @@ use crate::schema::ParagraphSchema;
 use crate::set_query::SetQuery;
 
 // Used to identify the terms matched by tantivy
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct TermCollector {
-    pub eterms: HashSet<String>,
-    pub fterms: HashMap<DocId, Vec<(Arc<InvertedIndexReader>, u64)>>,
+    exact_terms: HashSet<String>,
+    fuzzy_terms: HashMap<DocId, Vec<(Arc<InvertedIndexReader>, u64)>>,
 }
-impl Default for TermCollector {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+
 impl TermCollector {
     pub fn new() -> TermCollector {
-        TermCollector {
-            fterms: HashMap::new(),
-            eterms: HashSet::new(),
-        }
+        TermCollector::default()
     }
-    pub fn log_eterm(&mut self, term: String) {
-        self.eterms.insert(term);
+
+    pub fn log_exact_term(&mut self, term: String) {
+        self.exact_terms.insert(term);
     }
-    pub fn log_fterm(&mut self, doc: DocId, data: (Arc<InvertedIndexReader>, u64)) {
-        self.fterms.entry(doc).or_default().push(data);
+
+    pub fn exact_terms(self) -> Vec<String> {
+        self.exact_terms.into_iter().collect()
     }
-    pub fn get_fterms(&self, doc: DocId) -> Vec<String> {
+
+    pub fn log_fuzzy_term(&mut self, doc: DocId, data: (Arc<InvertedIndexReader>, u64)) {
+        self.fuzzy_terms.entry(doc).or_default().push(data);
+    }
+
+    pub fn get_fuzzy_terms(&self, doc: DocId) -> Vec<String> {
         let mut terms = Vec::new();
-        for (index, term) in self.fterms.get(&doc).iter().flat_map(|v| v.iter()).cloned() {
+        for (index, term) in self.fuzzy_terms.get(&doc).iter().flat_map(|v| v.iter()).cloned() {
             let term_dict = index.terms();
             let mut term_s = vec![];
             let found = term_dict.ord_to_term(term, &mut term_s).unwrap_or(false);

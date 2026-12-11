@@ -177,7 +177,7 @@ impl From<SearchIntResponse<'_>> for ParagraphSearchResponse {
                     let sort_value = score.as_ref().map(|s| SortValue::Date(datetime_utc_to_timestamp(s)));
 
                     let index = doc.get_first(schema.index).unwrap().as_u64().unwrap();
-                    let mut terms: Vec<_> = response.termc.get_fterms(doc_address.doc_id).into_iter().collect();
+                    let mut terms: Vec<_> = response.termc.get_fuzzy_terms(doc_address.doc_id).into_iter().collect();
                     terms.sort();
                     let result = ParagraphResult {
                         uuid,
@@ -210,7 +210,7 @@ impl From<SearchIntResponse<'_>> for ParagraphSearchResponse {
             total,
             query: response.query.to_string(),
             next_page,
-            ematches: response.termc.eterms.into_iter().collect(),
+            ematches: response.termc.exact_terms(),
         }
     }
 }
@@ -272,7 +272,7 @@ impl From<SearchBm25Response<'_>> for ParagraphSearchResponse {
                         .to_string();
 
                     let index = doc.get_first(schema.index).unwrap().as_u64().unwrap();
-                    let mut terms: Vec<_> = response.termc.get_fterms(doc_address.doc_id).into_iter().collect();
+                    let mut terms: Vec<_> = response.termc.get_fuzzy_terms(doc_address.doc_id).into_iter().collect();
                     terms.sort();
                     let result = ParagraphResult {
                         uuid,
@@ -305,7 +305,7 @@ impl From<SearchBm25Response<'_>> for ParagraphSearchResponse {
             next_page,
             total,
             query: response.query.to_string(),
-            ematches: response.termc.eterms.into_iter().collect(),
+            ematches: response.termc.exact_terms(),
         }
     }
 }

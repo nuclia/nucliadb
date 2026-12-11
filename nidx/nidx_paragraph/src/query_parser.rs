@@ -74,7 +74,7 @@ impl<'a> Parser<'a> {
         for token in tokenized.iter() {
             match token {
                 Token::Literal(value) | Token::Quoted(value) => {
-                    term_collector.log_eterm(value.to_string());
+                    term_collector.log_exact_term(value.to_string());
                 }
                 Token::Excluded(_) => {}
             }

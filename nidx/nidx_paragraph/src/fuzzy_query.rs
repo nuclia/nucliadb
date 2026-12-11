@@ -103,7 +103,7 @@ where
                     break;
                 }
                 for &doc in docs {
-                    termc.log_fterm(doc, (inverted_index.clone(), term_key));
+                    termc.log_fuzzy_term(doc, (inverted_index.clone(), term_key));
                     doc_bitset.insert(doc);
                 }
                 block_segment_postings.advance();
