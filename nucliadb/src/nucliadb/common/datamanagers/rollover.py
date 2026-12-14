@@ -20,7 +20,7 @@
 import logging
 from collections.abc import AsyncGenerator
 
-import orjson
+import meteorjson
 from pydantic import BaseModel
 
 from nucliadb.common.maindb.driver import Transaction
@@ -117,14 +117,14 @@ async def add_indexed(
     indexed = KB_ROLLOVER_RESOURCES_INDEXED.format(kbid=kbid, resource=resource_id)
     data = [shard_id, modification_time]
     await txn.delete(to_index)
-    await txn.set(indexed, orjson.dumps(data))
+    await txn.set(indexed, meteorjson.dumps(data))
 
 
 async def get_indexed_data(txn: Transaction, *, kbid: str, resource_id: str) -> tuple[str, int] | None:
     key = KB_ROLLOVER_RESOURCES_INDEXED.format(kbid=kbid, resource=resource_id)
     val = await txn.get(key)
     if val is not None:
-        data = orjson.loads(val)
+        data = meteorjson.loads(val)
         shard_id: str = data[0]
         modification_time: int = data[1]
         return shard_id, modification_time
@@ -161,7 +161,7 @@ async def _get_batch_indexed_data(*, kbid, batch: list[str]) -> list[tuple[str, 
         if val is not None:
             shard_id: str
             modification_time: int
-            shard_id, modification_time = orjson.loads(val)
+            shard_id, modification_time = meteorjson.loads(val)
             data = (shard_id, modification_time)
             results.append((key.split("/")[-1], data))
     return results

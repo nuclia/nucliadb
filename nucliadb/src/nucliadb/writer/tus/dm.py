@@ -21,7 +21,7 @@ import time
 from typing import Any
 
 import backoff
-import orjson
+import meteorjson
 from redis import asyncio as aioredis
 from starlette.requests import Request
 
@@ -56,7 +56,7 @@ class FileDataManager:
             if not data:
                 self._data = {}
             else:
-                self._data = orjson.loads(data)
+                self._data = meteorjson.loads(data)
                 self._loaded = True
 
     def protect(self, request: Request):
@@ -80,7 +80,7 @@ class FileDataManager:
             raise Exception("Not initialized")
         assert self._data is not None
         self._data["last_activity"] = time.time()
-        value = orjson.dumps(self._data)
+        value = meteorjson.dumps(self._data)
         DATA[self.key] = value
 
     async def update(self, **kwargs):
@@ -165,7 +165,7 @@ class RedisFileDataManager(FileDataManager):
             if not data:
                 self._data = {}
             else:
-                self._data = orjson.loads(data)
+                self._data = meteorjson.loads(data)
                 self._loaded = True
 
     @backoff.on_exception(
@@ -176,7 +176,7 @@ class RedisFileDataManager(FileDataManager):
             raise Exception("Not initialized")
         assert self._data is not None
         self._data["last_activity"] = time.time()
-        value = orjson.dumps(self._data)
+        value = meteorjson.dumps(self._data)
         await self.redis.set(self.key, value, ex=self._ttl)
 
     @backoff.on_exception(
