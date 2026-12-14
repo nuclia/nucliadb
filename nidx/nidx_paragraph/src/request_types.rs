@@ -32,16 +32,17 @@ pub struct SearchAfter {
 
 #[derive(Clone, Default)]
 pub struct ParagraphSearchRequest {
-    pub uuid: String,
     pub body: String,
     pub order: Option<nidx_protos::OrderBy>,
     pub faceted: Option<nidx_protos::Faceted>,
-    pub result_per_page: i32,
-    pub with_duplicates: bool,
+    pub top_k: usize,
+
+    /// Skip paragraphs from the same field that have exactly the same text
+    pub skip_duplicates: bool,
+
     pub only_faceted: bool,
     pub advanced_query: Option<String>,
     pub min_score: f32,
-    pub security: Option<nidx_protos::utils::Security>,
 
     pub filtering_formula: Option<BooleanExpression<String>>,
     /// Whether to do an OR/AND between prefilter results and filtering_formula

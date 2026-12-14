@@ -209,6 +209,7 @@ fn compute_paragraphs_request(
         return Ok(None);
     }
 
+    let top_k = std::cmp::max(0i32, search_request.result_per_page) as usize;
     let search_after = if let Some(request_after) = &search_request.search_after {
         let tiebreaker_shard = Uuid::from_slice(&request_after.shard_id)?;
         Some(nidx_paragraph::SearchAfter {
@@ -224,16 +225,14 @@ fn compute_paragraphs_request(
     };
 
     Ok(Some(ParagraphSearchRequest {
-        uuid: "".to_string(),
         body: search_request.body.clone(),
         order: search_request.order,
         faceted: search_request.faceted.clone(),
-        result_per_page: search_request.result_per_page,
-        with_duplicates: search_request.with_duplicates,
+        top_k,
+        skip_duplicates: !search_request.with_duplicates,
         only_faceted: search_request.only_faceted,
         advanced_query: search_request.advanced_query.clone(),
         min_score: search_request.min_score_bm25,
-        security: search_request.security.clone(),
         filtering_formula: search_request
             .paragraph_filter
             .clone()
