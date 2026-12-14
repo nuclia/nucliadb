@@ -112,6 +112,23 @@ async def test_field_copy_between_accounts_is_refused(accounts: Accounts):
         await kb_field(accounts.storage).copy("a", "b", KB_BUCKET, "indexing")
 
 
+@pytest.mark.parametrize("exists", [True, False])
+async def test_initialize_creates_only_missing_containers(accounts: Accounts, exists: bool):
+    accounts.main.initialize = AsyncMock()
+    accounts.kbs.initialize = AsyncMock()
+    accounts.main.bucket_exists = AsyncMock(return_value=exists)
+    accounts.main.bucket_create = AsyncMock()
+
+    await accounts.storage.initialize()
+
+    assert [call.args[0] for call in accounts.main.bucket_exists.await_args_list] == [
+        "deadletter",
+        "indexing",
+    ]
+    expected = [] if exists else ["deadletter", "indexing"]
+    assert [call.args[0] for call in accounts.main.bucket_create.await_args_list] == expected
+
+
 async def test_finalize_closes_both_accounts(accounts: Accounts):
     await accounts.storage.finalize()
 
