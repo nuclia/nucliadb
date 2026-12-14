@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from typing import Any
 
-import orjson
+import meteorjson
 import pydantic
 from opentelemetry import trace
 from opentelemetry.trace import format_span_id, format_trace_id
@@ -93,7 +93,7 @@ class JSONFormatter(logging.Formatter):
 
         self.fill_log_data(extra, record)
 
-        return orjson.dumps(extra, default=repr).decode("utf-8", errors="ignore")
+        return meteorjson.dumps(extra, default=repr).decode("utf-8", errors="ignore")
 
     def fill_log_data(self, data: dict[str, Any], record: logging.LogRecord) -> None:
         if "time" not in data:

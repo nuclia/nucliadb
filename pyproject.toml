@@ -19,6 +19,7 @@ members = [
 
 [tool.uv]
 default-groups = "all"
+exclude-dependencies = ["orjson"]
 managed = true
 
 [tool.uv.sources]

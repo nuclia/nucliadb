@@ -29,7 +29,7 @@ from typing import (
 )
 
 import httpx
-import orjson
+import meteorjson
 from httpx._transports.base import AsyncBaseTransport, BaseTransport
 from nuclia_models.common.consumption import Consumption, TokensDetail
 from nuclia_models.predict.run_agents import RunTextAgentsRequest, RunTextAgentsResponse
@@ -672,7 +672,7 @@ def _parse_list_of_pydantic(
             output.append(item.model_dump(by_alias=True, exclude_unset=True))
         else:
             output.append(item)
-    return orjson.dumps(output).decode("utf-8")
+    return meteorjson.dumps(output).decode("utf-8")
 
 
 def is_raw_request_content(content: Any) -> bool:
@@ -835,8 +835,8 @@ def _request_json_sync_builder(
         query_params = kwargs.pop("query_params", None)
         resp = self._request(path, method, query_params=query_params, content=content)
         try:
-            return orjson.loads(resp.content.decode())
-        except orjson.JSONDecodeError:
+            return meteorjson.loads(resp.content.decode())
+        except meteorjson.JSONDecodeError:
             if resp.status_code != 204:
                 warnings.warn(f"Response content is not valid JSON: {resp.content}")
             return None
@@ -960,8 +960,8 @@ def _request_json_async_builder(
         query_params = kwargs.pop("query_params", None)
         resp = await self._request(path, method, query_params=query_params, content=content)
         try:
-            return orjson.loads(resp.content.decode())
-        except orjson.JSONDecodeError:
+            return meteorjson.loads(resp.content.decode())
+        except meteorjson.JSONDecodeError:
             if resp.status_code != 204:
                 warnings.warn(f"Response content is not valid JSON: {resp.content}")
             return None
@@ -1149,7 +1149,7 @@ class NucliaDB(_NucliaDBBase):
         opts: dict[str, Any] = {}
         if content is not None:
             if isinstance(content, dict):
-                content = orjson.dumps(content)
+                content = meteorjson.dumps(content)
             opts["content"] = content
         if query_params is not None:
             opts["params"] = query_params
@@ -1372,7 +1372,7 @@ class NucliaDBAsync(_NucliaDBBase):
         opts: dict[str, Any] = {}
         if content is not None:
             if isinstance(content, dict):
-                content = orjson.dumps(content)
+                content = meteorjson.dumps(content)
             opts["content"] = content
         if query_params is not None:
             opts["params"] = query_params

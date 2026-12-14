@@ -17,7 +17,7 @@ import asyncio
 import logging
 from unittest.mock import MagicMock, patch
 
-import orjson
+import meteorjson
 import pydantic
 from opentelemetry.trace import format_span_id, format_trace_id
 
@@ -71,7 +71,7 @@ def test_logger_with_formatter(caplog):
     class Handler(logging.Handler):
         def emit(self, record):
             msg = self.format(record)
-            data = orjson.loads(msg)
+            data = meteorjson.loads(msg)
             outputted_records.append(data)
             assert data["foo"] == "bar", msg
             assert data["bar"] == 42, msg
@@ -100,7 +100,7 @@ def test_logger_with_access_formatter(caplog):
     class Handler(logging.Handler):
         def emit(self, record):
             msg = self.format(record)
-            data = orjson.loads(msg)
+            data = meteorjson.loads(msg)
             outputted_records.append(data)
 
     handler = Handler()
@@ -164,7 +164,7 @@ def test_logger_with_formatter_and_active_span(caplog):
     class Handler(logging.Handler):
         def emit(self, record):
             msg = self.format(record)
-            data = orjson.loads(msg)
+            data = meteorjson.loads(msg)
             outputted_records.append(data)
 
     handler = Handler()
@@ -198,7 +198,7 @@ async def test_logger_with_context(caplog):
     class Handler(logging.Handler):
         def emit(self, record):
             msg = self.format(record)
-            data = orjson.loads(msg)
+            data = meteorjson.loads(msg)
             outputted_records.append(data)
 
     handler = Handler()

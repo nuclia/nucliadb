@@ -19,7 +19,7 @@
 
 from unittest.mock import Mock
 
-import orjson
+import meteorjson
 import pytest
 from fastapi import Request
 
@@ -56,4 +56,4 @@ def http_request():
 
 async def test_get_temp_access_token(http_request):
     resp = api_router.get_temp_access_token(http_request)
-    assert "token" in orjson.loads(resp.body)
+    assert "token" in meteorjson.loads(resp.body)

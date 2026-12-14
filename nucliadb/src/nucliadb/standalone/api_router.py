@@ -20,7 +20,7 @@
 import logging
 import time
 
-import orjson
+import meteorjson
 from fastapi import Request
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRouter
@@ -86,15 +86,17 @@ def get_temp_access_token(request: Request):
         "scopes": request.auth.scopes,
         "username": request.user.display_name,
     }
-    payload = orjson.dumps(claims)
-    jwetoken = jwe.JWE(payload, orjson.dumps({"alg": "A256KW", "enc": "A256CBC-HS512"}))
+    payload = meteorjson.dumps(claims)
+    jwetoken = jwe.JWE(payload, meteorjson.dumps({"alg": "A256KW", "enc": "A256CBC-HS512"}))
     settings: Settings = request.app.settings
     if settings.jwk_key is None:
         logger.warning(
             "Dynamically generating JWK key. Please set JWK_KEY env variable to avoid this message."
         )
-        settings.jwk_key = orjson.dumps(jwk.JWK.generate(kty="oct", size=256, kid="dyn")).decode("utf-8")
-    jwetoken.add_recipient(jwk.JWK(**orjson.loads(settings.jwk_key)))
+        settings.jwk_key = meteorjson.dumps(jwk.JWK.generate(kty="oct", size=256, kid="dyn")).decode(
+            "utf-8"
+        )
+    jwetoken.add_recipient(jwk.JWK(**meteorjson.loads(settings.jwk_key)))
     token = jwetoken.serialize(compact=True)
     return JSONResponse({"token": token})
 

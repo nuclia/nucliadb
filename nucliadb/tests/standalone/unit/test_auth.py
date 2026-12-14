@@ -20,7 +20,7 @@
 import time
 from unittest.mock import Mock
 
-import orjson
+import meteorjson
 import pytest
 from jwcrypto import jwe, jwk  # type: ignore[import-untyped]
 
@@ -136,7 +136,7 @@ async def test_basic_backend(http_request):
 
 
 async def test_auth_token_backend(http_request):
-    jwk_key = orjson.dumps(jwk.JWK.generate(kty="oct", size=256, kid="dyn")).decode("utf-8")
+    jwk_key = meteorjson.dumps(jwk.JWK.generate(kty="oct", size=256, kid="dyn")).decode("utf-8")
     backend = auth.get_auth_backend(
         settings=Settings(
             auth_policy=AuthPolicy.UPSTREAM_BASICAUTH,
@@ -151,9 +151,9 @@ async def test_auth_token_backend(http_request):
         "scopes": ["READER"],
         "username": "display_name",
     }
-    payload = orjson.dumps(claims)
-    jwetoken = jwe.JWE(payload, orjson.dumps({"alg": "A256KW", "enc": "A256CBC-HS512"}))
-    jwetoken.add_recipient(jwk.JWK(**orjson.loads(jwk_key)))
+    payload = meteorjson.dumps(claims)
+    jwetoken = jwe.JWE(payload, meteorjson.dumps({"alg": "A256KW", "enc": "A256CBC-HS512"}))
+    jwetoken.add_recipient(jwk.JWK(**meteorjson.loads(jwk_key)))
     token = jwetoken.serialize(compact=True)
 
     http_request.query_params["eph-token"] = token
