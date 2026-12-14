@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11, <4"
 resolution-markers = [
     "python_full_version >= '3.15'",
@@ -281,8 +281,8 @@ resolution-markers = [
     "python_full_version < '3.13'",
 ]
 dependencies = [
-    { name = "idna", marker = "python_full_version < '3.15'" },
-    { name = "typing-extensions", marker = "python_full_version < '3.13'" },
+    { name = "idna" },
+    { name = "typing-extensions", marker = "python_full_version < '3.13' or python_full_version >= '3.15'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/61/cc/a381afa6efea9f496eff839d4a6a1aed3bfafc7b3ab4b0d1b243a12573dd/anyio-4.14.2.tar.gz", hash = "sha256:cfa139f3ed1a23ee8f88a145ddb5ac7605b8bbfd8592baacd7ce3d8bb4313c7f", size = 260176, upload-time = "2026-07-12T20:29:07.082Z" }
 wheels = [
@@ -297,7 +297,7 @@ resolution-markers = [
     "python_full_version >= '3.15'",
 ]
 dependencies = [
-    { name = "idna", marker = "python_full_version >= '3.15'" },
+    { name = "idna" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/a9/d2/f4d173e22df740bc37b1db102b386ba719b66e95b0f0d751f556b387e6d2/anyio-4.15.1.tar.gz", hash = "sha256:9f28306018cbd6d329e64a36d58256edff76dd996fe423bc957326e578b82a94", size = 276966, upload-time = "2026-09-05T10:42:39.44Z" }
 wheels = [
@@ -2341,12 +2341,12 @@ nkeys = [
 
 [[package]]
 name = "nidx-binding"
-version = "7.2.0"
+version = "7.2.1"
 source = { editable = "nidx/nidx_binding" }
 
 [[package]]
 name = "nidx-protos"
-version = "7.2.0"
+version = "7.2.1"
 source = { editable = "nidx/nidx_protos" }
 dependencies = [
     { name = "protobuf" },
@@ -2396,7 +2396,7 @@ wheels = [
 
 [[package]]
 name = "nucliadb"
-version = "7.2.0"
+version = "7.2.1"
 source = { editable = "nucliadb" }
 dependencies = [
     { name = "aiobotocore" },
@@ -2531,7 +2531,7 @@ wheels = [
 
 [[package]]
 name = "nucliadb-dataset"
-version = "7.2.0"
+version = "7.2.1"
 source = { editable = "nucliadb_dataset" }
 dependencies = [
     { name = "aiohttp" },
@@ -2564,7 +2564,7 @@ requires-dist = [
 
 [[package]]
 name = "nucliadb-models"
-version = "7.2.0"
+version = "7.2.1"
 source = { editable = "nucliadb_models" }
 dependencies = [
     { name = "pydantic" },
@@ -2575,7 +2575,7 @@ requires-dist = [{ name = "pydantic", specifier = ">=2.6,!=2.11.5,!=2.11.6" }]
 
 [[package]]
 name = "nucliadb-protos"
-version = "7.2.0"
+version = "7.2.1"
 source = { editable = "nucliadb_protos" }
 dependencies = [
     { name = "protobuf" },
@@ -2595,7 +2595,7 @@ provides-extras = ["grpc"]
 
 [[package]]
 name = "nucliadb-sdk"
-version = "7.2.0"
+version = "7.2.1"
 source = { editable = "nucliadb_sdk" }
 dependencies = [
     { name = "httpx" },
@@ -2616,7 +2616,7 @@ requires-dist = [
 
 [[package]]
 name = "nucliadb-telemetry"
-version = "7.2.0"
+version = "7.2.1"
 source = { editable = "nucliadb_telemetry" }
 dependencies = [
     { name = "meteorjson" },
@@ -2780,7 +2780,7 @@ provides-extras = ["otel", "grpc", "nats", "fastapi", "all"]
 
 [[package]]
 name = "nucliadb-utils"
-version = "7.2.0"
+version = "7.2.1"
 source = { editable = "nucliadb_utils" }
 dependencies = [
     { name = "aiohttp" },
@@ -2874,8 +2874,9 @@ dev = [
 
 [[package]]
 name = "nucliadb-workspace"
-version = "7.2.0"
+version = "7.2.1"
 source = { virtual = "." }
+default-groups = "all"
 dependencies = [
     { name = "nucliadb" },
 ]
