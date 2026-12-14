@@ -206,7 +206,9 @@ class AzureStorage(Storage):
             if bucket is None or bucket == "":
                 continue
             try:
-                await self.object_store.bucket_create(bucket)
+                # Container-scoped identities get 403, not 409, when creating an existing container
+                if not await self.object_store.bucket_exists(bucket):
+                    await self.object_store.bucket_create(bucket)
             except Exception:
                 logger.exception(f"Could not create bucket {bucket}", exc_info=True)
 
