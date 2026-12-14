@@ -62,7 +62,7 @@ from nucliadb_protos import (
     writer_pb2,
 )
 from nucliadb_protos.resources_pb2 import Basic as PBBasic
-from nucliadb_protos.resources_pb2 import FieldID
+from nucliadb_protos.resources_pb2 import FieldID, FieldType
 from nucliadb_telemetry import errors
 from nucliadb_utils import const
 from nucliadb_utils.cache.pubsub import PubSubDriver
@@ -816,6 +816,10 @@ def _merge_basic(
                 payload.ClearField(field)  # type: ignore[arg-type]
 
         merged.MergeFrom(payload)
+
+        # Allow deleting the summary
+        if any(f.field == "summary" and f.field_type == FieldType.GENERIC for f in deleted_fields):
+            merged.ClearField("summary")
 
         # Prevent duplicated languages
         unique_languages = set(merged.metadata.languages)

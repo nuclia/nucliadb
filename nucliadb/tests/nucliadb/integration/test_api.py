@@ -245,6 +245,48 @@ async def test_creation(
 
 
 @pytest.mark.deploy_modes("standalone")
+async def test_patch_resource_updates_title_and_clears_summary(
+    nucliadb_writer: AsyncClient,
+    nucliadb_reader: AsyncClient,
+    standalone_knowledgebox: str,
+):
+    kbid = standalone_knowledgebox
+    summary = "Stargazer"
+
+    async def search_resource_ids(query: str) -> set[str]:
+        resp = await nucliadb_reader.post(
+            f"/kb/{kbid}/search", json={"query": query, "features": ["fulltext", "keyword"]}
+        )
+        assert resp.status_code == 200, resp.text
+        return set(resp.json()["resources"])
+
+    resp = await nucliadb_writer.post(
+        f"/kb/{kbid}/resources",
+        json={"title": "Original title", "summary": summary},
+    )
+    assert resp.status_code == 201
+    rid = resp.json()["uuid"]
+    resource_url = f"/kb/{kbid}/resource/{rid}"
+
+    resp = await nucliadb_reader.get(resource_url)
+    assert resp.status_code == 200
+    assert resp.json()["summary"] == summary
+    assert rid in await search_resource_ids(summary)
+
+    resp = await nucliadb_writer.patch(resource_url, json={"title": "Updated title", "summary": ""})
+    assert resp.status_code == 200
+
+    assert rid in await search_resource_ids("Updated")
+    assert rid not in await search_resource_ids(summary)
+
+    resp = await nucliadb_reader.get(resource_url)
+    assert resp.status_code == 200
+    resource = resp.json()
+    assert resource["title"] == "Updated title"
+    assert resource["summary"] == ""
+
+
+@pytest.mark.deploy_modes("standalone")
 async def test_can_create_standalone_knowledgebox_with_colon_in_slug(
     nucliadb_writer_manager: AsyncClient, nucliadb_reader_manager: AsyncClient
 ):
