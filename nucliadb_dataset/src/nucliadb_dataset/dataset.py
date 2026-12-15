@@ -16,6 +16,7 @@ import logging
 import os
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import pyarrow as pa  # type: ignore[import-untyped]
@@ -110,6 +111,8 @@ class NucliaDBDataset(NucliaDataset):
         base_path: str | None = None,
         search_sdk: NucliaDB | None = None,
         reader_sdk: NucliaDB | None = None,
+        *,
+        timeout: float | None = None,
     ):
         super().__init__(base_path)
 
@@ -136,6 +139,7 @@ class NucliaDBDataset(NucliaDataset):
         self.trainset = trainset
         self.task_definition = task_definition
         self.train_sdk = sdk
+        self.timeout = timeout
         if search_sdk is None:
             self.search_sdk = sdk
         else:
@@ -162,6 +166,7 @@ class NucliaDBDataset(NucliaDataset):
             reader_headers=self.train_sdk.headers,
             base_url=self.train_sdk.base_url,
             kbid=self.kbid,
+            timeout=self.timeout,
         )
         streamer.initialize(partition_id)
         return streamer
@@ -191,8 +196,6 @@ class NucliaDBDataset(NucliaDataset):
         """
         Export an arrow partition from a live NucliaDB and store it locally
         """
-        streamer = self.get_streamer_for_partition(partition_id)
-
         if filename is None:
             filename = partition_id
 
@@ -204,18 +207,23 @@ class NucliaDBDataset(NucliaDataset):
         if os.path.exists(filename) and force is False:
             return filename
 
-        filename_tmp = f"{filename}.tmp"
-        logger.info(f"Generating partition {partition_id} from {streamer.base_url} at {filename}")
-        with open(filename_tmp, "wb") as sink:
-            with pa.ipc.new_stream(sink, self.schema) as writer:
+        filename_tmp = Path(f"{filename}.tmp")
+        streamer = self.get_streamer_for_partition(partition_id)
+        try:
+            logger.info(f"Generating partition {partition_id} from {streamer.base_url} at {filename}")
+            with filename_tmp.open("wb") as sink, pa.ipc.new_stream(sink, self.schema) as writer:
                 for batch in streamer:
                     batch = self._map(batch)
                     if batch is None:
                         break
                     writer.write_batch(batch)
-        logger.info("Finalizing partition")
-        streamer.finalize()
-        os.rename(filename_tmp, filename)
+            logger.info("Finalizing partition")
+            filename_tmp.replace(filename)
+        except BaseException:
+            filename_tmp.unlink(missing_ok=True)
+            raise
+        finally:
+            streamer.finalize()
         return filename
 
 
