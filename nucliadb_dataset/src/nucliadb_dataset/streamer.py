@@ -51,6 +51,7 @@ class Streamer:
 
     def initialize(self, partition_id: str):
         session = self.stream_session = requests.Session()
+        initialized = False
         try:
             session.headers.update(self.reader_headers)
             url = f"{self.base_url}/v1/kb/{self.kbid}/trainset/{partition_id}"
@@ -66,9 +67,10 @@ class Streamer:
             else:  # pragma: no cover
                 raise ValueError("Invalid trainset type")
             self.resp.raise_for_status()
-        except BaseException:
-            self.finalize()
-            raise
+            initialized = True
+        finally:
+            if not initialized:
+                self.finalize()
 
     def finalize(self):
         response, session = self.resp, self.stream_session
