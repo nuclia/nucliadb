@@ -32,6 +32,7 @@ use tracing::field::Empty;
 use uuid::Uuid;
 
 use crate::errors::{NidxError, NidxResult};
+use crate::searcher::percolate;
 use crate::searcher::shard_merge::{Limit, OrderBy};
 use crate::searcher::shard_selector::SearcherNode;
 
@@ -166,6 +167,10 @@ impl NidxSearcher for SearchServer {
 
     async fn graph_search(&self, request: Request<GraphSearchRequest>) -> Result<Response<GraphSearchResponse>> {
         self.shards_request::<GraphSearchOp>(request).await
+    }
+
+    async fn percolate(&self, request: Request<PercolateRequest>) -> Result<Response<PercolateResponse>> {
+        self.shards_request::<PercolateOp>(request).await
     }
 
     async fn extracted_texts(
@@ -552,6 +557,39 @@ impl SearcherOp for GraphSearchOp {
     }
 }
 
+#[derive(Clone)]
+struct PercolateOp;
+
+impl SearcherOp for PercolateOp {
+    type Request = PercolateRequest;
+    type Response = PercolateResponse;
+
+    async fn local(
+        index_cache: Arc<IndexCache>,
+        request: Self::Request,
+        shards: Vec<Uuid>,
+    ) -> NidxResult<Vec<Self::Response>> {
+        percolate::percolate_search(index_cache, request, shards).await
+    }
+
+    async fn remote(
+        mut client: SearcherClient,
+        request: tonic::Request<Self::Request>,
+    ) -> tonic::Result<Response<Self::Response>> {
+        client.percolate(request).await
+    }
+
+    fn merge(_: &Self::Request, mut partitions: Vec<Self::Response>) -> Self::Response {
+        if partitions.len() == 1 {
+            partitions.pop().unwrap()
+        } else {
+            // TODO: implement percolate response merge
+            todo!()
+            // shard_merge::merge_graph(partitions)
+        }
+    }
+}
+
 /// Helper struct for a scatter-gather pattern.
 ///
 /// For any given set of shards, it decides which are the best nodes to query
@@ -611,6 +649,8 @@ impl_sharded_trait!(SuggestRequest, shards_field = shard_ids);
 impl_sharded_trait!(SuggestResponse, shards_field = shard_ids);
 impl_sharded_trait!(GraphSearchRequest, shards_field = shard_ids);
 impl_sharded_trait!(GraphSearchResponse, shards_field = shard_ids);
+impl_sharded_trait!(PercolateRequest, shards_field = shard_ids);
+impl_sharded_trait!(PercolateResponse, shards_field = shard_ids);
 
 fn validate_shards(shards: &[String]) -> NidxResult<Vec<Uuid>> {
     let mut valid = Vec::with_capacity(shards.len());

@@ -15,6 +15,7 @@
 
 pub mod grpc;
 mod index_cache;
+mod percolate;
 mod query_language;
 mod query_planner;
 mod shard_merge;

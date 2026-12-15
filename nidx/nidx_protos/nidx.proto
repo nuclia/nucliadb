@@ -21,6 +21,7 @@ service NidxSearcher {
   rpc Search(nodereader.SearchRequest) returns (nodereader.SearchResponse) {}
   rpc GraphSearch(nodereader.GraphSearchRequest) returns (nodereader.GraphSearchResponse) {}
   rpc Suggest(nodereader.SuggestRequest) returns (nodereader.SuggestResponse) {}
+  rpc Percolate(PercolateRequest) returns (PercolateResponse) {}
 
   rpc ExtractedTexts(ExtractedTextsRequest) returns (ExtractedTextsResponse) {}
 
@@ -91,4 +92,15 @@ message ExtractedTextsResponse {
     map<string, string> splits = 2;
     // extracted paragraph text
     map<string, string> paragraphs = 3;
+}
+
+
+message PercolateRequest {
+    repeated string shard_ids = 1;
+    string query = 2;
+}
+
+message PercolateResponse {
+    repeated string shard_ids = 1;
+    repeated string terms = 2;
 }
