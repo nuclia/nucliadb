@@ -83,6 +83,9 @@ class Streamer:
             if session is not None:
                 session.close()
 
+    def close(self) -> None:
+        self.finalize()
+
     def __iter__(self):
         return self
 

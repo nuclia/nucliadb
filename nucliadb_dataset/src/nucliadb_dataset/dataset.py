@@ -15,6 +15,7 @@
 import logging
 import os
 from collections.abc import Callable, Iterator
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -208,22 +209,24 @@ class NucliaDBDataset(NucliaDataset):
             return filename
 
         filename_tmp = Path(f"{filename}.tmp")
-        streamer = self.get_streamer_for_partition(partition_id)
-        try:
-            logger.info(f"Generating partition {partition_id} from {streamer.base_url} at {filename}")
-            with filename_tmp.open("wb") as sink, pa.ipc.new_stream(sink, self.schema) as writer:
-                for batch in streamer:
-                    batch = self._map(batch)
-                    if batch is None:
-                        break
-                    writer.write_batch(batch)
-            logger.info("Finalizing partition")
-            filename_tmp.replace(filename)
-        except BaseException:
-            filename_tmp.unlink(missing_ok=True)
-            raise
-        finally:
-            streamer.finalize()
+        with closing(self.get_streamer_for_partition(partition_id)) as streamer:
+            published = False
+            try:
+                logger.info(
+                    f"Generating partition {partition_id} from {streamer.base_url} at {filename}"
+                )
+                with filename_tmp.open("wb") as sink, pa.ipc.new_stream(sink, self.schema) as writer:
+                    for batch in streamer:
+                        batch = self._map(batch)
+                        if batch is None:
+                            break
+                        writer.write_batch(batch)
+                logger.info("Finalizing partition")
+                filename_tmp.replace(filename)
+                published = True
+            finally:
+                if not published:
+                    filename_tmp.unlink(missing_ok=True)
         return filename
 
 
