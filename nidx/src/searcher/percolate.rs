@@ -18,6 +18,7 @@ use std::sync::Arc;
 use nidx_paragraph::{ParagraphSearchRequest, ParagraphSearcher};
 use nidx_protos::extracted_texts_request::ParagraphId;
 use nidx_protos::{ExtractedTextsRequest, PercolateRequest, PercolateResponse};
+use nidx_text::TextSearcher;
 use nidx_types::prefilter::PrefilterResult;
 use tracing::{Span, instrument};
 use uuid::Uuid;
@@ -42,77 +43,92 @@ pub async fn shard_percolate_search(
     index_cache: Arc<IndexCache>,
     percolate_request: PercolateRequest,
 ) -> NidxResult<PercolateResponse> {
-    let normalized_query = percolate_request.query.to_lowercase();
-
     let Some(indexes) = index_cache.get_shard_indexes(&shard_id).await else {
         return Err(NidxError::NotFound);
     };
 
-    let Some(paragraph_index) = indexes.paragraph_index() else {
+    let Some(text_index_id) = indexes.text_index() else {
         return Err(NidxError::NotFound);
     };
-    let paragraph_index = index_cache.get(&paragraph_index).await?;
+    let text_index = index_cache.get(&text_index_id).await?;
+
+    let Some(paragraph_index_id) = indexes.paragraph_index() else {
+        return Err(NidxError::NotFound);
+    };
+    let paragraph_index = index_cache.get(&paragraph_index_id).await?;
 
     let span = Span::current();
-    let matching_terms = tokio::task::spawn_blocking(move || {
+    let mut percolate_response = tokio::task::spawn_blocking(move || {
         span.in_scope(|| {
-            let searcher: &ParagraphSearcher = paragraph_index.as_ref().into();
-            let results = searcher
-                .search(
-                    &ParagraphSearchRequest {
-                        body: percolate_request.query.clone(),
-                        // TODO: implement batches
-                        top_k: 100,
-                        ..Default::default()
-                    },
-                    &PrefilterResult::All,
-                )
-                .map_err(NidxError::from)?;
-
-            let mut paragraph_ids = vec![];
-            for paragraph in results.results {
-                let field: Vec<_> = paragraph.field.split('/').collect();
-                assert_eq!(
-                    field.len(),
-                    3,
-                    "field ids must be in the /{{field_type}}/{{field_name}} form"
-                );
-                let split = (!paragraph.split.is_empty()).then_some(paragraph.split);
-                let paragraph_id = ParagraphId {
-                    rid: paragraph.uuid,
-                    field_type: field[1].to_string(),
-                    field_name: field[2].to_string(),
-                    split,
-                    paragraph_start: paragraph.start as u32,
-                    paragraph_end: paragraph.end as u32,
-                };
-                paragraph_ids.push(paragraph_id);
-            }
-
-            Ok::<Vec<ParagraphId>, NidxError>(paragraph_ids)
+            blocking_percolate(
+                percolate_request,
+                paragraph_index.as_ref().into(),
+                text_index.as_ref().into(),
+            )
         })
     })
     .await??;
+    percolate_response.shard_ids.push(shard_id.to_string());
 
-    let extracted_texts = shard_text::extracted_texts(
-        Arc::clone(&index_cache),
+    Ok(percolate_response)
+}
+
+fn blocking_percolate(
+    request: PercolateRequest,
+    paragraph_searcher: &ParagraphSearcher,
+    text_searcher: &TextSearcher,
+) -> NidxResult<PercolateResponse> {
+    let mut response = PercolateResponse::default();
+
+    let normalized_query = request.query.to_lowercase();
+
+    let results = paragraph_searcher
+        .search(
+            &ParagraphSearchRequest {
+                body: request.query.clone(),
+                // TODO: implement batches
+                top_k: 100,
+                ..Default::default()
+            },
+            &PrefilterResult::All,
+        )
+        .map_err(NidxError::from)?;
+
+    let mut paragraph_ids = vec![];
+    for paragraph in results.results {
+        let field: Vec<_> = paragraph.field.split('/').collect();
+        assert_eq!(
+            field.len(),
+            3,
+            "field ids must be in the /{{field_type}}/{{field_name}} form"
+        );
+        let split = (!paragraph.split.is_empty()).then_some(paragraph.split);
+        let paragraph_id = ParagraphId {
+            rid: paragraph.uuid,
+            field_type: field[1].to_string(),
+            field_name: field[2].to_string(),
+            split,
+            paragraph_start: paragraph.start as u32,
+            paragraph_end: paragraph.end as u32,
+        };
+        paragraph_ids.push(paragraph_id);
+    }
+
+    let extracted_texts = shard_text::blocking_extracted_texts(
+        text_searcher,
         ExtractedTextsRequest {
-            shard_id: shard_id.to_string(),
+            // shard id is not needed, as we're already passing the proper text index
+            shard_id: String::new(),
             field_ids: vec![],
-            paragraph_ids: matching_terms,
+            paragraph_ids,
         },
-    )
-    .await?;
+    )?;
 
-    let mut terms = vec![];
     for (_, term) in extracted_texts.paragraphs {
         if normalized_query.contains(&term.to_lowercase()) {
-            terms.push(term);
+            response.terms.push(term);
         }
     }
 
-    Ok(PercolateResponse {
-        shard_ids: vec![shard_id.to_string()],
-        terms,
-    })
+    Ok(response)
 }
