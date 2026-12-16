@@ -47,6 +47,7 @@ async fn test_percolate_queries(pool: PgPool) -> Result<(), Box<dyn std::error::
 
     // Add a resource with vectors
     let resource = create_resource(shard_id.to_string());
+    let rid = resource.resource.as_ref().unwrap().uuid.clone();
     fixture.index_resource(shard_id, resource).await?;
 
     fixture.wait_sync().await;
@@ -63,8 +64,17 @@ async fn test_percolate_queries(pool: PgPool) -> Result<(), Box<dyn std::error::
         .percolate(Request::new(percolate_request))
         .await?
         .into_inner();
-    assert_eq!(results.terms.len(), 1);
-    assert!(results.terms.contains(&"Legal counsel".to_string()));
+    assert_eq!(
+        results.terms,
+        [nidx_protos::percolate_response::Term {
+            value: "Legal counsel".to_string(),
+            start: 0,
+            end: 13,
+            id: format!("{rid}/a/lawyer/16-29"),
+        },],
+        "{:#?}",
+        results.terms
+    );
 
     // weirdly-cased term
     let percolate_request = PercolateRequest {
@@ -76,8 +86,17 @@ async fn test_percolate_queries(pool: PgPool) -> Result<(), Box<dyn std::error::
         .percolate(Request::new(percolate_request))
         .await?
         .into_inner();
-    assert_eq!(results.terms.len(), 1);
-    assert!(results.terms.contains(&"Doctor".to_string()));
+    assert_eq!(
+        results.terms,
+        [nidx_protos::percolate_response::Term {
+            value: "Doctor".to_string(),
+            start: 0,
+            end: 6,
+            id: format!("{rid}/a/doctor/0-6"),
+        }],
+        "{:#?}",
+        results.terms
+    );
 
     // Percolate with exact terms
     let percolate_request = PercolateRequest {
@@ -89,9 +108,25 @@ async fn test_percolate_queries(pool: PgPool) -> Result<(), Box<dyn std::error::
         .percolate(Request::new(percolate_request))
         .await?
         .into_inner();
-    assert_eq!(results.terms.len(), 2);
-    assert!(results.terms.contains(&"Teacher".to_string()));
-    assert!(results.terms.contains(&"Medical professional".to_string()));
+    assert_eq!(
+        results.terms,
+        [
+            nidx_protos::percolate_response::Term {
+                value: "Teacher".to_string(),
+                start: 14,
+                end: 21,
+                id: format!("{rid}/a/teacher/0-7"),
+            },
+            nidx_protos::percolate_response::Term {
+                value: "Medical professional".to_string(),
+                start: 47,
+                end: 67,
+                id: format!("{rid}/a/doctor/17-37")
+            }
+        ],
+        "{:#?}",
+        results.terms
+    );
 
     // Percolate with repeated terms
     let percolate_request = PercolateRequest {
@@ -103,11 +138,37 @@ async fn test_percolate_queries(pool: PgPool) -> Result<(), Box<dyn std::error::
         .percolate(Request::new(percolate_request))
         .await?
         .into_inner();
-    assert_eq!(results.terms.len(), 4);
-    assert!(results.terms.contains(&"Teacher".to_string()));
-    assert!(results.terms.contains(&"Teacher".to_string()));
-    assert!(results.terms.contains(&"Teacher".to_string()));
-    assert!(results.terms.contains(&"Doctor".to_string()));
+    assert_eq!(
+        results.terms,
+        [
+            nidx_protos::percolate_response::Term {
+                value: "Teacher".to_string(),
+                start: 14,
+                end: 21,
+                id: format!("{rid}/a/teacher/0-7"),
+            },
+            nidx_protos::percolate_response::Term {
+                value: "Teacher".to_string(),
+                start: 35,
+                end: 42,
+                id: format!("{rid}/a/teacher/0-7"),
+            },
+            nidx_protos::percolate_response::Term {
+                value: "Teacher".to_string(),
+                start: 52,
+                end: 59,
+                id: format!("{rid}/a/teacher/0-7"),
+            },
+            nidx_protos::percolate_response::Term {
+                value: "Doctor".to_string(),
+                start: 71,
+                end: 77,
+                id: format!("{rid}/a/doctor/0-6"),
+            }
+        ],
+        "{:#?}",
+        results.terms
+    );
 
     // Percolate with a similar term
     let percolate_request = PercolateRequest {
@@ -119,8 +180,17 @@ async fn test_percolate_queries(pool: PgPool) -> Result<(), Box<dyn std::error::
         .percolate(Request::new(percolate_request))
         .await?
         .into_inner();
-    assert_eq!(results.terms.len(), 1);
-    assert!(results.terms.contains(&"Teacher".to_string()));
+    assert_eq!(
+        results.terms,
+        [nidx_protos::percolate_response::Term {
+            value: "Teacher".to_string(),
+            start: 14,
+            end: 21,
+            id: format!("{rid}/a/teacher/0-7"),
+        }],
+        "{:#?}",
+        results.terms
+    );
 
     Ok(())
 }

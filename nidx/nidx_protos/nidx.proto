@@ -97,10 +97,22 @@ message ExtractedTextsResponse {
 
 message PercolateRequest {
     repeated string shard_ids = 1;
+    // Textual query we want to match with any stored term, e.g., "my teacher told my doctor..."
     string query = 2;
 }
 
 message PercolateResponse {
+    message Term {
+        // Textual value of the matched term, e.g., Doctor, Teacher...
+        string value = 1;
+        // Start position of the match inside the query
+        uint32 start = 2;
+        // End position of the match inside the query
+        uint32 end = 3;
+        // Exact term (paragraph) id that matched the query
+        string id = 4;
+    }
+
     repeated string shard_ids = 1;
-    repeated string terms = 2;
+    repeated Term terms = 2;
 }

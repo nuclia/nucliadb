@@ -155,7 +155,7 @@ fn blocking_percolate(
                 paragraph_ids,
             },
         )?;
-        let matching_terms: Vec<String> = extracted_texts.paragraphs.into_values().collect();
+        let (matching_ids, matching_terms): (Vec<String>, Vec<String>) = extracted_texts.paragraphs.into_iter().unzip();
 
         // Build an Aho-Corasick automaton to match all patterns from the batch at once.
         let ac = AhoCorasick::builder()
@@ -164,8 +164,15 @@ fn blocking_percolate(
             .map_err(NidxError::from)?;
 
         for m in ac.find_iter(&percolate_query) {
-            let term = matching_terms[m.pattern().as_usize()].clone();
-            percolate_response.terms.push(term);
+            let idx = m.pattern().as_usize();
+            let id = matching_ids[idx].clone();
+            let term = matching_terms[idx].clone();
+            percolate_response.terms.push(nidx_protos::percolate_response::Term {
+                value: term,
+                start: m.start() as u32,
+                end: m.end() as u32,
+                id,
+            });
         }
     }
 
