@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use aho_corasick::AhoCorasick;
 use anyhow::anyhow;
@@ -27,7 +28,9 @@ use tracing::{Span, instrument};
 use uuid::Uuid;
 
 use crate::errors::{NidxError, NidxResult};
-use crate::metrics::searcher::{PERCOLATE_FALSE_POSITIVE_RATE, PERCOLATE_TOTAL_MATCHED_TERMS};
+use crate::metrics::searcher::{
+    PERCOLATE_AHO_CORASICK_BUILD_TIME, PERCOLATE_FALSE_POSITIVE_RATE, PERCOLATE_TOTAL_MATCHED_TERMS,
+};
 use crate::searcher::shard_text;
 
 use super::index_cache::IndexCache;
@@ -165,10 +168,12 @@ fn blocking_percolate(
         let (ids, terms): (Vec<String>, Vec<String>) = extracted_texts.paragraphs.into_iter().unzip();
 
         // Build an Aho-Corasick automaton to match all patterns from the batch at once.
+        let _build_time_start = Instant::now();
         let ac = AhoCorasick::builder()
             .ascii_case_insensitive(true)
             .build(&terms)
             .map_err(NidxError::from)?;
+        PERCOLATE_AHO_CORASICK_BUILD_TIME.observe(_build_time_start.elapsed().as_secs_f64());
 
         for m in ac.find_iter(&percolate_query) {
             let i = m.pattern().as_usize();
