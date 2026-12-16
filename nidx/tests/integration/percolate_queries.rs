@@ -71,6 +71,7 @@ async fn test_percolate_queries(pool: PgPool) -> Result<(), Box<dyn std::error::
             start: 0,
             end: 13,
             id: format!("{rid}/a/lawyer/16-29"),
+            labels: vec!["/l/legal-counsel".to_string()],
         },],
         "{:#?}",
         results.terms
@@ -93,6 +94,7 @@ async fn test_percolate_queries(pool: PgPool) -> Result<(), Box<dyn std::error::
             start: 0,
             end: 6,
             id: format!("{rid}/a/doctor/0-6"),
+            labels: vec!["/l/doctor".to_string()],
         }],
         "{:#?}",
         results.terms
@@ -116,12 +118,14 @@ async fn test_percolate_queries(pool: PgPool) -> Result<(), Box<dyn std::error::
                 start: 14,
                 end: 21,
                 id: format!("{rid}/a/teacher/0-7"),
+                labels: vec!["/l/teacher".to_string()],
             },
             nidx_protos::percolate_response::Term {
                 value: "Medical professional".to_string(),
                 start: 47,
                 end: 67,
-                id: format!("{rid}/a/doctor/17-37")
+                id: format!("{rid}/a/doctor/17-37"),
+                labels: vec!["/l/medical-professional".to_string()],
             }
         ],
         "{:#?}",
@@ -146,24 +150,28 @@ async fn test_percolate_queries(pool: PgPool) -> Result<(), Box<dyn std::error::
                 start: 14,
                 end: 21,
                 id: format!("{rid}/a/teacher/0-7"),
+                labels: vec!["/l/teacher".to_string()],
             },
             nidx_protos::percolate_response::Term {
                 value: "Teacher".to_string(),
                 start: 35,
                 end: 42,
                 id: format!("{rid}/a/teacher/0-7"),
+                labels: vec!["/l/teacher".to_string()],
             },
             nidx_protos::percolate_response::Term {
                 value: "Teacher".to_string(),
                 start: 52,
                 end: 59,
                 id: format!("{rid}/a/teacher/0-7"),
+                labels: vec!["/l/teacher".to_string()],
             },
             nidx_protos::percolate_response::Term {
                 value: "Doctor".to_string(),
                 start: 71,
                 end: 77,
                 id: format!("{rid}/a/doctor/0-6"),
+                labels: vec!["/l/doctor".to_string()],
             }
         ],
         "{:#?}",
@@ -187,6 +195,7 @@ async fn test_percolate_queries(pool: PgPool) -> Result<(), Box<dyn std::error::
             start: 14,
             end: 21,
             id: format!("{rid}/a/teacher/0-7"),
+            labels: vec!["/l/teacher".to_string()],
         }],
         "{:#?}",
         results.terms
@@ -232,6 +241,7 @@ pub fn create_resource(shard_id: String) -> Resource {
                     field: field_id.clone(),
                     start: position as i32,
                     end: (position + term.len()) as i32,
+                    labels: vec![format!("/l/{}", term.to_lowercase().replace(" ", "-"))],
                     ..Default::default()
                 },
             );

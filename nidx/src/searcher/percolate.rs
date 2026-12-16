@@ -13,6 +13,7 @@
 // limitations under the License.
 //
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use aho_corasick::AhoCorasick;
@@ -111,6 +112,7 @@ fn blocking_percolate(
             break;
         }
         next_page = paragraph_response.next_page;
+        total_matched_terms += paragraph_response.results.len();
 
         // advance the cursor to the last result on this page
         let last = paragraph_response.results.last().unwrap();
@@ -124,10 +126,14 @@ fn blocking_percolate(
             tie_break: SearchAfterTieBreak::KeepAfter(score.docaddr),
         });
 
-        total_matched_terms += paragraph_response.results.len();
-
+        let mut matches: HashMap<String, usize> = HashMap::new();
+        let mut labels = vec![];
         let mut paragraph_ids = vec![];
-        for paragraph in paragraph_response.results {
+
+        for (i, paragraph) in paragraph_response.results.into_iter().enumerate() {
+            matches.insert(paragraph.paragraph, i);
+            labels.push(paragraph.labels);
+
             let field: Vec<_> = paragraph.field.split('/').collect();
             assert_eq!(
                 field.len(),
@@ -155,23 +161,29 @@ fn blocking_percolate(
                 paragraph_ids,
             },
         )?;
-        let (matching_ids, matching_terms): (Vec<String>, Vec<String>) = extracted_texts.paragraphs.into_iter().unzip();
+
+        let (ids, terms): (Vec<String>, Vec<String>) = extracted_texts.paragraphs.into_iter().unzip();
 
         // Build an Aho-Corasick automaton to match all patterns from the batch at once.
         let ac = AhoCorasick::builder()
             .ascii_case_insensitive(true)
-            .build(&matching_terms)
+            .build(&terms)
             .map_err(NidxError::from)?;
 
         for m in ac.find_iter(&percolate_query) {
-            let idx = m.pattern().as_usize();
-            let id = matching_ids[idx].clone();
-            let term = matching_terms[idx].clone();
+            let i = m.pattern().as_usize();
+            let id = ids[i].clone();
+            let term = terms[i].clone();
+            let labels = labels[*matches
+                .get(&id)
+                .expect("extracted texts always returns ids from the map")]
+            .clone();
             percolate_response.terms.push(nidx_protos::percolate_response::Term {
                 value: term,
                 start: m.start() as u32,
                 end: m.end() as u32,
                 id,
+                labels,
             });
         }
     }

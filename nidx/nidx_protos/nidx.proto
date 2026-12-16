@@ -111,6 +111,8 @@ message PercolateResponse {
         uint32 end = 3;
         // Exact term (paragraph) id that matched the query
         string id = 4;
+        // Term (paragraph) labels
+        repeated string labels = 5;
     }
 
     repeated string shard_ids = 1;
