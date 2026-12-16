@@ -15,6 +15,7 @@
 
 use std::sync::Arc;
 
+use aho_corasick::AhoCorasick;
 use anyhow::anyhow;
 use nidx_paragraph::{ParagraphSearchRequest, ParagraphSearcher, SearchAfter, SearchAfterTieBreak};
 use nidx_protos::extracted_texts_request::ParagraphId;
@@ -25,7 +26,7 @@ use tracing::{Span, instrument};
 use uuid::Uuid;
 
 use crate::errors::{NidxError, NidxResult};
-use crate::metrics::searcher::PERCOLATE_FALSE_POSITIVE_RATE;
+use crate::metrics::searcher::{PERCOLATE_FALSE_POSITIVE_RATE, PERCOLATE_TOTAL_MATCHED_TERMS};
 use crate::searcher::shard_text;
 
 use super::index_cache::IndexCache;
@@ -86,11 +87,10 @@ fn blocking_percolate(
 ) -> NidxResult<PercolateResponse> {
     let mut percolate_response = PercolateResponse::default();
 
-    let normalized_query = request.query.to_lowercase();
+    let percolate_query = request.query;
 
     let mut cursor: Option<SearchAfter> = None;
     let mut next_page = true;
-
     let mut total_matched_terms = 0;
 
     // We want to retrieve ALL terms matching the query, thus we paginate until we find all results
@@ -98,7 +98,7 @@ fn blocking_percolate(
         let paragraph_response = paragraph_searcher
             .search(
                 &ParagraphSearchRequest {
-                    body: request.query.clone(),
+                    body: percolate_query.clone(),
                     top_k: PERCOLATE_BATCH_SIZE,
                     search_after: cursor,
                     ..Default::default()
@@ -125,6 +125,7 @@ fn blocking_percolate(
         });
 
         total_matched_terms += paragraph_response.results.len();
+
         let mut paragraph_ids = vec![];
         for paragraph in paragraph_response.results {
             let field: Vec<_> = paragraph.field.split('/').collect();
@@ -154,13 +155,21 @@ fn blocking_percolate(
                 paragraph_ids,
             },
         )?;
+        let matching_terms: Vec<String> = extracted_texts.paragraphs.into_values().collect();
 
-        for (_, term) in extracted_texts.paragraphs {
-            if normalized_query.contains(&term.to_lowercase()) {
-                percolate_response.terms.push(term);
-            }
+        // Build an Aho-Corasick automaton to match all patterns from the batch at once.
+        let ac = AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .build(&matching_terms)
+            .map_err(NidxError::from)?;
+
+        for m in ac.find_iter(&percolate_query) {
+            let term = matching_terms[m.pattern().as_usize()].clone();
+            percolate_response.terms.push(term);
         }
     }
+
+    PERCOLATE_TOTAL_MATCHED_TERMS.observe(total_matched_terms as f64);
 
     let false_positive_rate = 1.0 - (percolate_response.terms.len() as f64 / total_matched_terms as f64);
     PERCOLATE_FALSE_POSITIVE_RATE.observe(false_positive_rate);

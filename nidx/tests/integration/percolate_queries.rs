@@ -93,6 +93,22 @@ async fn test_percolate_queries(pool: PgPool) -> Result<(), Box<dyn std::error::
     assert!(results.terms.contains(&"Teacher".to_string()));
     assert!(results.terms.contains(&"Medical professional".to_string()));
 
+    // Percolate with repeated terms
+    let percolate_request = PercolateRequest {
+        shard_ids: vec![shard_id.clone()],
+        query: "Yesterday, my teacher told another teacher that his teacher was once a doctor".to_string(),
+    };
+    let results = fixture
+        .searcher_client
+        .percolate(Request::new(percolate_request))
+        .await?
+        .into_inner();
+    assert_eq!(results.terms.len(), 4);
+    assert!(results.terms.contains(&"Teacher".to_string()));
+    assert!(results.terms.contains(&"Teacher".to_string()));
+    assert!(results.terms.contains(&"Teacher".to_string()));
+    assert!(results.terms.contains(&"Doctor".to_string()));
+
     // Percolate with a similar term
     let percolate_request = PercolateRequest {
         shard_ids: vec![shard_id.clone()],

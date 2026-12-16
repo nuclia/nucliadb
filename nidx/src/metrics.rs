@@ -219,6 +219,7 @@ pub mod searcher {
         // amount of useless work we're doing. A high value will indicate that the implementation is
         // not good enough and a better solution should be implemented
         PERCOLATE_FALSE_POSITIVE_RATE: Histogram[linear_buckets(0.0, 0.1, 11)] as "searcher_percolate_false_positive_rate" ("Rate of false positive terms percolate queries return"),
+        PERCOLATE_TOTAL_MATCHED_TERMS: Histogram[exponential_buckets(10.0, 2.0, 8)] as "searcher_percolate_matched_terms" ("Total number of matched terms in a percolate query (including false positives)"),
     }
 }
 
