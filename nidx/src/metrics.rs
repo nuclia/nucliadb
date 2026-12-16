@@ -213,7 +213,6 @@ pub mod searcher {
         // implementation and probably run it in a non-blocking thread
         SHARD_SEARCH_MERGE: Family<ShardMergeLabels, Histogram>{exponential_buckets(0.000_005, 2.0, 8)} as "searcher_merge" ("Time spent merging results from multiple shards"),
 
-        PERCOLATE_AHO_CORASICK_BUILD_TIME: Histogram[exponential_buckets(0.000_050, 2.0, 10)] as "searcher_percolate_aho_corasick_built_time" ("Time to build an Aho-Corasick index over a batch of data"),
         PERCOLATE_TOTAL_MATCHED_TERMS: Histogram[exponential_buckets(10.0, 2.0, 8)] as "searcher_percolate_matched_terms" ("Total number of matched terms in a percolate query (including false positives)"),
         // This metric will provide an estimation of how good is the current percolate
         // implementation. The current implementation allows false positives to be considered a
