@@ -15,7 +15,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
 
 use aho_corasick::AhoCorasick;
 use anyhow::anyhow;
@@ -167,6 +166,11 @@ fn blocking_percolate(
         let (ids, terms): (Vec<String>, Vec<String>) = extracted_texts.paragraphs.into_iter().unzip();
 
         // Build an Aho-Corasick automaton to match all patterns from the batch at once.
+        //
+        // NOTE that Aho-Corasick may be an overkill for small queries and small corpus, but wins
+        // against plain string matching (using .match_indices() or similar) when queries and
+        // patterns grow. If this is a concern, we could evaluate some heurístics and use one
+        // approach or the other depending on query size and patterns to match
         let ac = AhoCorasick::builder()
             .ascii_case_insensitive(true)
             .build(&terms)
