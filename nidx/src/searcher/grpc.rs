@@ -583,9 +583,7 @@ impl SearcherOp for PercolateOp {
         if partitions.len() == 1 {
             partitions.pop().unwrap()
         } else {
-            // TODO: implement percolate response merge
-            todo!()
-            // shard_merge::merge_graph(partitions)
+            shard_merge::merge_percolate(partitions)
         }
     }
 }

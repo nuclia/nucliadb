@@ -116,6 +116,7 @@ pub enum ShardMergeKind {
     Search,
     Suggest,
     Graph,
+    Percolate,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, EncodeLabelValue)]
