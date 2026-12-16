@@ -51,7 +51,7 @@ macro_rules! metrics {
             counter::Counter,
             gauge::Gauge,
             family::Family,
-            histogram::{exponential_buckets, Histogram},
+            histogram::{exponential_buckets, Histogram, linear_buckets},
         };
 
         #[allow(unused_imports)]
@@ -212,6 +212,13 @@ pub mod searcher {
         // Buckets from 5µs to 1ms. If merge takes more than 1ms, we should review the
         // implementation and probably run it in a non-blocking thread
         SHARD_SEARCH_MERGE: Family<ShardMergeLabels, Histogram>{exponential_buckets(0.000_005, 2.0, 8)} as "searcher_merge" ("Time spent merging results from multiple shards"),
+
+        // This metric will provide an estimation of how good is the current percolate
+        // implementation. The current implementation allows false positives to be considered a
+        // match and a postfilter is necessary in order to remove them. This rate then indicates the
+        // amount of useless work we're doing. A high value will indicate that the implementation is
+        // not good enough and a better solution should be implemented
+        PERCOLATE_FALSE_POSITIVE_RATE: Histogram[linear_buckets(0.0, 0.1, 11)] as "searcher_percolate_false_positive_rate" ("Rate of false positive terms percolate queries return"),
     }
 }
 

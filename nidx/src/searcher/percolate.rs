@@ -25,6 +25,7 @@ use tracing::{Span, instrument};
 use uuid::Uuid;
 
 use crate::errors::{NidxError, NidxResult};
+use crate::metrics::searcher::PERCOLATE_FALSE_POSITIVE_RATE;
 use crate::searcher::shard_text;
 
 use super::index_cache::IndexCache;
@@ -90,6 +91,8 @@ fn blocking_percolate(
     let mut cursor: Option<SearchAfter> = None;
     let mut next_page = true;
 
+    let mut total_matched_terms = 0;
+
     // We want to retrieve ALL terms matching the query, thus we paginate until we find all results
     while next_page {
         let paragraph_response = paragraph_searcher
@@ -121,6 +124,7 @@ fn blocking_percolate(
             tie_break: SearchAfterTieBreak::KeepAfter(score.docaddr),
         });
 
+        total_matched_terms += paragraph_response.results.len();
         let mut paragraph_ids = vec![];
         for paragraph in paragraph_response.results {
             let field: Vec<_> = paragraph.field.split('/').collect();
@@ -157,6 +161,9 @@ fn blocking_percolate(
             }
         }
     }
+
+    let false_positive_rate = 1.0 - (percolate_response.terms.len() as f64 / total_matched_terms as f64);
+    PERCOLATE_FALSE_POSITIVE_RATE.observe(false_positive_rate);
 
     Ok(percolate_response)
 }
