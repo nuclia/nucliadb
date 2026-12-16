@@ -25,7 +25,9 @@ use nidx::searcher::grpc::Sharded;
 use nidx_protos::graph_query::path_query;
 use nidx_protos::nidx::nidx_searcher_client::NidxSearcherClient;
 use nidx_protos::relation_node::NodeType;
-use nidx_protos::{GraphQuery, GraphSearchRequest, SearchRequest, SuggestFeatures, SuggestRequest, graph_query};
+use nidx_protos::{
+    GraphQuery, GraphSearchRequest, PercolateRequest, SearchRequest, SuggestFeatures, SuggestRequest, graph_query,
+};
 
 use rstest::rstest;
 use sqlx::PgPool;
@@ -41,6 +43,7 @@ enum GrpcOp {
     Search,
     Suggest,
     Graph,
+    Percolate,
 }
 
 enum RequestType {
@@ -120,6 +123,20 @@ impl GrpcOp {
                     .await
                     .map(|response| Box::new(response.into_inner()) as Box<dyn Sharded>)
             }
+
+            Self::Percolate => {
+                let mut request = Request::new(PercolateRequest {
+                    shard_ids: shards,
+                    query: "I saw a blue whaling while sailing the oceans".to_string(),
+                });
+                if matches!(request_type, RequestType::Local) {
+                    request.metadata_mut().insert("nidx-local-only", "1".parse().unwrap());
+                }
+                client
+                    .percolate(request)
+                    .await
+                    .map(|response| Box::new(response.into_inner()) as Box<dyn Sharded>)
+            }
         }
     }
 }
@@ -128,7 +145,7 @@ impl GrpcOp {
 #[sqlx::test]
 async fn test_searchers_with_1_shard_replica(
     #[ignore] pool: PgPool,
-    #[values(GrpcOp::Search, GrpcOp::Suggest, GrpcOp::Graph)] grpc_op: GrpcOp,
+    #[values(GrpcOp::Search, GrpcOp::Suggest, GrpcOp::Graph, GrpcOp::Percolate)] grpc_op: GrpcOp,
 ) -> anyhow::Result<()> {
     let mut fixture = NidxFixture::new(pool).await?;
     let shards: HashSet<Uuid> = create_shards(&mut fixture.api_client, 10).await?.into_iter().collect();
@@ -179,7 +196,7 @@ async fn test_searchers_with_1_shard_replica(
 #[sqlx::test]
 async fn test_searchers_with_2_shard_replica(
     #[ignore] pool: PgPool,
-    #[values(GrpcOp::Search, GrpcOp::Suggest, GrpcOp::Graph)] grpc_op: GrpcOp,
+    #[values(GrpcOp::Search, GrpcOp::Suggest, GrpcOp::Graph, GrpcOp::Percolate)] grpc_op: GrpcOp,
 ) -> anyhow::Result<()> {
     let mut fixture = NidxFixture::new(pool).await?;
     let shards: HashSet<Uuid> = create_shards(&mut fixture.api_client, 10).await?.into_iter().collect();
@@ -241,7 +258,7 @@ async fn test_searchers_with_2_shard_replica(
 #[sqlx::test]
 async fn test_searchers_partial_results(
     #[ignore] pool: PgPool,
-    #[values(GrpcOp::Search, GrpcOp::Suggest, GrpcOp::Graph)] grpc_op: GrpcOp,
+    #[values(GrpcOp::Search, GrpcOp::Suggest, GrpcOp::Graph, GrpcOp::Percolate)] grpc_op: GrpcOp,
 ) -> anyhow::Result<()> {
     let mut fixture = NidxFixture::new(pool).await?;
     let shards: HashSet<Uuid> = create_shards(&mut fixture.api_client, 10).await?.into_iter().collect();

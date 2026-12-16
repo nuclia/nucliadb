@@ -112,7 +112,6 @@ pub async fn shard_percolate_search(
     }
 
     Ok(PercolateResponse {
-        // REVIEW (TODO): validate multi-shard works
         shard_ids: vec![shard_id.to_string()],
         terms,
     })
