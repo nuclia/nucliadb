@@ -103,6 +103,7 @@ fn blocking_percolate(
                     body: percolate_query.clone(),
                     top_k: PERCOLATE_BATCH_SIZE,
                     search_after: cursor,
+                    min_score: 0.000001, // HACK: disable fuzzy fallback
                     ..Default::default()
                 },
                 &PrefilterResult::All,
