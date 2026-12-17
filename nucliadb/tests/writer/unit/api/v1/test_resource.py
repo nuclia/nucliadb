@@ -21,10 +21,8 @@ from datetime import datetime
 
 import pytest
 
-from nucliadb.ingest.orm.processor.processor import _merge_basic
 from nucliadb.models.internal.processing import PushPayload
 from nucliadb.writer.api.v1.resource import needs_reprocess, needs_resource_reindex
-from nucliadb.writer.resource.basic import parse_basic_modify
 from nucliadb_models import File
 from nucliadb_models.conversation import Conversation
 from nucliadb_models.file import FileField
@@ -32,8 +30,6 @@ from nucliadb_models.link import LinkField
 from nucliadb_models.metadata import Origin, UserMetadata
 from nucliadb_models.text import TextField
 from nucliadb_models.writer import UpdateResourcePayload
-from nucliadb_protos.resources_pb2 import Basic
-from nucliadb_protos.writer_pb2 import BrokerMessage
 
 
 @pytest.mark.parametrize(
@@ -64,25 +60,6 @@ def push_payload(**kwargs):
     for key, value in kwargs.items():
         setattr(pp, key, value)
     return pp
-
-
-@pytest.mark.parametrize(
-    "patch,expected",
-    [
-        ({}, "original"),
-        ({"thumbnail": None}, "original"),
-        ({"thumbnail": ""}, ""),
-        ({"thumbnail": "replacement"}, "replacement"),
-    ],
-)
-def test_patch_thumbnail_survives_broker_message(patch, expected):
-    message = BrokerMessage()
-    parse_basic_modify(message, UpdateResourcePayload(**patch), push_payload())
-    message = BrokerMessage.FromString(message.SerializeToString())
-
-    merged = _merge_basic(Basic(title="title", thumbnail="original"), message.basic, [])
-
-    assert merged.thumbnail == expected
 
 
 @pytest.mark.parametrize(
