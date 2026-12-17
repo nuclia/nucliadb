@@ -626,8 +626,13 @@ class Processor:
         resource._previous_status = current_basic.metadata.status
 
         # Merge explicit basic payload for updates
-        if not new_resource and (message.HasField("basic") or len(message.delete_fields) > 0):
-            current_basic = _merge_basic(current_basic, message.basic, list(message.delete_fields))
+        reset_thumbnail = _should_reset_thumbnail(message)
+        if not new_resource and (
+            message.HasField("basic") or len(message.delete_fields) > 0 or reset_thumbnail
+        ):
+            current_basic = _merge_basic(
+                current_basic, message.basic, list(message.delete_fields), reset_thumbnail
+            )
 
         # Apply all basic mutations derived from extracted data
         filenames = await resource.get_filenames()
@@ -796,9 +801,7 @@ _BASIC_IMMUTABLE_FIELDS = ("icon",)
 
 
 def _merge_basic(
-    current: PBBasic,
-    payload: PBBasic,
-    deleted_fields: list[FieldID],
+    current: PBBasic, payload: PBBasic, deleted_fields: list[FieldID], reset_thumbnail: bool = False
 ) -> PBBasic:
     """
     Merge an incoming basic payload onto the existing basic, applying all
@@ -820,6 +823,10 @@ def _merge_basic(
         # Allow deleting the summary
         if any(f.field == "summary" and f.field_type == FieldType.GENERIC for f in deleted_fields):
             merged.ClearField("summary")
+
+        # Allow resetting the thumbnail field if requested. MergeFrom will not overwrite it otherwise.
+        if reset_thumbnail:
+            merged.ClearField("thumbnail")
 
         # Prevent duplicated languages
         unique_languages = set(merged.metadata.languages)
@@ -882,6 +889,16 @@ def _should_set_title_from_link(basic: PBBasic, resource_uuid: str, extracted_ti
     return extracted_title != "" and (
         _should_reset_title(basic, resource_uuid) or basic.title.startswith("http")
     )
+
+
+def _should_reset_thumbnail(message: writer_pb2.BrokerMessage) -> bool:
+    # Check if a generic field with id "thumbnail" is marked for deletion.
+    # If so, remove if from the list of deleted fields and return true.
+    for i, fid in enumerate(message.delete_fields):
+        if fid.field == "thumbnail" and fid.field_type == FieldType.GENERIC:
+            del message.delete_fields[i]
+            return True
+    return False
 
 
 def _apply_extracted_basic_updates(
