@@ -57,7 +57,7 @@ pub async fn extracted_texts(
     Ok(extracted_texts)
 }
 
-fn blocking_extracted_texts(
+pub fn blocking_extracted_texts(
     searcher: &TextSearcher,
     request: ExtractedTextsRequest,
 ) -> NidxResult<ExtractedTextsResponse> {

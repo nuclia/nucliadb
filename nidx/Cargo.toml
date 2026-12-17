@@ -23,6 +23,7 @@ members = [
 ]
 
 [dependencies]
+aho-corasick = "1.1.5"
 anyhow = "1.0.105"
 async-nats = { version = "0.53", default-features = false, features = ["server_2_10", "server_2_11", "server_2_12", "server_2_14", "service", "aws-lc-rs", "jetstream", "nkeys", "crypto", "object-store", "kv", "websockets", "nuid"] }
 base64 = "0.22.1"
