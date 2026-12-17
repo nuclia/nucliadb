@@ -53,10 +53,12 @@ pub async fn purge_deletions(meta: &NidxMetadata, oldest_pending_seq: i64) -> an
             WHERE delete_at IS NULL
             GROUP BY index_id
         )
-        DELETE FROM deletions USING oldest_segments
-        WHERE deletions.index_id = oldest_segments.index_id
-        AND deletions.seq <= oldest_segments.seq
-        AND deletions.seq <= $1",
+        DELETE FROM deletions USING indexes
+        LEFT JOIN oldest_segments ON oldest_segments.index_id = indexes.id
+        LEFT JOIN lpg_projection_watermarks watermark ON watermark.shard_id = indexes.shard_id
+        WHERE deletions.index_id = indexes.id
+        AND (deletions.seq <= oldest_segments.seq OR (indexes.kind = 'lpg' AND oldest_segments.seq IS NULL))
+        AND deletions.seq <= CASE WHEN indexes.kind = 'lpg' THEN watermark.event_id ELSE $1 END",
         oldest_pending_seq
     )
     .execute(&meta.pool)

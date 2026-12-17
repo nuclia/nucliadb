@@ -21,6 +21,7 @@ use std::time::Instant;
 
 use lru::LruCache;
 use nidx_json::JsonSearcher;
+use nidx_lpg::LpgSearcher;
 use nidx_paragraph::ParagraphSearcher;
 use nidx_relation::RelationSearcher;
 use nidx_text::TextSearcher;
@@ -40,6 +41,7 @@ use super::sync::{Operations, ShardIndexes, SyncMetadata};
 
 pub enum IndexSearcher {
     Json(JsonSearcher),
+    Lpg(LpgSearcher),
     Paragraph(ParagraphSearcher),
     Relation(RelationSearcher),
     Text(TextSearcher),
@@ -95,6 +97,7 @@ impl MemoryUsage for IndexSearcher {
     fn memory_usage(&self) -> usize {
         match self {
             IndexSearcher::Json(json_searcher) => json_searcher.space_usage(),
+            IndexSearcher::Lpg(lpg_searcher) => lpg_searcher.space_usage(),
             IndexSearcher::Paragraph(paragraph_searcher) => paragraph_searcher.space_usage(),
             IndexSearcher::Relation(relation_searcher) => relation_searcher.space_usage(),
             IndexSearcher::Text(text_searcher) => text_searcher.space_usage(),
@@ -104,7 +107,7 @@ impl MemoryUsage for IndexSearcher {
 
     fn prewarm_memory_usage(&self) -> usize {
         match self {
-            IndexSearcher::Json(_) => 0,
+            IndexSearcher::Json(_) | IndexSearcher::Lpg(_) => 0,
             IndexSearcher::Paragraph(_) => 0,
             IndexSearcher::Relation(_) => 0,
             IndexSearcher::Text(_) => 0,
@@ -226,6 +229,7 @@ impl IndexCache {
 
         let searcher = match meta.index.kind {
             IndexKind::Json => IndexSearcher::Json(JsonSearcher::open(open_index)?),
+            IndexKind::Lpg => IndexSearcher::Lpg(LpgSearcher::open(open_index)?),
             IndexKind::Text => IndexSearcher::Text(TextSearcher::open(meta.index.config()?, open_index)?),
             IndexKind::Paragraph => IndexSearcher::Paragraph(ParagraphSearcher::open(open_index)?),
             IndexKind::Vector | IndexKind::VectorRelationNode | IndexKind::VectorRelationEdge => {

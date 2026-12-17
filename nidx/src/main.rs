@@ -17,7 +17,7 @@ use clap::Parser;
 use nidx::{
     Settings, api,
     control::{ControlRequest, ControlServer, control_client},
-    indexer, metrics, scheduler, searcher,
+    indexer, lpg_writer, metrics, scheduler, searcher,
     settings::{EnvSettings, IndexerSettings},
     telemetry,
     tool::{ToolCommand, run_tool},
@@ -52,6 +52,7 @@ enum Component {
     Scheduler,
     Searcher,
     Api,
+    LpgWriter,
 }
 
 // Main wrapper needed to initialize Sentry before Tokio
@@ -101,64 +102,77 @@ fn main() -> anyhow::Result<()> {
 async fn do_main(env_settings: EnvSettings, components: Vec<Component>) -> anyhow::Result<()> {
     telemetry::init(&env_settings.telemetry)?;
 
-    let settings = Settings::from_env_settings(env_settings).await?;
     let mut metrics = Registry::with_prefix("nidx");
     metrics::common::register(&mut metrics);
 
     let shutdown = CancellationToken::new();
-
-    let needs_nats = components
-        .iter()
-        .any(|c| matches!(c, Component::Indexer | Component::Scheduler));
-    let nats_client = if needs_nats {
-        if let Some(IndexerSettings {
-            nats_server: Some(nats_server),
-            ..
-        }) = settings.indexer.as_ref()
-        {
-            Some(async_nats::connect(&nats_server).await?)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
     let mut task_ids = HashMap::new();
     let mut tasks = JoinSet::new();
-    let mut has_searcher = false;
-    components.iter().for_each(|component| {
-        let task = match component {
-            Component::Indexer => {
-                metrics::indexer::register(&mut metrics);
-                tasks.spawn(indexer::run(settings.clone(), shutdown.clone(), nats_client.clone()))
-            }
-            Component::Worker => {
-                metrics::worker::register(&mut metrics);
-                tasks.spawn(worker::run(settings.clone(), shutdown.clone()))
-            }
-            Component::Scheduler => {
-                metrics::scheduler::register(&mut metrics);
-                tasks.spawn(scheduler::run(settings.clone(), shutdown.clone(), nats_client.clone()))
-            }
-            Component::Searcher => {
-                has_searcher = true;
-                metrics::searcher::register(&mut metrics);
-                metrics::searcher::SYNC_DELAY.set(100_000.0); // Initialize to something large since we don't know yet, but it's not 0
-                tasks.spawn(searcher::run(settings.clone(), shutdown.clone()))
-            }
-            Component::Api => tasks.spawn(api::run(settings.clone(), shutdown.clone())),
-        };
-        task_ids.insert(task.id(), component);
-    });
+    let (writers, components): (Vec<_>, Vec<_>) =
+        components.into_iter().partition(|c| matches!(c, Component::LpgWriter));
+    for writer in writers {
+        let config = env_settings
+            .lpg_writer
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("LPG writer settings required"))?;
+        let task = tasks.spawn(lpg_writer::run(config, shutdown.clone()));
+        task_ids.insert(task.id(), writer);
+    }
 
+    if !components.is_empty() {
+        let settings = Settings::from_env_settings(env_settings).await?;
+        let needs_nats = components
+            .iter()
+            .any(|c| matches!(c, Component::Indexer | Component::Scheduler));
+        let nats_client = if needs_nats {
+            if let Some(IndexerSettings {
+                nats_server: Some(nats_server),
+                ..
+            }) = settings.indexer.as_ref()
+            {
+                Some(async_nats::connect(&nats_server).await?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut has_searcher = false;
+        components.into_iter().for_each(|component| {
+            let task = match component {
+                Component::Indexer => {
+                    metrics::indexer::register(&mut metrics);
+                    tasks.spawn(indexer::run(settings.clone(), shutdown.clone(), nats_client.clone()))
+                }
+                Component::Worker => {
+                    metrics::worker::register(&mut metrics);
+                    tasks.spawn(worker::run(settings.clone(), shutdown.clone()))
+                }
+                Component::Scheduler => {
+                    metrics::scheduler::register(&mut metrics);
+                    tasks.spawn(scheduler::run(settings.clone(), shutdown.clone(), nats_client.clone()))
+                }
+                Component::Searcher => {
+                    has_searcher = true;
+                    metrics::searcher::register(&mut metrics);
+                    metrics::searcher::SYNC_DELAY.set(100_000.0); // Initialize to something large since we don't know yet, but it's not 0
+                    tasks.spawn(searcher::run(settings.clone(), shutdown.clone()))
+                }
+                Component::Api => tasks.spawn(api::run(settings.clone(), shutdown.clone())),
+                Component::LpgWriter => unreachable!(),
+            };
+            task_ids.insert(task.id(), component);
+        });
+
+        if let Some(control_socket) = &settings.control_socket {
+            let control_socket = control_socket.clone();
+            let mut control = ControlServer::new(settings.metadata.clone(), has_searcher, nats_client);
+            tokio::spawn(async move { control.run(&control_socket).await });
+        }
+    }
     // Purposely not tracked, we want metrics until the process finally dies
     tokio::spawn(metrics_server(metrics));
-    if let Some(control_socket) = &settings.control_socket {
-        let control_socket = control_socket.clone();
-        let mut control = ControlServer::new(settings.metadata.clone(), has_searcher, nats_client);
-        tokio::spawn(async move { control.run(&control_socket).await });
-    }
 
     let termination_listener = async {
         let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate()).unwrap();

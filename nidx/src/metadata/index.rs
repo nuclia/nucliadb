@@ -39,6 +39,7 @@ pub enum IndexKind {
     VectorRelationNode,
     VectorRelationEdge,
     Json,
+    Lpg,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, sqlx::Type, Serialize, Deserialize)]
@@ -78,9 +79,19 @@ pub enum IndexConfig {
     VectorRelationNode(VectorConfig),
     VectorRelationEdge(VectorConfig),
     Json(()),
+    Lpg(()),
 }
 
 impl Index {
+    /// Pin an active index while assigning merge work or publishing its result.
+    pub(crate) async fn lock_live(meta: &mut sqlx::PgConnection, id: IndexId) -> sqlx::Result<()> {
+        sqlx::query("SELECT id FROM indexes WHERE id = $1 AND deleted_at IS NULL FOR SHARE")
+            .bind(id)
+            .fetch_one(meta)
+            .await?;
+        Ok(())
+    }
+
     pub async fn create(
         meta: impl Executor<'_, Database = Postgres>,
         shard_id: Uuid,
@@ -297,6 +308,7 @@ impl IndexConfig {
             Self::VectorRelationNode(_) => IndexKind::VectorRelationNode,
             Self::VectorRelationEdge(_) => IndexKind::VectorRelationEdge,
             Self::Json(_) => IndexKind::Json,
+            Self::Lpg(_) => IndexKind::Lpg,
         }
     }
 }
@@ -314,6 +326,7 @@ impl Serialize for IndexConfig {
             Self::VectorRelationNode(config) => config.serialize(serializer),
             Self::VectorRelationEdge(config) => config.serialize(serializer),
             Self::Json(config) => config.serialize(serializer),
+            Self::Lpg(config) => config.serialize(serializer),
         }
     }
 }

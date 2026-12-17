@@ -16,6 +16,7 @@
 use std::io::Result;
 
 fn main() -> Result<()> {
+    println!("cargo:rerun-if-changed=lpg.proto");
     println!("cargo:rerun-if-changed=nidx.proto");
     println!("cargo:rerun-if-changed=nodereader.proto");
     println!("cargo:rerun-if-changed=noderesources.proto");
@@ -25,7 +26,11 @@ fn main() -> Result<()> {
     tonic_prost_build::configure()
         .emit_rerun_if_changed(false)
         .compile_protos(
-            &["nidx_protos/nidx.proto", "../../nucliadb_protos/kb_usage.proto"],
+            &[
+                "nidx_protos/nidx.proto",
+                "nidx_protos/lpg.proto",
+                "../../nucliadb_protos/kb_usage.proto",
+            ],
             &["../../", ".."],
         )?;
     Ok(())

@@ -13,8 +13,8 @@
 // limitations under the License.
 //
 
-use tantivy::schema::JsonObjectOptions;
-use tantivy::schema::{FAST, Field, INDEXED, STORED, Schema, TEXT};
+use nidx_tantivy::utils::json_field_options;
+use tantivy::schema::{FAST, Field, INDEXED, STORED, Schema};
 
 #[derive(Debug, Clone)]
 pub struct JsonSchema {
@@ -34,12 +34,7 @@ impl JsonSchema {
         let rid = sb.add_bytes_field("uuid", STORED | INDEXED);
         let encoded_rid = sb.add_u64_field("encoded_resource_id", FAST);
 
-        // STORED: field values are retrievable
-        // TEXT: values are tokenised into the inverted index (enables TermQuery)
-        // FAST: values are stored in columnar format (enables FastFieldRangeQuery
-        //       for numeric and string range predicates on JSON sub-paths)
-        let json_options: JsonObjectOptions = (STORED | TEXT | FAST).into();
-        let json = sb.add_json_field("json", json_options);
+        let json = sb.add_json_field("json", json_field_options());
 
         let schema = sb.build();
 

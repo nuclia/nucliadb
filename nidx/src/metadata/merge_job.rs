@@ -38,6 +38,16 @@ impl MergeJob {
         priority: i32,
     ) -> sqlx::Result<MergeJob> {
         let mut tx = meta.transaction().await?;
+        // Graph deletion takes the index lock before cancelling jobs. Reject a
+        // stale plan rather than assigning new work to a retired graph index.
+        let live_graph: Option<bool> =
+            sqlx::query_scalar("SELECT deleted_at IS NULL FROM indexes WHERE id = $1 AND kind = 'lpg' FOR SHARE")
+                .bind(index_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if live_graph == Some(false) {
+            return Err(sqlx::Error::RowNotFound);
+        }
         let job = sqlx::query_as!(
             MergeJob,
             "INSERT INTO merge_jobs (seq, index_id, priority) VALUES ($1, $2, $3) RETURNING *",

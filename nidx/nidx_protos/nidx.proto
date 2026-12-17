@@ -31,6 +31,8 @@ service NidxSearcher {
 
 service NidxIndexer {
   rpc Index(nodewriter.IndexMessage) returns (nodewriter.OpStatus) {}
+  // Internal, ordered outbox delivery from the LPG writer.
+  rpc IndexLpg(nodewriter.LpgIndexMessage) returns (nodewriter.OpStatus) {}
 }
 
 // This is a subset from writer.proto, with the things we need for notifications

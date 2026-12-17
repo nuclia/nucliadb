@@ -33,6 +33,10 @@ pub mod nidx {
     tonic::include_proto!("nidx");
 }
 
+pub mod lpg {
+    tonic::include_proto!("lpg");
+}
+
 pub mod kb_usage {
     tonic::include_proto!("kb_usage");
 }

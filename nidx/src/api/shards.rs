@@ -22,11 +22,14 @@ use crate::NidxMetadata;
 use crate::errors::{NidxError, NidxResult};
 use crate::metadata::{Index, IndexConfig, IndexKind, MergeJob, Segment, Shard};
 
+/// `NewShard` feature that adds the graph `nodes` and `edges` indexes to a shard.
+pub const LPG_FEATURE: &str = "lpg";
+
 pub async fn create_shard(
     meta: &NidxMetadata,
     kbid: Uuid,
     vector_configs: Vec<(String, VectorConfig)>,
-    _features: HashSet<&str>,
+    features: HashSet<&str>,
 ) -> NidxResult<Shard> {
     if vector_configs.is_empty() {
         return Err(NidxError::invalid("Can't create shard without a vector index"));
@@ -41,6 +44,16 @@ pub async fn create_shard(
     for (vectorset_id, config) in vector_configs.into_iter() {
         Index::create(&mut *tx, shard.id, &vectorset_id, config.into()).await?;
     }
+    if features.contains(LPG_FEATURE) {
+        for name in [nidx_lpg::NODES, nidx_lpg::EDGES] {
+            Index::create(&mut *tx, shard.id, name, IndexConfig::Lpg(())).await?;
+        }
+        sqlx::query("INSERT INTO lpg_projection_watermarks (shard_id, tenant_id) VALUES ($1, $2)")
+            .bind(shard.id)
+            .bind(kbid)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
 
     Ok(shard)
@@ -51,16 +64,26 @@ pub async fn create_shard(
 /// Segment deletions will be purged eventually by the worker.
 pub async fn delete_shard(meta: &NidxMetadata, shard_id: Uuid) -> NidxResult<()> {
     let mut tx = meta.transaction().await?;
+    // Graph shards: lock the projection watermark first (same lock order as
+    // LPG publication) and fence delayed mutations. The flag survives purge.
+    sqlx::query("UPDATE lpg_projection_watermarks SET deleted = TRUE WHERE shard_id = $1")
+        .bind(shard_id)
+        .execute(&mut *tx)
+        .await?;
     let shard = match Shard::get(&mut *tx, shard_id).await {
         Ok(shard) => shard,
-        Err(sqlx::error::Error::RowNotFound) => return Ok(()),
+        Err(sqlx::error::Error::RowNotFound) => {
+            tx.commit().await?;
+            return Ok(());
+        }
         Err(e) => return Err(e.into()),
     };
 
-    for index in shard.indexes(&mut *tx).await?.into_iter() {
+    for index in shard.indexes(&mut *tx).await? {
+        // Same lock order as merge scheduling and LPG publication.
+        index.mark_delete(&mut *tx).await?;
         MergeJob::delete_many_by_index(&mut *tx, index.id).await?;
         Segment::mark_delete_by_index(&mut *tx, index.id).await?;
-        index.mark_delete(&mut *tx).await?;
     }
 
     shard.mark_delete(&mut *tx).await?;

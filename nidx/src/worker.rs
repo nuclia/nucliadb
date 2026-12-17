@@ -169,36 +169,50 @@ pub async fn run_job(
     let work_path = work_dir.path().to_path_buf();
     let span = Span::current();
     let index2 = index.clone();
-    let merged: NewSegment = tokio::task::spawn_blocking(move || {
+    let merged: Option<NewSegment> = tokio::task::spawn_blocking(move || {
         span.in_scope(|| match index.kind {
             IndexKind::Vector | IndexKind::VectorRelationNode | IndexKind::VectorRelationEdge => VectorIndexer
                 .merge(&work_path, index2.config().unwrap(), merge_inputs)
-                .map(|x| x.into()),
+                .map(|x| Some(x.into())),
             IndexKind::Text => TextIndexer
                 .merge(&work_path, index2.config().unwrap(), merge_inputs)
-                .map(|x| x.into()),
-            IndexKind::Paragraph => ParagraphIndexer.merge(&work_path, merge_inputs).map(|x| x.into()),
-            IndexKind::Json => nidx_json::JsonIndexer.merge(&work_path, merge_inputs).map(|x| x.into()),
+                .map(|x| Some(x.into())),
+            IndexKind::Paragraph => ParagraphIndexer.merge(&work_path, merge_inputs).map(|x| Some(x.into())),
+            IndexKind::Json => nidx_json::JsonIndexer
+                .merge(&work_path, merge_inputs)
+                .map(|x| Some(x.into())),
+            IndexKind::Lpg => nidx_lpg::merge(&work_path, merge_inputs).map(|x| x.map(Into::into)),
             IndexKind::Relation => RelationIndexer
                 .merge(&work_path, index2.config().unwrap(), merge_inputs)
-                .map(|x| x.into()),
+                .map(|x| Some(x.into())),
         })
     })
     .await??;
 
-    let mut tx = if merged.records == 0 {
-        // If segment empty, do not upload/register it
-        meta.transaction().await?
-    } else {
+    let output = if let Some(merged) = merged.filter(|m| m.records != 0) {
         // Upload
         let segment = Segment::create(&meta.pool, job.index_id, job.seq, merged.records, merged.index_metadata).await?;
         let size = pack_and_upload(storage, work_dir.path(), segment.id.storage_key()).await?;
 
-        // Record new segment and delete old ones
-        let mut tx = meta.transaction().await?;
-        segment.mark_ready(&mut *tx, size as i64).await?;
-        tx
+        Some((segment, size))
+    } else {
+        // If segment empty, do not upload/register it
+        None
     };
+
+    let mut tx = meta.transaction().await?;
+    // A graph deletion or a retry can retire this job while we are uploading.
+    // Do not publish a second output for a job that no longer exists.
+    if index.kind == IndexKind::Lpg {
+        Index::lock_live(&mut tx, index.id).await?;
+        sqlx::query("SELECT id FROM merge_jobs WHERE id = $1 FOR UPDATE")
+            .bind(job.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    }
+    if let Some((segment, size)) = output {
+        segment.mark_ready(&mut *tx, size as i64).await?;
+    }
 
     // Delete old segments
     Segment::mark_many_for_deletion(&mut *tx, &segment_ids).await?;

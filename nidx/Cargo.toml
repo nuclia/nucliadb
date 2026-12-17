@@ -12,6 +12,7 @@ required-features = ["telemetry"]
 members = [
     "nidx_binding",
     "nidx_json",
+    "nidx_lpg",
     "nidx_paragraph",
     "nidx_protos",
     "nidx_relation",
@@ -47,6 +48,7 @@ nidx_text = { version = "0.1.0", path = "nidx_text" }
 nidx_paragraph = { version = "0.1.0", path = "nidx_paragraph" }
 nidx_relation = { version = "0.1.0", path = "nidx_relation" }
 nidx_json = { version = "0.1.0", path = "nidx_json" }
+nidx_lpg = { version = "0.1.0", path = "nidx_lpg" }
 config = { version = "0.15.19", default-features = false }
 thiserror = "2.0.17"
 prometheus-client = "0.24.0"

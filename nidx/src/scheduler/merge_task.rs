@@ -74,6 +74,7 @@ impl MergeScheduler {
                 SELECT
                     indexes.id AS "id: IndexId",
                     indexes.kind AS "kind: IndexKind",
+                    CASE WHEN indexes.kind = 'lpg' THEN watermark.event_id ELSE $1 END AS "safe_seq!",
                     array_agg(
                         -- segment_id, records, force_merge (has more than N deletions)
                         (segments.id, records, segments.seq < COALESCE(index_deletion_window.seq, 0))
@@ -81,13 +82,16 @@ impl MergeScheduler {
                     ) AS "segments!: Vec<(SegmentId, i64, bool)>"
                 FROM segments
                 JOIN indexes ON segments.index_id = indexes.id
+                LEFT JOIN lpg_projection_watermarks watermark ON indexes.shard_id = watermark.shard_id
                 LEFT JOIN index_deletion_window ON segments.index_id = index_deletion_window.id
                 WHERE
                     delete_at IS NULL AND merge_job_id IS NULL
-                    AND segments.seq <= $1
+                    AND indexes.deleted_at IS NULL
+                    AND segments.seq <= CASE WHEN indexes.kind = 'lpg' THEN watermark.event_id ELSE $1 END
                 GROUP BY
                     indexes.id,
                     indexes.kind,
+                    watermark.event_id,
                     -- Only merge vector segments with same tags
                     CASE WHEN kind = 'vector' THEN index_metadata::text ELSE NULL END,
                     index_deletion_window.id
@@ -103,7 +107,7 @@ impl MergeScheduler {
         for index in indexes {
             let segment_info: HashMap<_, _> = index.segments.iter().map(|(id, rec, f)| (*id, (*rec, *f))).collect();
             let merges = match index.kind {
-                IndexKind::Text | IndexKind::Paragraph | IndexKind::Relation | IndexKind::Json => {
+                IndexKind::Text | IndexKind::Paragraph | IndexKind::Relation | IndexKind::Json | IndexKind::Lpg => {
                     log_merge::plan_merges(&self.merge_settings.log, index.segments)
                 }
                 IndexKind::Vector | IndexKind::VectorRelationNode | IndexKind::VectorRelationEdge => {
@@ -117,7 +121,7 @@ impl MergeScheduler {
                     (records + segment.0, forced || segment.1)
                 });
                 let priority = calculate_priority(m.len(), records, forced);
-                MergeJob::create(meta, index.id, &m, last_indexed_seq, priority).await?;
+                MergeJob::create(meta, index.id, &m, index.safe_seq.into(), priority).await?;
             }
         }
 
@@ -163,6 +167,40 @@ mod tests {
                 },
                 ..Default::default()
             })
+        }
+
+        #[sqlx::test]
+        async fn lpg_merges_use_projection_watermark(pool: sqlx::PgPool) -> anyhow::Result<()> {
+            let meta = NidxMetadata::new_with_pool(pool).await?;
+            let tenant = Uuid::new_v4();
+            let storage = std::sync::Arc::new(object_store::memory::InMemory::new());
+            use crate::{lpg_projection::apply, lpg_writer::Mutation};
+            let shard = crate::lpg_projection::create_test_shard(&meta, tenant).await?;
+            let node = Mutation::UpsertNode {
+                id: 17,
+                labels: vec!["A".into()],
+                properties: json!({}),
+                taxonomies: vec![],
+            };
+            for seq in 991..=993 {
+                apply(&meta, storage.clone(), tenant, shard, seq, &node).await?;
+            }
+            let work = tempfile::tempdir()?;
+            for (floor, expected) in [(1_i64, 993_i64), (9000, 995)] {
+                merge_scheduler().schedule_merges(&meta, floor.into()).await?;
+                let job = MergeJob::take(&meta.pool).await?.expect("LPG merge job");
+                assert_eq!(i64::from(job.seq), expected);
+                crate::worker::run_job(&meta, &job, storage.clone(), work.path()).await?;
+                let live = Segment::in_index(&meta.pool, job.index_id).await?;
+                assert_eq!(live.len(), 1);
+                assert_eq!(live[0].records, 1);
+                if expected == 993 {
+                    for seq in [994, 995] {
+                        apply(&meta, storage.clone(), tenant, shard, seq, &node).await?;
+                    }
+                }
+            }
+            Ok(())
         }
 
         #[sqlx::test]

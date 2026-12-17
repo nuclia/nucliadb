@@ -16,6 +16,7 @@ use anyhow::anyhow;
 use async_nats::jetstream::consumer::PullConsumer;
 use futures::stream::StreamExt;
 use nidx_protos::IndexMessage;
+use nidx_protos::LpgIndexMessage;
 use nidx_protos::OpStatus;
 use nidx_protos::Resource;
 use nidx_protos::TypeMessage;
@@ -90,10 +91,40 @@ impl IndexerServer {
     pub fn into_service(self) -> axum::Router {
         tonic::service::Routes::new(NidxIndexerServer::new(self)).into_axum_router()
     }
+
+    async fn apply_lpg_message(&self, msg: LpgIndexMessage) -> tonic::Result<()> {
+        let tenant =
+            Uuid::parse_str(&msg.tenant_id).map_err(|_| tonic::Status::invalid_argument("Invalid tenant ID"))?;
+        let shard = Uuid::parse_str(&msg.shard_id).map_err(|_| tonic::Status::invalid_argument("Invalid shard ID"))?;
+        if msg.event_id <= 0 {
+            return Err(tonic::Status::invalid_argument("Invalid LPG event ID"));
+        }
+        let mutation = serde_json::from_slice(&msg.mutation_json)
+            .map_err(|_| tonic::Status::invalid_argument("Invalid LPG mutation"))?;
+        crate::lpg_projection::apply(
+            &self.meta,
+            self.segment_storage.clone(),
+            tenant,
+            shard,
+            msg.event_id,
+            &mutation,
+        )
+        .await
+        .map_err(NidxError::from)?;
+        Ok(())
+    }
 }
 
 #[tonic::async_trait]
 impl NidxIndexer for IndexerServer {
+    async fn index_lpg(&self, request: tonic::Request<LpgIndexMessage>) -> tonic::Result<tonic::Response<OpStatus>> {
+        self.apply_lpg_message(request.into_inner()).await?;
+        Ok(tonic::Response::new(OpStatus {
+            status: nidx_protos::op_status::Status::Ok.into(),
+            ..Default::default()
+        }))
+    }
+
     async fn index(&self, request: tonic::Request<IndexMessage>) -> tonic::Result<tonic::Response<OpStatus>> {
         let msg = request.into_inner();
 
@@ -123,6 +154,34 @@ pub async fn run_nats(
     shutdown: CancellationToken,
     nats_client: async_nats::Client,
 ) -> anyhow::Result<()> {
+    let jetstream = async_nats::jetstream::new(nats_client);
+    if !settings
+        .indexer
+        .as_ref()
+        .is_some_and(|indexer| indexer.lpg_jetstream_enabled)
+    {
+        return run_resource_consumer(settings, shutdown, jetstream).await;
+    }
+
+    let indexer = IndexerServer::new(settings.clone())?;
+    let lpg_shutdown = shutdown.child_token();
+    let lpg = crate::lpg_jetstream::consume(jetstream.clone(), lpg_shutdown.clone(), |msg| {
+        indexer.apply_lpg_message(msg)
+    });
+    let resources = async {
+        let result = run_resource_consumer(settings, shutdown, jetstream).await;
+        lpg_shutdown.cancel();
+        result
+    };
+    let (result, ()) = tokio::join!(resources, lpg);
+    result
+}
+
+async fn run_resource_consumer(
+    settings: Settings,
+    shutdown: CancellationToken,
+    jetstream: async_nats::jetstream::Context,
+) -> anyhow::Result<()> {
     let meta = settings.metadata.clone();
 
     let indexer_settings = settings.indexer.as_ref().ok_or(anyhow!("Indexer settings required"))?;
@@ -131,7 +190,6 @@ pub async fn run_nats(
     let storage_settings = settings.storage.as_ref().ok_or(anyhow!("Storage settings required"))?;
     let segment_storage = &storage_settings.object_store;
 
-    let jetstream = async_nats::jetstream::new(nats_client);
     let consumer: PullConsumer = jetstream.get_consumer_from_stream("nidx", "nidx").await?;
     let message_ttl = consumer.cached_info().config.ack_wait;
     let in_progress_interval = message_ttl.mul_f32(0.8);
@@ -271,7 +329,8 @@ pub async fn process_index_message(
 #[instrument(skip(meta))]
 pub async fn delete_resource(meta: &NidxMetadata, shard_id: &str, resource: String, seq: Seq) -> anyhow::Result<()> {
     let shard_id = Uuid::parse_str(shard_id)?;
-    let indexes = Index::for_shard(&meta.pool, shard_id).await?;
+    let mut indexes = Index::for_shard(&meta.pool, shard_id).await?;
+    indexes.retain(|i| i.kind != IndexKind::Lpg);
 
     let mut tx = meta.transaction().await?;
     for index in &indexes {
@@ -314,7 +373,7 @@ pub async fn index_resource(
     let single_vector_index = num_vector_indexes == 1;
 
     let mut tasks: JoinSet<anyhow::Result<IndexingResult>> = JoinSet::new();
-    for index in indexes {
+    for index in indexes.into_iter().filter(|i| i.kind != IndexKind::Lpg) {
         let resource = Arc::clone(&resource);
         let meta = meta.clone();
         let output_dir = tempfile::tempdir_in(work_path)?;
@@ -385,6 +444,7 @@ fn index_resource_to_index(
 ) -> anyhow::Result<(Option<NewSegment>, Vec<String>)> {
     let t = Instant::now();
     let segment = match index.kind {
+        IndexKind::Lpg => return Ok((None, vec![])),
         IndexKind::Vector | IndexKind::VectorRelationNode | IndexKind::VectorRelationEdge => nidx_vector::VectorIndexer
             .index_resource(output_dir, &index.config()?, resource, &index.name, single_vector_index)?
             .map(|x| x.into()),
@@ -403,6 +463,7 @@ fn index_resource_to_index(
     };
 
     let deletions = match index.kind {
+        IndexKind::Lpg => Vec::new(),
         IndexKind::Vector | IndexKind::VectorRelationNode | IndexKind::VectorRelationEdge => {
             nidx_vector::VectorIndexer.deletions_for_resource(resource, &index.name)
         }

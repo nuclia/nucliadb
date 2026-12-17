@@ -200,6 +200,8 @@ pub struct IndexerSettings {
     #[serde(flatten, deserialize_with = "deserialize_object_store")]
     pub object_store: Arc<DynObjectStore>,
     pub nats_server: Option<String>,
+    #[serde(default)]
+    pub lpg_jetstream_enabled: bool,
 }
 
 #[derive(Clone, Deserialize, Debug)]
@@ -378,6 +380,14 @@ pub struct AuditSettings {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct LpgWriterSettings {
+    pub database_url: String,
+    pub api_url: String,
+    pub indexer_url: Option<String>,
+    pub nats_server: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct EnvSettings {
     /// Connection to the metadata database
     /// Mandatory for all components
@@ -386,6 +396,8 @@ pub struct EnvSettings {
     /// Indexing configuration, should match nucliadb
     /// Required by indexer and scheduler
     pub indexer: Option<IndexerSettings>,
+
+    pub lpg_writer: Option<LpgWriterSettings>,
 
     /// Storage configuration for our segments
     /// Required by indexer, worker, searcher

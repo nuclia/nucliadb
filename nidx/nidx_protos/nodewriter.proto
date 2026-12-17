@@ -42,6 +42,13 @@ message IndexMessage {
     IndexMessageSource source = 10;
 }
 
+message LpgIndexMessage {
+    string tenant_id = 1;
+    string shard_id = 2;
+    int64 event_id = 3;
+    bytes mutation_json = 4;
+}
+
 enum VectorType {
     DENSE_F32 = 0;
 }

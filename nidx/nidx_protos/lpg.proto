@@ -1,0 +1,89 @@
+syntax = "proto3";
+
+package lpg;
+
+import "google/protobuf/empty.proto";
+
+// Each tenant UUID names one graph. Properties are JSON objects encoded as
+// UTF-8 JSON, rather than Struct, to avoid converting integer IDs to doubles.
+// On creation, omitted properties default to {}.
+// The complete serialized JSON mutation sent for indexing is limited to 3 MiB
+// (3,145,728 bytes), including IDs, labels, properties and taxonomy paths or
+// endpoints. Exceeding the limit returns RESOURCE_EXHAUSTED without committing
+// the mutation. Graph properties are not sent for indexing.
+service LpgWriter {
+  rpc CreateGraph(CreateGraphRequest) returns (Graph);
+  rpc GetGraph(GraphKey) returns (Graph);
+  rpc UpdateGraph(UpdateGraphRequest) returns (Graph);
+  rpc DeleteGraph(GraphKey) returns (google.protobuf.Empty);
+
+  rpc CreateNode(CreateNodeRequest) returns (Node);
+  rpc GetNode(EntityKey) returns (Node);
+  rpc UpdateNode(UpdateNodeRequest) returns (Node);
+  rpc DeleteNode(EntityKey) returns (google.protobuf.Empty);
+
+  rpc CreateEdge(CreateEdgeRequest) returns (Edge);
+  rpc GetEdge(EntityKey) returns (Edge);
+  rpc UpdateEdge(UpdateEdgeRequest) returns (Edge);
+  rpc DeleteEdge(EntityKey) returns (google.protobuf.Empty);
+}
+
+message GraphKey { string tenant_id = 1; }
+message EntityKey {
+  string tenant_id = 1;
+  int64 id = 2;
+}
+
+message Graph {
+  string tenant_id = 1;
+  string properties = 2;
+}
+message CreateGraphRequest {
+  string tenant_id = 1;
+  optional string properties = 2;
+}
+message UpdateGraphRequest {
+  string tenant_id = 1;
+  string properties = 2;
+}
+
+message Node {
+  int64 id = 1;
+  repeated string labels = 2;
+  string properties = 3;
+  // Slash-prefixed taxonomy paths ("/" is the root); NUL is not allowed.
+  repeated string taxonomies = 4;
+}
+message CreateNodeRequest {
+  string tenant_id = 1;
+  repeated string labels = 2;
+  optional string properties = 3;
+  repeated string taxonomies = 4;
+}
+// Replaces both mutable fields. Labels cannot be changed.
+message UpdateNodeRequest {
+  string tenant_id = 1;
+  int64 id = 2;
+  string properties = 3;
+  repeated string taxonomies = 4;
+}
+
+message Edge {
+  int64 id = 1;
+  repeated string labels = 2;
+  string properties = 3;
+  int64 source = 4;
+  int64 destination = 5;
+}
+message CreateEdgeRequest {
+  string tenant_id = 1;
+  repeated string labels = 2;
+  optional string properties = 3;
+  int64 source = 4;
+  int64 destination = 5;
+}
+message UpdateEdgeRequest {
+  string tenant_id = 1;
+  int64 id = 2;
+  string properties = 3;
+}

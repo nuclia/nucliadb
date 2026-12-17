@@ -46,9 +46,11 @@ impl NidxFixture {
         let settings = Settings {
             metadata: NidxMetadata::new_with_pool(pool).await?,
             settings: EnvSettings {
+                lpg_writer: None,
                 indexer: Some(nidx::settings::IndexerSettings {
                     object_store: Arc::new(InMemory::new()),
                     nats_server: None,
+                    lpg_jetstream_enabled: false,
                 }),
                 storage: Some(StorageSettings {
                     object_store: Arc::new(InMemory::new()),

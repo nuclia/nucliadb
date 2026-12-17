@@ -82,6 +82,7 @@ impl EncodeLabelValue for IndexKindLabel {
             IndexKind::VectorRelationNode => "vector_relation_node",
             IndexKind::VectorRelationEdge => "vector_relation_edge",
             IndexKind::Json => "json",
+            IndexKind::Lpg => "lpg",
         };
         encoder.write_str(txt)
     }

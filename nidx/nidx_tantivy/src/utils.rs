@@ -13,7 +13,12 @@
 // limitations under the License.
 //
 
-use tantivy::schema::Facet;
+use tantivy::schema::{FAST, Facet, JsonObjectOptions, STORED, TEXT};
+
+/// Stored JSON with text postings and fast fields for numeric/range filters.
+pub fn json_field_options() -> JsonObjectOptions {
+    (STORED | TEXT | FAST).into()
+}
 
 pub fn decode_facet(facet: &str) -> Facet {
     Facet::from_encoded(facet.to_string().into_bytes()).unwrap()

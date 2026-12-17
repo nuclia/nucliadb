@@ -2555,6 +2555,7 @@ dependencies = [
  "lazy_static",
  "lru 0.18.2",
  "nidx_json",
+ "nidx_lpg",
  "nidx_paragraph",
  "nidx_protos",
  "nidx_relation",
@@ -2619,6 +2620,18 @@ dependencies = [
  "tantivy",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "nidx_lpg"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "nidx_tantivy",
+ "nidx_types",
+ "serde_json",
+ "tantivy",
+ "tempfile",
 ]
 
 [[package]]

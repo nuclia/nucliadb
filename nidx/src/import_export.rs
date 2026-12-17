@@ -23,7 +23,6 @@ use anyhow::anyhow;
 use futures::TryStreamExt;
 use object_store::{DynObjectStore, ObjectStoreExt};
 use serde::{Deserialize, Serialize};
-use sqlx::postgres::PgPoolCopyExt;
 use tar::Header;
 use tokio::{io::AsyncWriteExt, runtime::Handle};
 use tokio_stream::StreamExt;
@@ -32,7 +31,7 @@ use uuid::Uuid;
 
 use crate::{
     NidxMetadata,
-    metadata::{Index, IndexId, Segment},
+    metadata::{Index, IndexId, IndexKind, Segment},
 };
 
 /// Some metadata summary that is useful during import
@@ -50,14 +49,24 @@ pub async fn export_shard(
     index_id: Option<IndexId>,
     writer: impl Write + Send + 'static,
 ) -> anyhow::Result<()> {
+    // Keep indexes, deletion keys, watermark and the list of blobs from one
+    // committed snapshot even while the projection or a merge is publishing.
+    let mut tx = meta.transaction().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
     let indexes = if let Some(index_id) = index_id {
-        let index = Index::get(&meta.pool, index_id).await?;
+        let index = Index::get(&mut *tx, index_id).await?;
         if index.shard_id != shard_id {
             return Err(anyhow!("index_id does not match shard_id in download_shard()"));
         }
+        anyhow::ensure!(
+            index.kind != IndexKind::Lpg,
+            "export the whole graph shard, not one LPG index"
+        );
         vec![index]
     } else {
-        Index::for_shard(&meta.pool, shard_id).await?
+        Index::for_shard(&mut *tx, shard_id).await?
     };
 
     // Once the tar builder is created, we must be careful handling errors so that the
@@ -70,7 +79,7 @@ pub async fn export_shard(
 
     // Export metadata (in the order it needs to be imported)
     let index_ids: Vec<IndexId> = indexes.iter().map(|i| i.id).collect();
-    let segments = Segment::in_indexes(&meta.pool, &index_ids).await?;
+    let segments = Segment::in_indexes(&mut *tx, &index_ids).await?;
 
     let metadata = ExportMetadata {
         shard: shard_id,
@@ -94,16 +103,26 @@ pub async fn export_shard(
         .join(",");
 
     let query = &format!("SELECT * FROM shards WHERE id = '{shard_id}'");
-    tar = archive_query(tar, &meta, query, "shards").await?;
+    tar = archive_query(tar, &mut tx, query, "shards").await?;
 
     let query = &format!("SELECT * FROM indexes WHERE id IN ({index_id_str})");
-    tar = archive_query(tar, &meta, query, "indexes").await?;
+    tar = archive_query(tar, &mut tx, query, "indexes").await?;
 
-    let query = &format!("SELECT * FROM segments WHERE index_id IN ({index_id_str})");
-    tar = archive_query(tar, &meta, query, "segments").await?;
+    // Only active segments have exported blobs. A pending source merge job
+    // does not exist on the destination.
+    let query = &format!(
+        "SELECT id, index_id, seq, records, size_bytes, NULL::bigint AS merge_job_id, index_metadata, delete_at
+         FROM segments WHERE index_id IN ({index_id_str}) AND delete_at IS NULL"
+    );
+    tar = archive_query(tar, &mut tx, query, "segments").await?;
 
     let query = &format!("SELECT * FROM deletions WHERE index_id IN ({index_id_str})");
-    tar = archive_query(tar, &meta, query, "deletions").await?;
+    tar = archive_query(tar, &mut tx, query, "deletions").await?;
+    if indexes.iter().any(|i| i.kind == IndexKind::Lpg) {
+        let query = format!("SELECT * FROM lpg_projection_watermarks WHERE shard_id = '{shard_id}'");
+        tar = archive_query(tar, &mut tx, &query, "lpg_projection_watermarks").await?;
+    }
+    tx.commit().await?;
 
     // Export segments
     for segment in segments {
@@ -132,14 +151,14 @@ pub async fn export_shard(
 
 async fn archive_query<W>(
     mut tar: tar::Builder<W>,
-    meta: &NidxMetadata,
+    connection: &mut sqlx::PgConnection,
     query: &str,
     filename: &str,
 ) -> anyhow::Result<tar::Builder<W>>
 where
     W: Write + Send + 'static,
 {
-    let mut query = meta.pool.copy_out_raw(&format!("COPY ({query}) TO STDOUT")).await?;
+    let mut query = connection.copy_out_raw(&format!("COPY ({query}) TO STDOUT")).await?;
 
     // Read all the data to a buffer since we need to know the length beforehand
     let mut data = Vec::new();
@@ -164,6 +183,7 @@ pub async fn import_shard(
 ) -> anyhow::Result<()> {
     let mut metadata = None;
     let mut segment_count = 0;
+    let mut tx = meta.pool.begin().await?;
     tokio::task::spawn_blocking(move || {
         let mut tar = tar::Archive::new(zstd::stream::Decoder::new(reader)?);
 
@@ -182,7 +202,7 @@ pub async fn import_shard(
                     );
                     metadata = Some(export_meta);
                 } else {
-                    Handle::current().block_on(import_sql(&meta, table.to_str().unwrap(), &mut entry))?;
+                    Handle::current().block_on(import_sql(&mut tx, table.to_str().unwrap(), &mut entry))?;
                 }
             } else {
                 Handle::current().block_on(import_file(&storage, path, &mut entry))?;
@@ -210,15 +230,32 @@ pub async fn import_shard(
             }
         }
 
+        // COPY preserves source identity values but does not advance their
+        // sequences. A writer resuming from the imported watermark must not
+        // collide with an imported index/segment. Keep publication atomic.
+        Handle::current().block_on(async {
+            sqlx::query("LOCK TABLE indexes, segments IN SHARE ROW EXCLUSIVE MODE")
+                .execute(&mut *tx)
+                .await?;
+            for table in ["indexes", "segments"] {
+                let query = format!(
+                    "SELECT setval('{table}_id_seq', GREATEST(MAX(id), (SELECT last_value FROM {table}_id_seq)))
+                     FROM {table} HAVING MAX(id) IS NOT NULL"
+                );
+                sqlx::query(&query).execute(&mut *tx).await?;
+            }
+            tx.commit().await
+        })?;
         Ok(())
     })
     .await?
 }
 
-async fn import_sql(meta: &NidxMetadata, table: &str, mut reader: impl Read) -> anyhow::Result<()> {
-    let mut copy = meta.pool.copy_in_raw(&format!("COPY {table:?} FROM STDIN")).await?;
+async fn import_sql(conn: &mut sqlx::PgConnection, table: &str, mut reader: impl Read) -> anyhow::Result<()> {
+    let mut copy = conn.copy_in_raw(&format!("COPY {table:?} FROM STDIN")).await?;
     let mut buf = [0; 4096];
-    while let Ok(read) = reader.read(&mut buf) {
+    loop {
+        let read = reader.read(&mut buf)?;
         if read == 0 {
             break;
         };
@@ -234,7 +271,8 @@ async fn import_file(storage: &Arc<DynObjectStore>, path: PathBuf, mut reader: i
         object_store::buffered::BufWriter::new(storage.clone(), path.into_os_string().into_string().unwrap().into());
 
     let mut buf = [0; 4096];
-    while let Ok(read) = reader.read(&mut buf) {
+    loop {
+        let read = reader.read(&mut buf)?;
         if read == 0 {
             break;
         };
@@ -271,6 +309,34 @@ mod tests {
     };
 
     const VECTOR_CONFIG: VectorConfig = VectorConfig::for_paragraphs(VectorType::DenseF32 { dimension: 3 });
+
+    #[sqlx::test]
+    async fn lpg_restore_accepts_replays_and_new_events(pool: sqlx::PgPool) -> anyhow::Result<()> {
+        use crate::{lpg_projection::apply, lpg_writer::Mutation, metadata::IndexKind};
+        let source = NidxMetadata::new_with_pool(pool).await?;
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let tenant = Uuid::new_v4();
+        let node = Mutation::UpsertNode {
+            id: 2,
+            labels: vec!["Person".into()],
+            properties: serde_json::json!({}),
+            taxonomies: vec![],
+        };
+        let shard = crate::lpg_projection::create_test_shard(&source, tenant).await?;
+        apply(&source, storage.clone(), tenant, shard, 52, &node).await?;
+        let (file, path) = NamedTempFile::new()?.into_parts();
+        export_shard(source, storage, shard, None, file).await?;
+
+        let dest = Postgres::test_context(&TestArgs::new("lpg_restore_dest")).await?;
+        let dest = NidxMetadata::new_with_pool(sqlx::PgPool::connect_with(dest.connect_opts).await?).await?;
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        import_shard(dest.clone(), storage.clone(), File::open(path)?).await?;
+        apply(&dest, storage.clone(), tenant, shard, 52, &node).await?;
+        apply(&dest, storage, tenant, shard, 53, &node).await?;
+        let index = Index::find(&dest.pool, shard, IndexKind::Lpg, nidx_lpg::NODES).await?;
+        assert_eq!(index.segments(&dest.pool).await?.len(), 2);
+        Ok(())
+    }
 
     #[sqlx::test]
     async fn test_export_and_import(pool_source: sqlx::PgPool) -> anyhow::Result<()> {

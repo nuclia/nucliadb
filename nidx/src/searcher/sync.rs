@@ -421,6 +421,13 @@ impl ShardIndexes {
         self.single_index_by_kind(IndexKind::Json)
     }
 
+    pub fn lpg_index(&self, name: &str) -> Option<IndexId> {
+        self.0
+            .iter()
+            .find(|i| i.kind == IndexKind::Lpg && i.name == name)
+            .map(|i| i.id)
+    }
+
     pub fn vector_index(&self, name: &str) -> Option<IndexId> {
         self.0
             .iter()

@@ -53,6 +53,7 @@ pub async fn audit_kb_storage(
         JOIN indexes ON segments.index_id = indexes.id
         JOIN shards ON indexes.shard_id = shards.id
         WHERE shards.id IN (SELECT shard_id FROM indexes WHERE updated_at > $1)
+        AND indexes.kind <> 'lpg'
         GROUP BY shards.kbid;"#,
         last_updated
     )
