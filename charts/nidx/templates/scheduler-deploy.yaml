@@ -95,6 +95,15 @@ spec:
         resources:
           {{- toYaml . | nindent 10 }}
         {{- end }}
+        {{- with .Values.scheduler.livenessProbe }}
         livenessProbe:
-          exec:
-            command: ["nidx", "ctl", "alive"]
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        {{- with .Values.scheduler.readinessProbe }}
+        readinessProbe:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        {{- with .Values.scheduler.startupProbe }}
+        startupProbe:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}

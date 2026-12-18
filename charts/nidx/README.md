@@ -40,6 +40,9 @@ nidx chart
 | api.serviceAccount.annotations | object | `{}` | Additional service account annotations |
 | api.affinity | object | `{}` | Affinity settings for the API pods |
 | api.tolerations | list | `[]` | Tolerations for the API pods |
+| api.livenessProbe | object | `{"exec":{"command":["nidx","ctl","alive"]}}` | Liveness probe for the API container. Any field can be overridden (e.g. timeoutSeconds, periodSeconds, failureThreshold); unset fields use the Kubernetes defaults (1s timeout, 10s period, 3 failures) |
+| api.readinessProbe | object | `{}` | Readiness probe for the API container, disabled when empty, e.g. {exec: {command: ["nidx", "ctl", "ready"]}} |
+| api.startupProbe | object | `{}` | Startup probe for the API container, disabled when empty. Liveness and readiness probes only start once it succeeds, e.g. {exec: {command: ["nidx", "ctl", "alive"]}, periodSeconds: 10, failureThreshold: 30} |
 | api.pdb.enabled | bool | `true` | Enable or disable the PodDisruptionBudget for the API |
 | api.pdb.maxUnavailable | int | `1` | Maximum number of unavailable API pods during disruptions |
 | api.service.enabled | bool | `true` | Enable or disable the API service |
@@ -52,18 +55,27 @@ nidx chart
 | indexer.serviceAccount.name | string | `"default"` | Name of the service account to use |
 | indexer.serviceAccount.labels | object | `{}` | Additional service account labels |
 | indexer.serviceAccount.annotations | object | `{}` | Additional service account annotations |
+| indexer.livenessProbe | object | `{"exec":{"command":["nidx","ctl","alive"]}}` | Liveness probe for the indexer container. Any field can be overridden (e.g. timeoutSeconds, periodSeconds, failureThreshold); unset fields use the Kubernetes defaults (1s timeout, 10s period, 3 failures) |
+| indexer.readinessProbe | object | `{}` | Readiness probe for the indexer container, disabled when empty, e.g. {exec: {command: ["nidx", "ctl", "ready"]}} |
+| indexer.startupProbe | object | `{}` | Startup probe for the indexer container, disabled when empty. Liveness and readiness probes only start once it succeeds, e.g. {exec: {command: ["nidx", "ctl", "alive"]}, periodSeconds: 10, failureThreshold: 30} |
 | scheduler.podAnnotations | object | `{}` | Pod annotations to add to the scheduler pods |
 | scheduler.podLabels | object | `{}` | Pod labels to add to the scheduler pods |
 | scheduler.serviceAccount.create | bool | `false` | Whether to create a new service account |
 | scheduler.serviceAccount.name | string | `"default"` | Name of the service account to use |
 | scheduler.serviceAccount.labels | object | `{}` | Additional service account labels |
 | scheduler.serviceAccount.annotations | object | `{}` | Additional service account annotations |
+| scheduler.livenessProbe | object | `{"exec":{"command":["nidx","ctl","alive"]}}` | Liveness probe for the scheduler container. Any field can be overridden (e.g. timeoutSeconds, periodSeconds, failureThreshold); unset fields use the Kubernetes defaults (1s timeout, 10s period, 3 failures) |
+| scheduler.readinessProbe | object | `{}` | Readiness probe for the scheduler container, disabled when empty, e.g. {exec: {command: ["nidx", "ctl", "ready"]}} |
+| scheduler.startupProbe | object | `{}` | Startup probe for the scheduler container, disabled when empty. Liveness and readiness probes only start once it succeeds, e.g. {exec: {command: ["nidx", "ctl", "alive"]}, periodSeconds: 10, failureThreshold: 30} |
 | worker.podAnnotations | object | `{}` | Pod annotations to add to the worker pods |
 | worker.podLabels | object | `{}` | Pod labels to add to the worker pods |
 | worker.serviceAccount.create | bool | `false` | Whether to create a new service account |
 | worker.serviceAccount.name | string | `"default"` | Name of the service account to use |
 | worker.serviceAccount.labels | object | `{}` | Additional service account labels |
 | worker.serviceAccount.annotations | object | `{}` | Additional service account annotations |
+| worker.livenessProbe | object | `{"exec":{"command":["nidx","ctl","alive"]}}` | Liveness probe for the worker container. Any field can be overridden (e.g. timeoutSeconds, periodSeconds, failureThreshold); unset fields use the Kubernetes defaults (1s timeout, 10s period, 3 failures) |
+| worker.readinessProbe | object | `{}` | Readiness probe for the worker container, disabled when empty, e.g. {exec: {command: ["nidx", "ctl", "ready"]}} |
+| worker.startupProbe | object | `{}` | Startup probe for the worker container, disabled when empty. Liveness and readiness probes only start once it succeeds, e.g. {exec: {command: ["nidx", "ctl", "alive"]}, periodSeconds: 10, failureThreshold: 30} |
 | searcher.replicas | int | `2` | Number of replicas for the searcher deployment |
 | searcher.nodeSelector | object | `{}` | Node selector for the searcher pods |
 | searcher.podAnnotations | object | `{}` | Pod annotations to add to the searcher pods |
