@@ -15,7 +15,8 @@
 
 Starts nidx in-process through ``nidx_binding`` with a SQLite metadata database and a
 local-filesystem object store, indexes a few documents (text + vectors), runs keyword and
-semantic searches and finally restarts nidx to show that everything persisted on disk.
+semantic searches, retrieves the text of the matching paragraphs with ``ExtractedTexts`` and
+finally restarts nidx to show that everything persisted on disk.
 
 Requirements (from the repository root):
 
@@ -35,6 +36,7 @@ from pathlib import Path
 
 import grpc
 import nidx_binding
+from nidx_protos.nidx_pb2 import ExtractedTextsRequest
 from nidx_protos.nidx_pb2_grpc import NidxApiStub, NidxSearcherStub
 from nidx_protos.nodereader_pb2 import SearchRequest, SearchResponse
 from nidx_protos.noderesources_pb2 import (
@@ -143,6 +145,23 @@ class EmbeddedNidx:
     def search(self, request: SearchRequest) -> SearchResponse:
         return self.searcher.Search(request)
 
+    def extracted_texts(self, shard_id: str, paragraph_ids: list[str]) -> dict[str, str]:
+        """Returns the text of each paragraph, keyed by paragraph id ({rid}/{field_type}/{field_name}/{start}-{end})"""
+        request = ExtractedTextsRequest(shard_id=shard_id)
+        for paragraph_id in paragraph_ids:
+            rid, field_type, field_name, span = paragraph_id.split("/")
+            start, end = span.split("-")
+            request.paragraph_ids.append(
+                ExtractedTextsRequest.ParagraphId(
+                    rid=rid,
+                    field_type=field_type,
+                    field_name=field_name,
+                    paragraph_start=int(start),
+                    paragraph_end=int(end),
+                )
+            )
+        return dict(self.searcher.ExtractedTexts(request).paragraphs)
+
     def close(self):
         del self.binding
 
@@ -159,17 +178,38 @@ def vector_search(nidx: EmbeddedNidx, shard_id: str, vector: list[float]) -> Sea
     )
 
 
-def print_keyword_results(query: str, response: SearchResponse, titles: dict[str, str]):
+def keyword_paragraph_ids(response: SearchResponse) -> list[str]:
+    # result.field is "/{field_type}/{field_name}"
+    return [f"{r.uuid}{r.field}/{r.start}-{r.end}" for r in response.paragraph.results]
+
+
+def vector_paragraph_ids(response: SearchResponse) -> list[str]:
+    return [doc.doc_id.id for doc in response.vector.documents]
+
+
+def print_keyword_results(
+    nidx: EmbeddedNidx, shard_id: str, query: str, response: SearchResponse, titles: dict[str, str]
+) -> dict[str, str]:
+    paragraph_ids = keyword_paragraph_ids(response)
+    texts = nidx.extracted_texts(shard_id, paragraph_ids)
     print(f"\nKeyword search {query!r}: {response.paragraph.total} paragraph(s)")
-    for result in response.paragraph.results:
+    for result, paragraph_id in zip(response.paragraph.results, paragraph_ids):
         print(f"  [bm25={result.score.bm25:.3f}] {titles[result.uuid]!r} field={result.field}")
+        print(f"      text: {texts[paragraph_id]!r}")
+    return texts
 
 
-def print_vector_results(label: str, response: SearchResponse, titles: dict[str, str]):
+def print_vector_results(
+    nidx: EmbeddedNidx, shard_id: str, label: str, response: SearchResponse, titles: dict[str, str]
+) -> dict[str, str]:
+    paragraph_ids = vector_paragraph_ids(response)
+    texts = nidx.extracted_texts(shard_id, paragraph_ids)
     print(f"\nVector search {label}:")
     for doc in response.vector.documents:
         rid = doc.doc_id.id.split("/")[0]
         print(f"  [score={doc.score:.3f}] {titles[rid]!r} ({doc.doc_id.id})")
+        print(f"      text: {texts[doc.doc_id.id]!r}")
+    return texts
 
 
 def main():
@@ -187,23 +227,27 @@ def main():
         print(f"Created shard {shard_id}")
 
         titles = {}
+        bodies = {}
         for title, body, vector in DOCUMENTS:
             rid = nidx.index(shard_id, title, body, vector)
             titles[rid] = title
+            bodies[title] = body
             print(f"Indexed {title!r} as {rid}")
         nidx.binding.wait_for_sync()
 
         response = keyword_search(nidx, shard_id, "prince planets")
-        print_keyword_results("prince planets", response, titles)
+        texts = print_keyword_results(nidx, shard_id, "prince planets", response, titles)
         assert titles[response.paragraph.results[0].uuid] == "The little prince"
+        assert set(texts.values()) == {"The little prince", bodies["The little prince"]}
 
         response = keyword_search(nidx, shard_id, "pasta")
-        print_keyword_results("pasta", response, titles)
+        print_keyword_results(nidx, shard_id, "pasta", response, titles)
         assert {titles[r.uuid] for r in response.paragraph.results} == {"Pasta recipes"}
 
         response = vector_search(nidx, shard_id, [0.7, 0.0, 0.0, 0.7])
-        print_vector_results("near [space + music]", response, titles)
+        texts = print_vector_results(nidx, shard_id, "near [space + music]", response, titles)
         assert titles[response.vector.documents[0].doc_id.id.split("/")[0]] == "Jazz on the moon"
+        assert texts[response.vector.documents[0].doc_id.id] == bodies["Jazz on the moon"]
 
         nidx.close()
         print("\nRestarting nidx from the same SQLite database and segment store...")
@@ -216,12 +260,13 @@ def main():
         # The searcher rebuilds its local cache from the persisted segments on startup
         nidx.binding.wait_for_sync()
         response = keyword_search(nidx, shard_id, "football")
-        print_keyword_results("football (after restart)", response, titles)
+        print_keyword_results(nidx, shard_id, "football (after restart)", response, titles)
         assert titles[response.paragraph.results[0].uuid] == "Football final"
 
         response = vector_search(nidx, shard_id, [0.0, 0.1, 0.9, 0.0])
-        print_vector_results("near [sports] (after restart)", response, titles)
+        texts = print_vector_results(nidx, shard_id, "near [sports] (after restart)", response, titles)
         assert titles[response.vector.documents[0].doc_id.id.split("/")[0]] == "Football final"
+        assert texts[response.vector.documents[0].doc_id.id] == bodies["Football final"]
 
         nidx.close()
         print("\nDemo completed successfully")
