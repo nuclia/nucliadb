@@ -32,8 +32,10 @@ message IndexSubgraphRequest {
 message IndexSubgraphResponse {}
 
 message IndexSubgraphPayload {
-    Subgraph delete = 1;
-    Subgraph create = 2;
+    repeated uint64 delete_nodes = 2;
+    repeated uint64 delete_edges = 3;
+
+    Subgraph create = 1;
 }
 
 message Subgraph {
