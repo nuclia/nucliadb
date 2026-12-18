@@ -110,6 +110,14 @@ api:
   affinity: {}
   # -- Tolerations for the API pods
   tolerations: []
+  # -- Liveness probe for the API container. Any field can be overridden (e.g. timeoutSeconds, periodSeconds, failureThreshold); unset fields use the Kubernetes defaults (1s timeout, 10s period, 3 failures)
+  livenessProbe:
+    exec:
+      command: ["nidx", "ctl", "alive"]
+  # -- Readiness probe for the API container, disabled when empty, e.g. {exec: {command: ["nidx", "ctl", "ready"]}}
+  readinessProbe: {}
+  # -- Startup probe for the API container, disabled when empty. Liveness and readiness probes only start once it succeeds, e.g. {exec: {command: ["nidx", "ctl", "alive"]}, periodSeconds: 10, failureThreshold: 30}
+  startupProbe: {}
 
   pdb:
     # -- Enable or disable the PodDisruptionBudget for the API
@@ -141,6 +149,14 @@ indexer:
     labels: {}
     # -- Additional service account annotations
     annotations: {}
+  # -- Liveness probe for the indexer container. Any field can be overridden (e.g. timeoutSeconds, periodSeconds, failureThreshold); unset fields use the Kubernetes defaults (1s timeout, 10s period, 3 failures)
+  livenessProbe:
+    exec:
+      command: ["nidx", "ctl", "alive"]
+  # -- Readiness probe for the indexer container, disabled when empty, e.g. {exec: {command: ["nidx", "ctl", "ready"]}}
+  readinessProbe: {}
+  # -- Startup probe for the indexer container, disabled when empty. Liveness and readiness probes only start once it succeeds, e.g. {exec: {command: ["nidx", "ctl", "alive"]}, periodSeconds: 10, failureThreshold: 30}
+  startupProbe: {}
 
 scheduler:
   # -- Pod annotations to add to the scheduler pods
@@ -156,6 +172,14 @@ scheduler:
     labels: {}
     # -- Additional service account annotations
     annotations: {}
+  # -- Liveness probe for the scheduler container. Any field can be overridden (e.g. timeoutSeconds, periodSeconds, failureThreshold); unset fields use the Kubernetes defaults (1s timeout, 10s period, 3 failures)
+  livenessProbe:
+    exec:
+      command: ["nidx", "ctl", "alive"]
+  # -- Readiness probe for the scheduler container, disabled when empty, e.g. {exec: {command: ["nidx", "ctl", "ready"]}}
+  readinessProbe: {}
+  # -- Startup probe for the scheduler container, disabled when empty. Liveness and readiness probes only start once it succeeds, e.g. {exec: {command: ["nidx", "ctl", "alive"]}, periodSeconds: 10, failureThreshold: 30}
+  startupProbe: {}
 
 worker:
   # -- Pod annotations to add to the worker pods
@@ -171,6 +195,14 @@ worker:
     labels: {}
     # -- Additional service account annotations
     annotations: {}
+  # -- Liveness probe for the worker container. Any field can be overridden (e.g. timeoutSeconds, periodSeconds, failureThreshold); unset fields use the Kubernetes defaults (1s timeout, 10s period, 3 failures)
+  livenessProbe:
+    exec:
+      command: ["nidx", "ctl", "alive"]
+  # -- Readiness probe for the worker container, disabled when empty, e.g. {exec: {command: ["nidx", "ctl", "ready"]}}
+  readinessProbe: {}
+  # -- Startup probe for the worker container, disabled when empty. Liveness and readiness probes only start once it succeeds, e.g. {exec: {command: ["nidx", "ctl", "alive"]}, periodSeconds: 10, failureThreshold: 30}
+  startupProbe: {}
 
 searcher:
   # -- Number of replicas for the searcher deployment
@@ -196,6 +228,16 @@ searcher:
   affinity: {}
   # -- Tolerations for the searcher pods
   tolerations: []
+  # -- Liveness probe for the searcher container. Any field can be overridden (e.g. timeoutSeconds, periodSeconds, failureThreshold); unset fields use the Kubernetes defaults (1s timeout, 10s period, 3 failures)
+  livenessProbe:
+    exec:
+      command: ["nidx", "ctl", "alive"]
+  # -- Readiness probe for the searcher container. Any field can be overridden (e.g. timeoutSeconds, periodSeconds, failureThreshold); unset fields use the Kubernetes defaults (1s timeout, 10s period, 3 failures)
+  readinessProbe:
+    exec:
+      command: ["nidx", "ctl", "ready"]
+  # -- Startup probe for the searcher container, disabled when empty. Liveness and readiness probes only start once it succeeds. `nidx ctl ready` succeeds after the initial index sync, so failureThreshold * periodSeconds must cover the time it takes to download the searcher's shards, e.g. {exec: {command: ["nidx", "ctl", "ready"]}, periodSeconds: 10, failureThreshold: 90}
+  startupProbe: {}
 
   pdb:
     # -- Enable or disable the PodDisruptionBudget for the searcher
