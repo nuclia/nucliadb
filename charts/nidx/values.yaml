@@ -196,6 +196,16 @@ searcher:
   affinity: {}
   # -- Tolerations for the searcher pods
   tolerations: []
+  # -- Liveness probe for the searcher container. Any field can be overridden (e.g. timeoutSeconds, periodSeconds, failureThreshold); unset fields use the Kubernetes defaults (1s timeout, 10s period, 3 failures)
+  livenessProbe:
+    exec:
+      command: ["nidx", "ctl", "alive"]
+  # -- Readiness probe for the searcher container. Any field can be overridden (e.g. timeoutSeconds, periodSeconds, failureThreshold); unset fields use the Kubernetes defaults (1s timeout, 10s period, 3 failures)
+  readinessProbe:
+    exec:
+      command: ["nidx", "ctl", "ready"]
+  # -- Startup probe for the searcher container, disabled when empty. Liveness and readiness probes only start once it succeeds. `nidx ctl ready` succeeds after the initial index sync, so failureThreshold * periodSeconds must cover the time it takes to download the searcher's shards, e.g. {exec: {command: ["nidx", "ctl", "ready"]}, periodSeconds: 10, failureThreshold: 90}
+  startupProbe: {}
 
   pdb:
     # -- Enable or disable the PodDisruptionBudget for the searcher
