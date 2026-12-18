@@ -13,7 +13,7 @@
 // limitations under the License.
 //
 
-use tantivy::schema::{FAST, Field, STORED, Schema};
+use tantivy::schema::{FAST, FacetOptions, Field, STORED, STRING, Schema};
 
 /// A labeled property graph (LPG) node
 #[derive(Debug, Clone)]
@@ -25,21 +25,33 @@ pub struct NodeSchema {
     /// Uniqueness is not enforced here, and must be provided by the user
     pub id: Field,
 
-    // TODO(lpg): labels
+    pub labels: Field,
+
     /// A single-depth JSON set of properties
     pub properties: Field,
-    // TODO(lpg): taxonomies
+
+    /// Each node can be part of diferent taxonomical classifications. We index
+    /// them as /{taxonomy}/{term}, where term itself can have hierarchy
+    pub taxonomies: Field,
 }
 
 impl NodeSchema {
     pub fn new() -> Self {
         let mut sb = Schema::builder();
 
-        let id = sb.add_u64_field("id", STORED | FAST);
-        let properties = sb.add_json_field("properties", STORED | FAST);
+        let id = sb.add_u64_field("id", FAST | STORED);
+        let labels = sb.add_text_field("labels", STRING | STORED);
+        let properties = sb.add_json_field("properties", FAST | STORED);
+        let taxonomies = sb.add_facet_field("taxonomies", FacetOptions::default().set_stored());
 
         let schema = sb.build();
-        Self { schema, id, properties }
+        Self {
+            schema,
+            id,
+            labels,
+            properties,
+            taxonomies,
+        }
     }
 }
 

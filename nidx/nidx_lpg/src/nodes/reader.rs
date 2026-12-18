@@ -16,7 +16,7 @@
 use nidx_protos::lpg;
 use tantivy::collector::TopDocs;
 use tantivy::query::AllQuery;
-use tantivy::schema::{OwnedValue, Value};
+use tantivy::schema::{Facet, OwnedValue, Value};
 use tantivy::{Index, IndexReader, TantivyDocument};
 
 use super::schema::NodeSchema;
@@ -48,6 +48,11 @@ impl NodeReaderService {
 
             let id = doc.get_first(self.schema.id).unwrap().as_u64().unwrap();
 
+            let labels = doc
+                .get_all(self.schema.labels)
+                .map(|label| label.as_str().unwrap().to_string())
+                .collect();
+
             let properties: serde_json::Value =
                 serde_json::to_value::<OwnedValue>(doc.get_first(self.schema.properties).unwrap().into())?;
             let properties = match properties {
@@ -70,11 +75,21 @@ impl NodeReaderService {
                 _ => unreachable!("we always index properties as a JSON object"),
             };
 
+            let taxonomies = doc
+                .get_all(self.schema.taxonomies)
+                .map(|taxonomy| {
+                    let facet = taxonomy.as_facet().unwrap();
+                    Facet::from_encoded(facet.to_string().into_bytes())
+                        .unwrap()
+                        .to_path_string()
+                })
+                .collect();
+
             let node = lpg::Node {
                 id,
+                labels,
                 properties,
-                // TODO(lpg): labels and taxonomies
-                ..Default::default()
+                taxonomies,
             };
             nodes.push(node);
         }

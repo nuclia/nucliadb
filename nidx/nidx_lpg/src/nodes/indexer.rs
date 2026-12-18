@@ -15,7 +15,7 @@
 
 use nidx_protos::lpg;
 use nidx_tantivy::TantivyIndexer;
-use tantivy::schema::OwnedValue;
+use tantivy::schema::{Facet, OwnedValue};
 
 use super::schema::NodeSchema;
 
@@ -24,7 +24,9 @@ pub fn index_lpg_nodes(writer: &mut TantivyIndexer, nodes: Vec<lpg::Node>, schem
         let mut doc = tantivy::TantivyDocument::default();
         doc.add_u64(schema.id, node.id);
 
-        // TODO(lpg): labels
+        for label in node.labels {
+            doc.add_text(schema.labels, label);
+        }
 
         let mut json: Vec<(String, OwnedValue)> = Vec::with_capacity(node.properties.len());
         for property in node.properties {
@@ -39,7 +41,10 @@ pub fn index_lpg_nodes(writer: &mut TantivyIndexer, nodes: Vec<lpg::Node>, schem
         }
         doc.add_field_value(schema.properties, &OwnedValue::Object(json));
 
-        // TODO(lpg): taxonomies
+        for taxonomy in node.taxonomies {
+            let facet = Facet::from_text(&taxonomy)?;
+            doc.add_facet(schema.taxonomies, facet);
+        }
 
         writer.add_document(doc)?;
     }

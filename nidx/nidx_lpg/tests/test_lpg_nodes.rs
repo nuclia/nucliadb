@@ -27,6 +27,7 @@ fn test_lpg_nodes() {
 
     // Scan all nodes
 
+    let all = nodes();
     let nodes = reader
         .scan(lpg::ScanNodesRequest {
             filter: None,
@@ -36,6 +37,7 @@ fn test_lpg_nodes() {
         .nodes;
     let node_ids: HashSet<u64> = nodes.iter().map(|node| node.id).collect();
     assert_eq!(node_ids, HashSet::from([1, 2, 3]));
+    assert_eq!(nodes, all);
 
     // Scan with limit
 
@@ -59,7 +61,7 @@ fn nodes() -> Vec<lpg::Node> {
                 name: "is_true".to_string(),
                 value: Some(lpg::property::Value::Boolean(true)),
             }],
-            ..Default::default()
+            taxonomies: vec!["/animals/cat".to_string(), "/color/cyan".to_string()],
         },
         lpg::Node {
             id: 2,
@@ -68,7 +70,7 @@ fn nodes() -> Vec<lpg::Node> {
                 name: "is_true".to_string(),
                 value: Some(lpg::property::Value::Boolean(true)),
             }],
-            ..Default::default()
+            taxonomies: vec!["/animals/dog".to_string(), "/color/green".to_string()],
         },
         lpg::Node {
             id: 3,
@@ -77,7 +79,7 @@ fn nodes() -> Vec<lpg::Node> {
                 name: "is_true".to_string(),
                 value: Some(lpg::property::Value::Boolean(false)),
             }],
-            ..Default::default()
+            taxonomies: vec![],
         },
     ]
 }
