@@ -16,15 +16,17 @@
 use std::collections::HashMap;
 
 use crate::common::services::NidxFixture;
+use macro_rules_attribute::apply;
+use nidx::db_test;
+use nidx::metadata::Pool;
 use nidx_protos::{
     EmptyQuery, GetShardRequest, NewShardRequest, ShardId, VectorIndexConfig, nidx::nidx_api_client::NidxApiClient,
 };
-use sqlx::PgPool;
 use tonic::{Code, Request, transport::Channel};
 use uuid::Uuid;
 
-#[sqlx::test]
-async fn test_create_shard(pool: PgPool) -> anyhow::Result<()> {
+#[apply(db_test!)]
+async fn test_create_shard(pool: Pool) -> anyhow::Result<()> {
     let mut fixture = NidxFixture::new(pool).await?;
 
     let new_shard_response = fixture
@@ -83,8 +85,8 @@ async fn test_create_shard(pool: PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[sqlx::test]
-async fn test_list_shards(pool: PgPool) -> anyhow::Result<()> {
+#[apply(db_test!)]
+async fn test_list_shards(pool: Pool) -> anyhow::Result<()> {
     let mut fixture = NidxFixture::new(pool).await?;
 
     let current = fixture
@@ -114,8 +116,8 @@ async fn test_list_shards(pool: PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[sqlx::test]
-async fn test_delete_shards(pool: PgPool) -> anyhow::Result<()> {
+#[apply(db_test!)]
+async fn test_delete_shards(pool: Pool) -> anyhow::Result<()> {
     let mut fixture = NidxFixture::new(pool).await?;
 
     let current = fixture

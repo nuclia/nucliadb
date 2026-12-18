@@ -138,7 +138,7 @@ impl ControlServer {
             .map(|c| c.connection_state() == async_nats::connection::State::Connected);
         if self.check_database {
             Alive {
-                database: self.meta.pool.acquire().await.is_ok(),
+                database: self.meta.pool.is_healthy().await,
                 check_database: true,
                 nats_connected,
             }

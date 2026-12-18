@@ -20,40 +20,85 @@ pub mod services;
 pub mod utils;
 
 pub mod metadata {
-    use sqlx::{Executor, Postgres};
+    use nidx::metadata::{Exec, IntoExec};
 
-    pub async fn count_shards(meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<usize> {
-        let count = sqlx::query_scalar!(r#"SELECT COUNT(*) as "count!: i64" FROM shards"#)
-            .fetch_one(meta)
-            .await?;
+    pub async fn count_shards<'c>(meta: impl IntoExec<'c>) -> sqlx::Result<usize> {
+        let count = match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_scalar!(r#"SELECT COUNT(*) as "count!: i64" FROM shards"#)
+                    .fetch_one(e)
+                    .await?
+            }
+            Exec::Sqlite(e) => {
+                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM shards")
+                    .fetch_one(e)
+                    .await?
+            }
+        };
         Ok(count as usize)
     }
 
-    pub async fn count_indexes(meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<usize> {
-        let count = sqlx::query_scalar!(r#"SELECT COUNT(*) as "count!: i64" FROM indexes"#)
-            .fetch_one(meta)
-            .await?;
+    pub async fn count_indexes<'c>(meta: impl IntoExec<'c>) -> sqlx::Result<usize> {
+        let count = match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_scalar!(r#"SELECT COUNT(*) as "count!: i64" FROM indexes"#)
+                    .fetch_one(e)
+                    .await?
+            }
+            Exec::Sqlite(e) => {
+                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM indexes")
+                    .fetch_one(e)
+                    .await?
+            }
+        };
         Ok(count as usize)
     }
 
-    pub async fn count_segments(meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<usize> {
-        let count = sqlx::query_scalar!(r#"SELECT COUNT(*) as "count!: i64" FROM segments"#)
-            .fetch_one(meta)
-            .await?;
+    pub async fn count_segments<'c>(meta: impl IntoExec<'c>) -> sqlx::Result<usize> {
+        let count = match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_scalar!(r#"SELECT COUNT(*) as "count!: i64" FROM segments"#)
+                    .fetch_one(e)
+                    .await?
+            }
+            Exec::Sqlite(e) => {
+                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM segments")
+                    .fetch_one(e)
+                    .await?
+            }
+        };
         Ok(count as usize)
     }
 
-    pub async fn count_merge_jobs(meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<usize> {
-        let count = sqlx::query_scalar!(r#"SELECT COUNT(*) as "count!: i64" FROM merge_jobs"#)
-            .fetch_one(meta)
-            .await?;
+    pub async fn count_merge_jobs<'c>(meta: impl IntoExec<'c>) -> sqlx::Result<usize> {
+        let count = match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_scalar!(r#"SELECT COUNT(*) as "count!: i64" FROM merge_jobs"#)
+                    .fetch_one(e)
+                    .await?
+            }
+            Exec::Sqlite(e) => {
+                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM merge_jobs")
+                    .fetch_one(e)
+                    .await?
+            }
+        };
         Ok(count as usize)
     }
 
-    pub async fn count_deletions(meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<usize> {
-        let count = sqlx::query_scalar!(r#"SELECT COUNT(*) as "count!: i64" FROM deletions"#)
-            .fetch_one(meta)
-            .await?;
+    pub async fn count_deletions<'c>(meta: impl IntoExec<'c>) -> sqlx::Result<usize> {
+        let count = match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_scalar!(r#"SELECT COUNT(*) as "count!: i64" FROM deletions"#)
+                    .fetch_one(e)
+                    .await?
+            }
+            Exec::Sqlite(e) => {
+                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM deletions")
+                    .fetch_one(e)
+                    .await?
+            }
+        };
         Ok(count as usize)
     }
 }

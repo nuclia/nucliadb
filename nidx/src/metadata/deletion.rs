@@ -12,48 +12,74 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
-use sqlx::{self, Executor, Postgres};
-
 use nidx_types::Seq;
 
 use super::IndexId;
+use super::db::{Exec, IntoExec};
 
+#[derive(sqlx::FromRow)]
 pub struct Deletion {
     pub index_id: IndexId,
+    #[sqlx(try_from = "i64")]
     pub seq: Seq,
+    /// Stored as a JSON array in SQLite
+    #[sqlx(json)]
     pub keys: Vec<String>,
 }
 
 impl Deletion {
     pub async fn create(
-        meta: impl Executor<'_, Database = Postgres>,
+        meta: impl IntoExec<'_>,
         index_id: IndexId,
         seq: Seq,
         keys: &[String],
     ) -> Result<Deletion, sqlx::Error> {
-        sqlx::query_as!(
-            Deletion,
-            "INSERT INTO deletions (index_id, seq, keys) VALUES ($1, $2, $3) RETURNING *",
-            index_id as IndexId,
-            i64::from(&seq),
-            keys
-        )
-        .fetch_one(meta)
-        .await
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_as!(
+                    Deletion,
+                    "INSERT INTO deletions (index_id, seq, keys) VALUES ($1, $2, $3) RETURNING *",
+                    index_id as IndexId,
+                    i64::from(&seq),
+                    keys
+                )
+                .fetch_one(e)
+                .await
+            }
+            Exec::Sqlite(e) => {
+                sqlx::query_as("INSERT INTO deletions (index_id, seq, keys) VALUES (?, ?, ?) RETURNING *")
+                    .bind(index_id)
+                    .bind(i64::from(&seq))
+                    .bind(sqlx::types::Json(keys))
+                    .fetch_one(e)
+                    .await
+            }
+        }
     }
 
     pub async fn for_index_and_seq(
-        meta: impl Executor<'_, Database = Postgres>,
+        meta: impl IntoExec<'_>,
         index_id: IndexId,
         seq: Seq,
     ) -> Result<Vec<Deletion>, sqlx::Error> {
-        sqlx::query_as!(
-            Deletion,
-            "SELECT * FROM deletions WHERE index_id = $1 AND seq <= $2 ORDER BY seq ASC",
-            index_id as IndexId,
-            i64::from(&seq)
-        )
-        .fetch_all(meta)
-        .await
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_as!(
+                    Deletion,
+                    "SELECT * FROM deletions WHERE index_id = $1 AND seq <= $2 ORDER BY seq ASC",
+                    index_id as IndexId,
+                    i64::from(&seq)
+                )
+                .fetch_all(e)
+                .await
+            }
+            Exec::Sqlite(e) => {
+                sqlx::query_as("SELECT * FROM deletions WHERE index_id = ? AND seq <= ? ORDER BY seq ASC")
+                    .bind(index_id)
+                    .bind(i64::from(&seq))
+                    .fetch_all(e)
+                    .await
+            }
+        }
     }
 }

@@ -13,8 +13,11 @@
 // limitations under the License.
 //
 
+use std::time::Duration;
+
 use crate::{
     NidxMetadata,
+    metadata::{Exec, IntoExec, now},
     metrics::{
         self,
         scheduler::{JobFamily, JobState},
@@ -22,32 +25,49 @@ use crate::{
 };
 
 pub async fn update_merge_job_metric(metadb: &NidxMetadata) -> anyhow::Result<()> {
-    let job_states = sqlx::query!(
-        r#"
+    let (queued, _recently_queued, running): (i64, i64, i64) = match metadb.pool.into_exec() {
+        Exec::Pg(e) => {
+            let job_states = sqlx::query!(
+                r#"
         SELECT
         COUNT(*) FILTER (WHERE started_at IS NULL AND enqueued_at < NOW() - INTERVAL '1 minute') AS "queued!",
         COUNT(*) FILTER (WHERE started_at IS NULL AND enqueued_at > NOW() - INTERVAL '1 minute') AS "recently_queued!",
         COUNT(*) FILTER (WHERE started_at IS NOT NULL) AS "running!"
         FROM merge_jobs;
         "#
-    )
-    .fetch_one(&metadb.pool)
-    .await?;
+            )
+            .fetch_one(e)
+            .await?;
+            (job_states.queued, job_states.recently_queued, job_states.running)
+        }
+        Exec::Sqlite(e) => {
+            sqlx::query_as(
+                "SELECT
+                 COUNT(*) FILTER (WHERE started_at IS NULL AND enqueued_at < ?1),
+                 COUNT(*) FILTER (WHERE started_at IS NULL AND enqueued_at > ?1),
+                 COUNT(*) FILTER (WHERE started_at IS NOT NULL)
+                 FROM merge_jobs",
+            )
+            .bind(now() - Duration::from_secs(60))
+            .fetch_one(e)
+            .await?
+        }
+    };
     metrics::scheduler::QUEUED_JOBS
         .get_or_create(&JobFamily {
             state: JobState::Queued,
         })
-        .set(job_states.queued);
+        .set(queued);
     metrics::scheduler::QUEUED_JOBS
         .get_or_create(&JobFamily {
             state: JobState::RecentlyQueued,
         })
-        .set(job_states.queued);
+        .set(queued);
     metrics::scheduler::QUEUED_JOBS
         .get_or_create(&JobFamily {
             state: JobState::Running,
         })
-        .set(job_states.running);
+        .set(running);
 
     Ok(())
 }

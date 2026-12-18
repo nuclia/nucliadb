@@ -14,11 +14,13 @@
 //
 
 use crate::NidxMetadata;
+use crate::metadata::{Exec, IntoExec};
 use nidx_protos::kb_usage::{self, KbSource, Service};
 use nidx_protos::prost::*;
 
 use sqlx::types::time::PrimitiveDateTime;
 use std::{cmp::max, time::SystemTime};
+use uuid::Uuid;
 
 pub trait SendReport {
     async fn send(&self, report: kb_usage::KbUsage) -> anyhow::Result<()>;
@@ -41,8 +43,10 @@ pub async fn audit_kb_storage(
     nats: impl SendReport,
     last_updated: PrimitiveDateTime,
 ) -> anyhow::Result<Option<PrimitiveDateTime>> {
-    let updated_storage = sqlx::query!(
-        r#"
+    // (kbid, fields, paragraphs, bytes, last_update)
+    let updated_storage: Vec<(Uuid, i64, i64, i64, PrimitiveDateTime)> = match meta.pool.into_exec() {
+        Exec::Pg(e) => sqlx::query!(
+            r#"
         SELECT
             shards.kbid,
             SUM(records) FILTER (WHERE kind = 'text')::bigint AS "fields!",
@@ -54,35 +58,57 @@ pub async fn audit_kb_storage(
         JOIN shards ON indexes.shard_id = shards.id
         WHERE shards.id IN (SELECT shard_id FROM indexes WHERE updated_at > $1)
         GROUP BY shards.kbid;"#,
-        last_updated
-    )
-    .fetch_all(&meta.pool)
-    .await?;
+            last_updated
+        )
+        .fetch_all(e)
+        .await?
+        .into_iter()
+        .map(|r| (r.kbid, r.fields, r.paragraphs, r.bytes, r.last_update))
+        .collect(),
+        Exec::Sqlite(e) => {
+            sqlx::query_as(
+                "SELECT
+                     shards.kbid,
+                     CAST(COALESCE(SUM(records) FILTER (WHERE kind = 'text'), 0) AS INTEGER),
+                     CAST(COALESCE(SUM(records) FILTER (WHERE kind = 'paragraph'), 0) AS INTEGER),
+                     CAST(COALESCE(SUM(size_bytes), 0) AS INTEGER),
+                     MAX(updated_at)
+                 FROM segments
+                 JOIN indexes ON segments.index_id = indexes.id
+                 JOIN shards ON indexes.shard_id = shards.id
+                 WHERE shards.id IN (SELECT shard_id FROM indexes WHERE updated_at > ?)
+                 GROUP BY shards.kbid",
+            )
+            .bind(last_updated)
+            .fetch_all(e)
+            .await?
+        }
+    };
 
     if updated_storage.is_empty() {
         return Ok(None);
     }
 
-    let mut latest_update = updated_storage[0].last_update;
+    let mut latest_update = updated_storage[0].4;
 
-    for updated_kb in updated_storage {
+    for (kbid, fields, paragraphs, bytes, last_update) in updated_storage {
         let report = kb_usage::KbUsage {
             service: Service::NucliaDb.into(),
             timestamp: Some(SystemTime::now().into()),
             account_id: None,
-            kb_id: Some(updated_kb.kbid.into()),
+            kb_id: Some(kbid.into()),
             kb_source: KbSource::Hosted.into(),
             activity_log_match: None,
             storage: Some(kb_usage::Storage {
-                paragraphs: Some(updated_kb.paragraphs as u64),
-                fields: Some(updated_kb.fields as u64),
+                paragraphs: Some(paragraphs as u64),
+                fields: Some(fields as u64),
                 resources: None,
-                bytes: Some(updated_kb.bytes as u64),
+                bytes: Some(bytes as u64),
             }),
             ..Default::default()
         };
         nats.send(report).await?;
-        latest_update = max(latest_update, updated_kb.last_update);
+        latest_update = max(latest_update, last_update);
     }
 
     Ok(Some(latest_update))
@@ -90,6 +116,9 @@ pub async fn audit_kb_storage(
 
 #[cfg(test)]
 mod tests {
+    use crate::{db_test, metadata::Pool};
+    use macro_rules_attribute::apply;
+
     use std::sync::Mutex;
 
     use nidx_protos::kb_usage;
@@ -112,8 +141,8 @@ mod tests {
         }
     }
 
-    #[sqlx::test]
-    async fn test_audit_report(pool: sqlx::PgPool) -> anyhow::Result<()> {
+    #[apply(db_test!)]
+    async fn test_audit_report(pool: Pool) -> anyhow::Result<()> {
         let meta = NidxMetadata::new_with_pool(pool).await.unwrap();
 
         // Create an index with some segments

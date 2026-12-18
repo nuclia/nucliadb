@@ -13,6 +13,9 @@
 // limitations under the License.
 //
 
+use macro_rules_attribute::apply;
+use nidx::db_test;
+use nidx::metadata::Pool;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -34,8 +37,8 @@ use crate::common::metadata::{count_deletions, count_indexes, count_merge_jobs, 
 
 const VECTOR_CONFIG: VectorConfig = VectorConfig::for_paragraphs(VectorType::DenseF32 { dimension: 3 });
 
-#[sqlx::test]
-async fn test_shards_create_and_delete(pool: sqlx::PgPool) -> anyhow::Result<()> {
+#[apply(db_test!)]
+async fn test_shards_create_and_delete(pool: Pool) -> anyhow::Result<()> {
     let meta = NidxMetadata::new_with_pool(pool).await?;
     let storage: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
 
@@ -158,8 +161,8 @@ async fn test_shards_create_and_delete(pool: sqlx::PgPool) -> anyhow::Result<()>
     Ok(())
 }
 
-#[sqlx::test]
-async fn test_configure_shards_with_prewarm(pool: sqlx::PgPool) -> anyhow::Result<()> {
+#[apply(db_test!)]
+async fn test_configure_shards_with_prewarm(pool: Pool) -> anyhow::Result<()> {
     let meta = NidxMetadata::new_with_pool(pool).await?;
 
     // Create 2 shards for a KB with 2 vectorsets

@@ -14,11 +14,13 @@
 //
 
 use crate::common::services::NidxFixture;
+use macro_rules_attribute::apply;
+use nidx::db_test;
+use nidx::metadata::Pool;
 use nidx_protos::filter_expression::{Expr, FieldFilter, FilterExpressionList, KeywordFilter, ResourceFilter};
 use nidx_protos::prost_types::Timestamp;
 use nidx_protos::{FilterExpression, nodereader, noderesources};
 use nidx_protos::{NewShardRequest, VectorIndexConfig};
-use sqlx::PgPool;
 use std::collections::HashMap;
 use std::time::SystemTime;
 use tonic::Request;
@@ -79,8 +81,8 @@ fn not_filter_expression(operand: FilterExpression) -> FilterExpression {
     }
 }
 
-#[sqlx::test]
-async fn test_search_fields_filtering(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
+#[apply(db_test!)]
+async fn test_search_fields_filtering(pool: Pool) -> Result<(), Box<dyn std::error::Error>> {
     let mut fixture = NidxFixture::new(pool).await?;
 
     let new_shard_response = fixture
@@ -255,8 +257,8 @@ fn build_resource_with_field(shard_id: String, field_id: String) -> noderesource
     }
 }
 
-#[sqlx::test]
-async fn test_search_key_filtering(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
+#[apply(db_test!)]
+async fn test_search_key_filtering(pool: Pool) -> Result<(), Box<dyn std::error::Error>> {
     let mut fixture = NidxFixture::new(pool).await?;
 
     let new_shard_response = fixture
@@ -380,8 +382,8 @@ async fn test_search_key_filtering(pool: PgPool) -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
-#[sqlx::test]
-async fn test_search_keyword_filtering(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
+#[apply(db_test!)]
+async fn test_search_keyword_filtering(pool: Pool) -> Result<(), Box<dyn std::error::Error>> {
     let mut fixture = NidxFixture::new(pool).await?;
 
     let new_shard_response = fixture

@@ -13,6 +13,7 @@
 // limitations under the License.
 //
 
+mod db;
 mod deletion;
 mod index;
 mod index_request;
@@ -20,8 +21,9 @@ mod merge_job;
 mod segment;
 mod shard;
 
-use std::time::Duration;
+use std::{str::FromStr, time::Duration};
 
+pub use db::*;
 pub use deletion::*;
 pub use index::*;
 pub use index_request::*;
@@ -36,11 +38,15 @@ const MIGRATION_LOCK_ID: i64 = 5324678839066546102;
 
 #[derive(Clone, Debug)]
 pub struct NidxMetadata {
-    pub pool: sqlx::PgPool,
+    pub pool: Pool,
 }
 
 impl NidxMetadata {
     pub async fn new(settings: &MetadataSettings) -> sqlx::Result<Self> {
+        if settings.database_url.starts_with("sqlite:") {
+            return Self::new_sqlite(settings).await;
+        }
+
         let connect_options: sqlx::postgres::PgConnectOptions = settings
             .database_url
             .parse()
@@ -56,7 +62,7 @@ impl NidxMetadata {
             pool_options = pool_options.max_lifetime(Duration::from_secs(max_lifetime_seconds));
         }
 
-        let pool = pool_options.connect_with(connect_options).await?;
+        let pool = Pool::Pg(pool_options.connect_with(connect_options).await?);
 
         if !settings.disable_migrations {
             Self::run_migrations(&pool).await?;
@@ -65,52 +71,97 @@ impl NidxMetadata {
         Ok(NidxMetadata { pool })
     }
 
-    pub async fn new_with_pool(pool: sqlx::PgPool) -> sqlx::Result<Self> {
+    /// SQLite backend, intended for embedded usage where all nidx components run in a single process.
+    async fn new_sqlite(settings: &MetadataSettings) -> sqlx::Result<Self> {
+        let connect_options = sqlx::sqlite::SqliteConnectOptions::from_str(&settings.database_url)
+            .map_err(|e| sqlx::Error::Configuration(format!("Invalid database URL: {e}").into()))?
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(30));
+
+        let pool = Pool::Sqlite(
+            sqlx::sqlite::SqlitePoolOptions::new()
+                .acquire_timeout(Duration::from_secs(30))
+                .connect_with(connect_options)
+                .await?,
+        );
+
+        if !settings.disable_migrations {
+            Self::run_migrations(&pool).await?;
+        }
+
+        Ok(NidxMetadata { pool })
+    }
+
+    pub async fn new_with_pool(pool: impl Into<Pool>) -> sqlx::Result<Self> {
+        let pool = pool.into();
         Self::run_migrations(&pool).await?;
         Ok(NidxMetadata { pool })
     }
 
-    async fn run_migrations(pool: &sqlx::PgPool) -> sqlx::Result<()> {
-        // Run migrations inside a transaction that holds a global lock, avoids races
-        let mut tx = pool.begin().await?;
-        sqlx::query!("SELECT pg_advisory_xact_lock($1)", MIGRATION_LOCK_ID)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::migrate!("./migrations").run(pool).await?;
-        tx.commit().await?;
+    async fn run_migrations(pool: &Pool) -> sqlx::Result<()> {
+        match pool {
+            Pool::Pg(pool) => {
+                // Run migrations inside a transaction that holds a global lock, avoids races
+                let mut tx = pool.begin().await?;
+                sqlx::query!("SELECT pg_advisory_xact_lock($1)", MIGRATION_LOCK_ID)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::migrate!("./migrations").run(pool).await?;
+                tx.commit().await?;
+            }
+            Pool::Sqlite(pool) => {
+                sqlx::migrate!("./migrations_sqlite").run(pool).await?;
+            }
+        }
 
         Ok(())
     }
 
-    pub async fn transaction(&self) -> sqlx::Result<sqlx::Transaction<'_, sqlx::Postgres>> {
+    pub async fn transaction(&self) -> sqlx::Result<Tx> {
         self.pool.begin().await
     }
 
     /// Used by nidx_binding to insert in seq order (we don't have NATS to keep sequence)
     pub async fn max_seq(&self) -> sqlx::Result<i64> {
-        let seqs = sqlx::query_scalar!(
-            r#"SELECT COALESCE(MAX(seq), 1) AS "seq!" FROM segments
+        let seqs = match self.pool.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_scalar!(
+                    r#"SELECT COALESCE(MAX(seq), 1) AS "seq!" FROM segments
                UNION
                SELECT COALESCE(MAX(seq), 1) AS "seq!" FROM deletions"#
-        )
-        .fetch_all(&self.pool)
-        .await?;
+                )
+                .fetch_all(e)
+                .await?
+            }
+            Exec::Sqlite(e) => {
+                sqlx::query_scalar(
+                    "SELECT COALESCE(MAX(seq), 1) FROM segments UNION SELECT COALESCE(MAX(seq), 1) FROM deletions",
+                )
+                .fetch_all(e)
+                .await?
+            }
+        };
         Ok(*seqs.iter().max().unwrap_or(&1))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use macro_rules_attribute::apply;
     use nidx_vector::config::{VectorConfig, VectorType};
     use shard::Shard;
     use uuid::Uuid;
 
     use super::*;
+    use crate::db_test;
 
     const VECTOR_CONFIG: VectorConfig = VectorConfig::for_paragraphs(VectorType::DenseF32 { dimension: 3 });
 
-    #[sqlx::test(migrations = false)]
-    async fn create_and_find_index(pool: sqlx::PgPool) {
+    #[apply(db_test!)]
+    async fn create_and_find_index(pool: Pool) {
         let meta = NidxMetadata::new_with_pool(pool).await.unwrap();
         let kbid = Uuid::new_v4();
         let shard = Shard::create(&meta.pool, kbid).await.unwrap();

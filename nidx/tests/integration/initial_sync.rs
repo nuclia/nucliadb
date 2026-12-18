@@ -20,13 +20,15 @@ use nidx::{
     metrics,
 };
 
-use sqlx::PgPool;
+use macro_rules_attribute::apply;
+use nidx::db_test;
+use nidx::metadata::Pool;
 use uuid::Uuid;
 
 use crate::common::services::NidxFixture;
 
-#[sqlx::test]
-async fn test_initial_sync_fails(pool: PgPool) -> anyhow::Result<()> {
+#[apply(db_test!)]
+async fn test_initial_sync_fails(pool: Pool) -> anyhow::Result<()> {
     // Create a shard that will fail to sync (no segment to download)
     let shard = Shard::create(&pool, Uuid::new_v4()).await?;
     let index = Index::create(&pool, shard.id, "text", IndexConfig::new_text()).await?;

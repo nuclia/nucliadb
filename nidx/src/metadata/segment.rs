@@ -14,13 +14,17 @@
 //
 
 use super::IndexId;
+use super::db::{Exec, IntoExec, json_ids, now};
 use nidx_types::{SegmentMetadata, Seq};
 use serde::{Deserialize, Serialize};
-use sqlx::{
-    Executor, Postgres,
-    types::{JsonValue, time::PrimitiveDateTime},
-};
+use sqlx::types::{JsonValue, time::PrimitiveDateTime};
 use std::path::PathBuf;
+use std::time::Duration;
+
+/// Segments pending to be deleted are kept for a while in case some searcher is still using them
+pub(crate) fn sqlite_delete_at() -> PrimitiveDateTime {
+    now() + Duration::from_secs(5 * 60)
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, sqlx::Type)]
 #[sqlx(transparent)]
@@ -38,11 +42,17 @@ impl SegmentId {
     pub fn local_path(&self, index_id: &IndexId) -> PathBuf {
         format!("{}/{}", index_id.0, self.0).into()
     }
+
+    pub(crate) fn sql(&self) -> i64 {
+        self.0
+    }
 }
 
+#[derive(sqlx::FromRow)]
 pub struct Segment {
     pub id: SegmentId,
     pub index_id: IndexId,
+    #[sqlx(try_from = "i64")]
     pub seq: Seq,
     pub records: i64,
     pub size_bytes: Option<i64>,
@@ -67,88 +77,129 @@ impl<M: Serialize> From<SegmentMetadata<M>> for NewSegment {
 
 impl Segment {
     pub async fn create(
-        meta: impl Executor<'_, Database = Postgres>,
+        meta: impl IntoExec<'_>,
         index_id: IndexId,
         seq: Seq,
         records: i64,
         index_metadata: JsonValue,
     ) -> sqlx::Result<Segment> {
-        sqlx::query_as!(
-            Segment,
-            r#"INSERT INTO segments (index_id, seq, records, index_metadata) VALUES ($1, $2, $3, $4) RETURNING *"#,
-            index_id as IndexId,
-            i64::from(&seq),
-            records,
-            index_metadata
-        )
-        .fetch_one(meta)
-        .await
+        match meta.into_exec() {
+            Exec::Pg(e) => sqlx::query_as!(
+                Segment,
+                r#"INSERT INTO segments (index_id, seq, records, index_metadata) VALUES ($1, $2, $3, $4) RETURNING *"#,
+                index_id as IndexId,
+                i64::from(&seq),
+                records,
+                index_metadata
+            )
+            .fetch_one(e)
+            .await,
+            Exec::Sqlite(e) => {
+                sqlx::query_as(
+                    "INSERT INTO segments (index_id, seq, records, index_metadata, delete_at)
+                     VALUES (?, ?, ?, ?, ?) RETURNING *",
+                )
+                .bind(index_id)
+                .bind(i64::from(&seq))
+                .bind(records)
+                .bind(index_metadata)
+                .bind(sqlite_delete_at())
+                .fetch_one(e)
+                .await
+            }
+        }
     }
 
-    pub async fn mark_ready(&self, meta: impl Executor<'_, Database = Postgres>, size_bytes: i64) -> sqlx::Result<()> {
-        sqlx::query!(
-            "UPDATE segments SET delete_at = NULL, size_bytes = $1 WHERE id = $2",
-            size_bytes,
-            self.id as SegmentId,
-        )
-        .execute(meta)
-        .await?;
+    pub async fn mark_ready(&self, meta: impl IntoExec<'_>, size_bytes: i64) -> sqlx::Result<()> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query!(
+                    "UPDATE segments SET delete_at = NULL, size_bytes = $1 WHERE id = $2",
+                    size_bytes,
+                    self.id as SegmentId,
+                )
+                .execute(e)
+                .await?;
+            }
+            Exec::Sqlite(e) => {
+                sqlx::query("UPDATE segments SET delete_at = NULL, size_bytes = ? WHERE id = ?")
+                    .bind(size_bytes)
+                    .bind(self.id)
+                    .execute(e)
+                    .await?;
+            }
+        };
         Ok(())
     }
 
-    pub async fn mark_delete_by_index(
-        meta: impl Executor<'_, Database = Postgres>,
-        index_id: IndexId,
-    ) -> sqlx::Result<()> {
-        sqlx::query!(
-            "UPDATE segments
+    pub async fn mark_delete_by_index(meta: impl IntoExec<'_>, index_id: IndexId) -> sqlx::Result<()> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query!(
+                    "UPDATE segments
              SET delete_at = NOW() + INTERVAL '5 minutes'
              WHERE index_id = $1",
-            index_id as IndexId,
-        )
-        .execute(meta)
-        .await?;
+                    index_id as IndexId,
+                )
+                .execute(e)
+                .await?;
+            }
+            Exec::Sqlite(e) => {
+                sqlx::query("UPDATE segments SET delete_at = ? WHERE index_id = ?")
+                    .bind(sqlite_delete_at())
+                    .bind(index_id)
+                    .execute(e)
+                    .await?;
+            }
+        };
         Ok(())
     }
 
     /// Lists segments marked as deleted, i.e., segments that can be deleted
-    pub async fn marked_as_deleted(meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<Vec<SegmentId>> {
-        sqlx::query_scalar!(
-            r#"SELECT segments.id AS "id: SegmentId"
+    pub async fn marked_as_deleted(meta: impl IntoExec<'_>) -> sqlx::Result<Vec<SegmentId>> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_scalar!(
+                    r#"SELECT segments.id AS "id: SegmentId"
                FROM segments
                LEFT JOIN indexes ON segments.index_id = indexes.id
                WHERE segments.delete_at < NOW() OR indexes.deleted_at IS NOT NULL"#
-        )
-        .fetch_all(meta)
-        .await
-    }
-
-    pub async fn mark_many_for_deletion(
-        meta: impl Executor<'_, Database = Postgres>,
-        segment_ids: &[SegmentId],
-    ) -> sqlx::Result<()> {
-        let affected = sqlx::query!(
-            "UPDATE segments SET delete_at = NOW() + INTERVAL '5 minutes' WHERE id = ANY($1)",
-            segment_ids as &[SegmentId]
-        )
-        .execute(meta)
-        .await?
-        .rows_affected();
-        if affected != segment_ids.len() as u64 {
-            Err(sqlx::Error::RowNotFound)
-        } else {
-            Ok(())
+                )
+                .fetch_all(e)
+                .await
+            }
+            Exec::Sqlite(e) => {
+                sqlx::query_scalar(
+                    "SELECT segments.id
+                     FROM segments
+                     LEFT JOIN indexes ON segments.index_id = indexes.id
+                     WHERE segments.delete_at < ? OR indexes.deleted_at IS NOT NULL",
+                )
+                .bind(now())
+                .fetch_all(e)
+                .await
+            }
         }
     }
 
-    pub async fn delete_many(
-        meta: impl Executor<'_, Database = Postgres>,
-        segment_ids: &[SegmentId],
-    ) -> sqlx::Result<()> {
-        let affected = sqlx::query!("DELETE FROM segments WHERE id = ANY($1)", segment_ids as &[SegmentId])
-            .execute(meta)
+    pub async fn mark_many_for_deletion(meta: impl IntoExec<'_>, segment_ids: &[SegmentId]) -> sqlx::Result<()> {
+        let affected = match meta.into_exec() {
+            Exec::Pg(e) => sqlx::query!(
+                "UPDATE segments SET delete_at = NOW() + INTERVAL '5 minutes' WHERE id = ANY($1)",
+                segment_ids as &[SegmentId]
+            )
+            .execute(e)
             .await?
-            .rows_affected();
+            .rows_affected(),
+            Exec::Sqlite(e) => {
+                sqlx::query("UPDATE segments SET delete_at = ? WHERE id IN (SELECT value FROM json_each(?))")
+                    .bind(sqlite_delete_at())
+                    .bind(json_ids(segment_ids.iter().map(SegmentId::sql)))
+                    .execute(e)
+                    .await?
+                    .rows_affected()
+            }
+        };
         if affected != segment_ids.len() as u64 {
             Err(sqlx::Error::RowNotFound)
         } else {
@@ -156,56 +207,105 @@ impl Segment {
         }
     }
 
-    pub async fn select_many(
-        meta: impl Executor<'_, Database = Postgres>,
-        segment_ids: &[SegmentId],
-    ) -> sqlx::Result<Vec<Segment>> {
-        sqlx::query_as!(
-            Segment,
-            "SELECT * FROM segments WHERE id = ANY($1)",
-            segment_ids as &[SegmentId]
-        )
-        .fetch_all(meta)
-        .await
+    pub async fn delete_many(meta: impl IntoExec<'_>, segment_ids: &[SegmentId]) -> sqlx::Result<()> {
+        let affected = match meta.into_exec() {
+            Exec::Pg(e) => sqlx::query!("DELETE FROM segments WHERE id = ANY($1)", segment_ids as &[SegmentId])
+                .execute(e)
+                .await?
+                .rows_affected(),
+            Exec::Sqlite(e) => sqlx::query("DELETE FROM segments WHERE id IN (SELECT value FROM json_each(?))")
+                .bind(json_ids(segment_ids.iter().map(SegmentId::sql)))
+                .execute(e)
+                .await?
+                .rows_affected(),
+        };
+        if affected != segment_ids.len() as u64 {
+            Err(sqlx::Error::RowNotFound)
+        } else {
+            Ok(())
+        }
     }
 
-    pub async fn in_index(
-        meta: impl Executor<'_, Database = Postgres>,
-        index_id: IndexId,
-    ) -> sqlx::Result<Vec<Segment>> {
-        sqlx::query_as!(
-            Segment,
-            "SELECT * FROM segments WHERE index_id = $1 AND delete_at IS NULL",
-            index_id as IndexId
-        )
-        .fetch_all(meta)
-        .await
+    pub async fn select_many(meta: impl IntoExec<'_>, segment_ids: &[SegmentId]) -> sqlx::Result<Vec<Segment>> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_as!(
+                    Segment,
+                    "SELECT * FROM segments WHERE id = ANY($1)",
+                    segment_ids as &[SegmentId]
+                )
+                .fetch_all(e)
+                .await
+            }
+            Exec::Sqlite(e) => {
+                sqlx::query_as("SELECT * FROM segments WHERE id IN (SELECT value FROM json_each(?))")
+                    .bind(json_ids(segment_ids.iter().map(SegmentId::sql)))
+                    .fetch_all(e)
+                    .await
+            }
+        }
     }
 
-    pub async fn in_indexes(
-        meta: impl Executor<'_, Database = Postgres>,
-        indexes: &[IndexId],
-    ) -> sqlx::Result<Vec<Segment>> {
-        sqlx::query_as!(
-            Segment,
-            "SELECT * FROM segments WHERE index_id = ANY($1) AND delete_at IS NULL",
-            indexes as &[IndexId]
-        )
-        .fetch_all(meta)
-        .await
+    pub async fn in_index(meta: impl IntoExec<'_>, index_id: IndexId) -> sqlx::Result<Vec<Segment>> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_as!(
+                    Segment,
+                    "SELECT * FROM segments WHERE index_id = $1 AND delete_at IS NULL",
+                    index_id as IndexId
+                )
+                .fetch_all(e)
+                .await
+            }
+            Exec::Sqlite(e) => {
+                sqlx::query_as("SELECT * FROM segments WHERE index_id = ? AND delete_at IS NULL")
+                    .bind(index_id)
+                    .fetch_all(e)
+                    .await
+            }
+        }
     }
 
-    pub async fn in_merge_job(
-        meta: impl Executor<'_, Database = Postgres>,
-        merge_job_id: i64,
-    ) -> sqlx::Result<Vec<Segment>> {
-        sqlx::query_as!(
-            Segment,
-            "SELECT * FROM segments WHERE merge_job_id = $1 ORDER BY seq ASC",
-            merge_job_id
-        )
-        .fetch_all(meta)
-        .await
+    pub async fn in_indexes(meta: impl IntoExec<'_>, indexes: &[IndexId]) -> sqlx::Result<Vec<Segment>> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_as!(
+                    Segment,
+                    "SELECT * FROM segments WHERE index_id = ANY($1) AND delete_at IS NULL",
+                    indexes as &[IndexId]
+                )
+                .fetch_all(e)
+                .await
+            }
+            Exec::Sqlite(e) => {
+                sqlx::query_as(
+                    "SELECT * FROM segments WHERE index_id IN (SELECT value FROM json_each(?)) AND delete_at IS NULL",
+                )
+                .bind(json_ids(indexes.iter().map(IndexId::sql)))
+                .fetch_all(e)
+                .await
+            }
+        }
+    }
+
+    pub async fn in_merge_job(meta: impl IntoExec<'_>, merge_job_id: i64) -> sqlx::Result<Vec<Segment>> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_as!(
+                    Segment,
+                    "SELECT * FROM segments WHERE merge_job_id = $1 ORDER BY seq ASC",
+                    merge_job_id
+                )
+                .fetch_all(e)
+                .await
+            }
+            Exec::Sqlite(e) => {
+                sqlx::query_as("SELECT * FROM segments WHERE merge_job_id = ? ORDER BY seq ASC")
+                    .bind(merge_job_id)
+                    .fetch_all(e)
+                    .await
+            }
+        }
     }
 
     pub fn metadata<T: for<'de> Deserialize<'de>>(&self, path: PathBuf) -> SegmentMetadata<T> {

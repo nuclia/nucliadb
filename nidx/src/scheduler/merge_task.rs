@@ -17,10 +17,16 @@ use std::collections::HashMap;
 
 use crate::{
     NidxMetadata,
-    metadata::{IndexId, IndexKind, MergeJob, SegmentId},
+    metadata::{Exec, IndexId, IndexKind, IntoExec, MergeJob, PgExec, SegmentId, SqliteExec},
     settings::MergeSettings,
 };
 use nidx_types::Seq;
+use sqlx::types::Json;
+
+/// Mergeable segments of an index: (segment_id, records, force_merge)
+type MergeableSegments = (IndexId, IndexKind, Vec<(SegmentId, i64, bool)>);
+/// SQLite row: (index_id, kind, JSON array of [segment_id, records, older_than_deletion_window])
+type SqliteMergeableRow = (IndexId, IndexKind, Json<Vec<(i64, i64, i64)>>);
 
 use super::{log_merge, vector_merge};
 
@@ -48,6 +54,104 @@ impl MergeScheduler {
     /// deletions for 100, we'll never apply them and we'll end in an inconsistent
     /// state.
     pub async fn schedule_merges(&self, meta: &NidxMetadata, last_indexed_seq: Seq) -> anyhow::Result<()> {
+        let indexes = self.mergeable_segments(meta, last_indexed_seq).await?;
+
+        for (index_id, index_kind, segments) in indexes {
+            let segment_info: HashMap<_, _> = segments.iter().map(|(id, rec, f)| (*id, (*rec, *f))).collect();
+            let merges = match index_kind {
+                IndexKind::Text | IndexKind::Paragraph | IndexKind::Relation | IndexKind::Json => {
+                    log_merge::plan_merges(&self.merge_settings.log, segments)
+                }
+                IndexKind::Vector | IndexKind::VectorRelationNode | IndexKind::VectorRelationEdge => {
+                    vector_merge::plan_merges(&self.merge_settings.vector, segments)
+                }
+            };
+
+            for m in merges {
+                let (records, forced) = m.iter().fold((0, false), |(records, forced), sid| {
+                    let segment = segment_info.get(sid).unwrap();
+                    (records + segment.0, forced || segment.1)
+                });
+                let priority = calculate_priority(m.len(), records, forced);
+                MergeJob::create(meta, index_id, &m, last_indexed_seq, priority).await?;
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn mergeable_segments(
+        &self,
+        meta: &NidxMetadata,
+        last_indexed_seq: Seq,
+    ) -> sqlx::Result<Vec<MergeableSegments>> {
+        match meta.pool.into_exec() {
+            Exec::Pg(e) => self.mergeable_segments_pg(e, last_indexed_seq).await,
+            Exec::Sqlite(e) => self.mergeable_segments_sqlite(e, last_indexed_seq).await,
+        }
+    }
+
+    async fn mergeable_segments_sqlite(
+        &self,
+        e: SqliteExec<'_>,
+        last_indexed_seq: Seq,
+    ) -> sqlx::Result<Vec<MergeableSegments>> {
+        // Same as the PostgreSQL query in `mergeable_segments_pg`. The N-th most recent deletion is found with OFFSET,
+        // since SQLite does not support correlated subqueries in FROM
+        let rows: Vec<SqliteMergeableRow> = sqlx::query_as(
+            "WITH index_deletion_window AS (
+                 SELECT
+                     id,
+                     CASE WHEN ?2 > 0 THEN (
+                         SELECT seq FROM deletions WHERE index_id = indexes.id ORDER BY seq DESC LIMIT 1 OFFSET ?2 - 1
+                     ) ELSE 0 END AS seq
+                 FROM indexes
+                 JOIN deletions ON index_id = indexes.id
+                 GROUP BY indexes.id
+                 HAVING COUNT(*) > ?2
+             )
+             SELECT
+                 indexes.id,
+                 indexes.kind,
+                 json_group_array(
+                     json_array(segments.id, records, segments.seq < COALESCE(index_deletion_window.seq, 0))
+                     ORDER BY records DESC
+                 )
+             FROM segments
+             JOIN indexes ON segments.index_id = indexes.id
+             LEFT JOIN index_deletion_window ON segments.index_id = index_deletion_window.id
+             WHERE
+                 delete_at IS NULL AND merge_job_id IS NULL
+                 AND segments.seq <= ?1
+             GROUP BY
+                 indexes.id,
+                 indexes.kind,
+                 CASE WHEN kind = 'vector' THEN index_metadata ELSE NULL END,
+                 index_deletion_window.id
+             HAVING COUNT(segments.id) > 1 OR index_deletion_window.id IS NOT NULL",
+        )
+        .bind(i64::from(last_indexed_seq))
+        .bind(self.merge_settings.max_deletions as i64)
+        .fetch_all(e)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|(id, kind, Json(segments))| {
+                let segments = segments
+                    .into_iter()
+                    .map(|(sid, records, forced)| (SegmentId::from(sid), records, forced != 0))
+                    .collect();
+                (id, kind, segments)
+            })
+            .collect())
+    }
+
+    async fn mergeable_segments_pg(
+        &self,
+        e: PgExec<'_>,
+        last_indexed_seq: Seq,
+    ) -> sqlx::Result<Vec<MergeableSegments>> {
         // TODO: Remove vector index split by metadata when removing tags
         let indexes = sqlx::query!(
             r#"
@@ -97,31 +201,10 @@ impl MergeScheduler {
             i64::from(last_indexed_seq),
             self.merge_settings.max_deletions as i64
         )
-        .fetch_all(&meta.pool)
+        .fetch_all(e)
         .await?;
 
-        for index in indexes {
-            let segment_info: HashMap<_, _> = index.segments.iter().map(|(id, rec, f)| (*id, (*rec, *f))).collect();
-            let merges = match index.kind {
-                IndexKind::Text | IndexKind::Paragraph | IndexKind::Relation | IndexKind::Json => {
-                    log_merge::plan_merges(&self.merge_settings.log, index.segments)
-                }
-                IndexKind::Vector | IndexKind::VectorRelationNode | IndexKind::VectorRelationEdge => {
-                    vector_merge::plan_merges(&self.merge_settings.vector, index.segments)
-                }
-            };
-
-            for m in merges {
-                let (records, forced) = m.iter().fold((0, false), |(records, forced), sid| {
-                    let segment = segment_info.get(sid).unwrap();
-                    (records + segment.0, forced || segment.1)
-                });
-                let priority = calculate_priority(m.len(), records, forced);
-                MergeJob::create(meta, index.id, &m, last_indexed_seq, priority).await?;
-            }
-        }
-
-        Ok(())
+        Ok(indexes.into_iter().map(|i| (i.id, i.kind, i.segments)).collect())
     }
 }
 
@@ -139,6 +222,11 @@ mod tests {
     use super::*;
 
     mod merge_scheduling {
+
+        use crate::{db_test, metadata::Pool};
+
+        use macro_rules_attribute::apply;
+
         use std::collections::{HashMap, HashSet};
 
         use nidx_types::Seq;
@@ -165,8 +253,8 @@ mod tests {
             })
         }
 
-        #[sqlx::test]
-        async fn test_schedule_merges_for_shard_with_single_index(pool: sqlx::PgPool) -> anyhow::Result<()> {
+        #[apply(db_test!)]
+        async fn test_schedule_merges_for_shard_with_single_index(pool: Pool) -> anyhow::Result<()> {
             let meta = NidxMetadata::new_with_pool(pool).await?;
             let kbid = Uuid::new_v4();
             let shard = Shard::create(&meta.pool, kbid).await?;
@@ -201,8 +289,8 @@ mod tests {
             Ok(())
         }
 
-        #[sqlx::test]
-        async fn test_schedule_merges_for_shard_with_multiple_indexes(pool: sqlx::PgPool) -> anyhow::Result<()> {
+        #[apply(db_test!)]
+        async fn test_schedule_merges_for_shard_with_multiple_indexes(pool: Pool) -> anyhow::Result<()> {
             let meta = NidxMetadata::new_with_pool(pool).await?;
             let kbid = Uuid::new_v4();
             let shard = Shard::create(&meta.pool, kbid).await?;
@@ -256,7 +344,7 @@ mod tests {
             Ok(())
         }
 
-        async fn ongoing_indexing_scenario(pool: sqlx::PgPool) -> anyhow::Result<NidxMetadata> {
+        async fn ongoing_indexing_scenario(pool: Pool) -> anyhow::Result<NidxMetadata> {
             let meta = NidxMetadata::new_with_pool(pool).await?;
             let kbid = Uuid::new_v4();
             let shard = Shard::create(&meta.pool, kbid).await?;
@@ -274,8 +362,8 @@ mod tests {
             Ok(meta)
         }
 
-        #[sqlx::test]
-        async fn scheduling_with_smaller_than_existing_sequences(pool: sqlx::PgPool) -> anyhow::Result<()> {
+        #[apply(db_test!)]
+        async fn scheduling_with_smaller_than_existing_sequences(pool: Pool) -> anyhow::Result<()> {
             let meta = ongoing_indexing_scenario(pool).await?;
 
             merge_scheduler().schedule_merges(&meta, Seq::from(50i64)).await?;
@@ -285,8 +373,8 @@ mod tests {
             Ok(())
         }
 
-        #[sqlx::test]
-        async fn scheduling_with_ack_floor(pool: sqlx::PgPool) -> anyhow::Result<()> {
+        #[apply(db_test!)]
+        async fn scheduling_with_ack_floor(pool: Pool) -> anyhow::Result<()> {
             let meta = ongoing_indexing_scenario(pool).await?;
             let ack_floor = Seq::from(100i64);
 
@@ -314,8 +402,8 @@ mod tests {
             Ok(())
         }
 
-        #[sqlx::test]
-        async fn test_schedule_merges_with_segment_tags(pool: sqlx::PgPool) -> anyhow::Result<()> {
+        #[apply(db_test!)]
+        async fn test_schedule_merges_with_segment_tags(pool: Pool) -> anyhow::Result<()> {
             let merge_scheduler = MergeScheduler::from_settings(MergeSettings {
                 log: LogMergeSettings {
                     min_number_of_segments: 2,
@@ -389,8 +477,8 @@ mod tests {
             Ok(jobs)
         }
 
-        #[sqlx::test]
-        async fn test_schedule_merges_with_many_deletions(pool: sqlx::PgPool) -> anyhow::Result<()> {
+        #[apply(db_test!)]
+        async fn test_schedule_merges_with_many_deletions(pool: Pool) -> anyhow::Result<()> {
             let meta = NidxMetadata::new_with_pool(pool).await?;
             let kbid = Uuid::new_v4();
             let shard = Shard::create(&meta.pool, kbid).await?;

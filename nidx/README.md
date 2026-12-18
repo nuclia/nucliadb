@@ -6,7 +6,7 @@ the indexes needed in order to perform fast searches on them.
 Each index is divided into smaller segments that end up stored in object store (S3, GCS, etc.). This allows us to
 support fast indexing of documents (create and upload segments) while a background process merges multiple segments
 into bigger ones to allow searches to be faster (since they have to hit all segments). The metadata about these
-segments is stored in a PostgreSQL database.
+segments is stored in a PostgreSQL database (or, when embedded via the Python binding, a SQLite database).
 
 ## Components
 
@@ -17,6 +17,14 @@ The index is divided in various components that can be deployed and scaled separ
 - **worker**: Executes the merge jobs: download the segments, merge them and upload them again.
 - **searcher**: Continually syncs a set of indexes (downloads them to disk) and provides search over them.
 - **api**: Provides the gRPC API to manage indexes, provide stats, search...
+
+### Embedded mode (SQLite)
+
+The `nidx_binding` Python package runs all components in the same process. In that mode the metadata database can be
+SQLite instead of PostgreSQL by using a `sqlite://` URL in `METADATA__DATABASE_URL` (e.g.
+`sqlite:///var/lib/nidx/nidx.db`). Together with a `file` object store, all index data is persisted to local disk.
+SQLite is only supported when a single nidx process uses the database (no distributed deployment), and shard
+import/export is PostgreSQL only. See `nidx_binding/examples/sqlite_demo.py` for an example.
 
 ## Organization
 
@@ -42,3 +50,8 @@ development:
   contains a cached version of the information needed for compile-time checking. See the sqlx
   [docs](https://github.com/launchbadge/sqlx/blob/main/sqlx-cli/README.md#enable-building-in-offline-mode-with-query)
   for more information about offline mode.
+- Metadata queries support both PostgreSQL and SQLite (`src/metadata/db.rs`). PostgreSQL queries use the
+  compile-time checked `query!` macros; SQLite queries are runtime checked, use the schema in `migrations_sqlite/`
+  and are exercised by the tests. Any schema change must be done in both `migrations/` and `migrations_sqlite/`.
+- Tests that need a database use `#[apply(db_test!)]` and receive a `metadata::Pool`; they run once per backend
+  (`<test>::postgres` and `<test>::sqlite`). PostgreSQL tests need `DATABASE_URL`, SQLite tests need nothing.

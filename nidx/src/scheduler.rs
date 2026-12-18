@@ -22,7 +22,7 @@ mod vector_merge;
 
 use crate::{
     NidxMetadata, Settings,
-    metadata::{IndexRequest, MergeJob},
+    metadata::{Exec, IndexRequest, IntoExec, MergeJob, now},
 };
 use async_nats::jetstream::consumer::PullConsumer;
 use audit_task::{NatsSendReport, audit_kb_storage};
@@ -55,7 +55,7 @@ pub async fn run(
         }
     } else {
         tokio::select! {
-            _ = run_tasks(meta.clone(), storage_settings.object_store.clone(), settings, PgAckFloor(meta)) => {},
+            _ = run_tasks(meta.clone(), storage_settings.object_store.clone(), settings, DbAckFloor(meta)) => {},
             _ = shutdown.cancelled() => {}
         }
     };
@@ -81,10 +81,11 @@ impl GetAckFloor for NatsAckFloor {
     }
 }
 
+/// Ack floor tracked by the metadata database, used when not running with NATS
 #[derive(Clone)]
-struct PgAckFloor(NidxMetadata);
+struct DbAckFloor(NidxMetadata);
 
-impl GetAckFloor for PgAckFloor {
+impl GetAckFloor for DbAckFloor {
     async fn get(&mut self) -> anyhow::Result<i64> {
         Ok(IndexRequest::last_ack_seq(&self.0.pool).await?)
     }
@@ -214,27 +215,53 @@ pub async fn run_tasks(
 
 /// Re-enqueues jobs that have been stuck for a while without ack'ing
 pub async fn retry_jobs(meta: &NidxMetadata) -> anyhow::Result<()> {
-    // Requeue failed jobs (with retries left)
-    let retry_jobs = sqlx::query_as!(
-        MergeJob,
-        "UPDATE merge_jobs
+    let (retry_jobs, failed_jobs) = match meta.pool.into_exec() {
+        Exec::Pg(mut e) => {
+            // Requeue failed jobs (with retries left)
+            let retry_jobs = sqlx::query_as!(
+                MergeJob,
+                "UPDATE merge_jobs
          SET started_at = NULL, running_at = NULL, retries = retries + 1
          WHERE running_at < NOW() - INTERVAL '1 minute' AND retries < 4 RETURNING *"
-    )
-    .fetch_all(&meta.pool)
-    .await?;
+            )
+            .fetch_all(e.reborrow())
+            .await?;
+
+            // Delete failed jobs (no retries left)
+            let failed_jobs = sqlx::query_as!(
+                MergeJob,
+                "DELETE FROM merge_jobs
+         WHERE running_at < NOW() - INTERVAL '1 minute' AND retries >= 4 RETURNING *"
+            )
+            .fetch_all(e)
+            .await?;
+            (retry_jobs, failed_jobs)
+        }
+        Exec::Sqlite(mut e) => {
+            let stuck_since = now() - Duration::from_secs(60);
+            let retry_jobs = sqlx::query_as(
+                "UPDATE merge_jobs
+                 SET started_at = NULL, running_at = NULL, retries = retries + 1
+                 WHERE running_at < ? AND retries < 4 RETURNING *",
+            )
+            .bind(stuck_since)
+            .fetch_all(e.reborrow())
+            .await?;
+
+            let failed_jobs = sqlx::query_as(
+                "DELETE FROM merge_jobs
+                 WHERE running_at < ? AND retries >= 4 RETURNING *",
+            )
+            .bind(stuck_since)
+            .fetch_all(e)
+            .await?;
+            (retry_jobs, failed_jobs)
+        }
+    };
     for j in retry_jobs {
         debug!(j.id, j.retries, "Retrying job");
     }
 
-    // Delete failed jobs (no retries left)
-    let failed_jobs = sqlx::query_as!(
-        MergeJob,
-        "DELETE FROM merge_jobs
-         WHERE running_at < NOW() - INTERVAL '1 minute' AND retries >= 4 RETURNING *"
-    )
-    .fetch_all(&meta.pool)
-    .await?;
     for j in failed_jobs {
         error!(j.id, "Failed job");
     }
@@ -244,17 +271,20 @@ pub async fn retry_jobs(meta: &NidxMetadata) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::{db_test, metadata::Pool};
+    use macro_rules_attribute::apply;
+
     use crate::{
         NidxMetadata,
         metadata::IndexRequest,
-        scheduler::{GetAckFloor, PgAckFloor},
+        scheduler::{DbAckFloor, GetAckFloor},
     };
 
-    #[sqlx::test]
-    async fn test_pg_ack_floor(pool: sqlx::PgPool) -> anyhow::Result<()> {
+    #[apply(db_test!)]
+    async fn test_db_ack_floor(pool: Pool) -> anyhow::Result<()> {
         let meta = NidxMetadata::new_with_pool(pool).await.unwrap();
 
-        let mut ack_floor = PgAckFloor(meta.clone());
+        let mut ack_floor = DbAckFloor(meta.clone());
 
         let req = IndexRequest::create(&meta.pool).await?;
         req.delete(&meta.pool).await?;

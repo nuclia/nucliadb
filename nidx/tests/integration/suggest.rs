@@ -15,17 +15,19 @@
 
 use crate::common::services::NidxFixture;
 use itertools::Itertools;
+use macro_rules_attribute::apply;
+use nidx::db_test;
+use nidx::metadata::Pool;
 use nidx_protos::{
     FilterExpression, NewShardRequest, SuggestFeatures, SuggestRequest, SuggestResponse, VectorIndexConfig,
     filter_expression::{Expr, FacetFilter, FieldFilter},
 };
 use nidx_tests::*;
-use sqlx::PgPool;
 use std::collections::HashMap;
 use tonic::Request;
 
-#[sqlx::test]
-async fn test_suggest_paragraphs(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
+#[apply(db_test!)]
+async fn test_suggest_paragraphs(pool: Pool) -> Result<(), Box<dyn std::error::Error>> {
     let (mut fixture, shard) = suggest_shard(pool).await?;
 
     // exact match
@@ -177,8 +179,8 @@ async fn test_suggest_paragraphs(pool: PgPool) -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
-#[sqlx::test]
-async fn test_suggest_entities(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
+#[apply(db_test!)]
+async fn test_suggest_entities(pool: Pool) -> Result<(), Box<dyn std::error::Error>> {
     let (mut fixture, shard) = suggest_shard(pool).await?;
 
     // basic suggests
@@ -234,8 +236,8 @@ async fn test_suggest_entities(pool: PgPool) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-#[sqlx::test]
-async fn test_suggest_features(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
+#[apply(db_test!)]
+async fn test_suggest_features(pool: Pool) -> Result<(), Box<dyn std::error::Error>> {
     // Test: search for "ann" with paragraph and entities features and validate
     // we search only for what we request.
     //
@@ -261,7 +263,7 @@ struct ShardDetails {
     resources: HashMap<&'static str, String>,
 }
 
-async fn suggest_shard(pool: PgPool) -> anyhow::Result<(NidxFixture, ShardDetails)> {
+async fn suggest_shard(pool: Pool) -> anyhow::Result<(NidxFixture, ShardDetails)> {
     let mut fixture = NidxFixture::new(pool).await?;
     let new_shard_response = fixture
         .api_client

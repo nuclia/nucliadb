@@ -13,7 +13,7 @@
 // limitations under the License.
 //
 
-use crate::metadata::{Index, IndexId, IndexKind, SegmentId, Shard};
+use crate::metadata::{Exec, Index, IndexId, IndexKind, IntoExec, SegmentId, Shard, json_ids, json_uuids};
 use crate::metrics;
 use crate::metrics::searcher::{ACTIVE_SHARDS, DESIRED_SHARDS, EVICTED_SHARDS};
 use crate::settings::SearcherSettings;
@@ -23,8 +23,8 @@ use nidx_types::Seq;
 use nidx_vector::config::VectorConfig;
 use object_store::DynObjectStore;
 use sqlx::postgres::types::PgInterval;
-use sqlx::types::time::PrimitiveDateTime;
-use sqlx::{Executor, Postgres};
+use sqlx::types::Json;
+use sqlx::types::time::{OffsetDateTime, PrimitiveDateTime};
 use std::time::Instant;
 use std::{
     collections::{HashMap, HashSet},
@@ -90,17 +90,39 @@ pub async fn run_sync(
             };
             metrics::searcher::SHARD_SELECTOR_TIME.observe(t.elapsed().as_secs_f64());
 
-            let delay = sqlx::query_scalar!(
-                "SELECT NOW() - MIN(updated_at) FROM indexes WHERE ((shard_id = ANY($1) AND updated_at > $2) OR id = ANY($3)) AND deleted_at IS NULL",
-                &selected_shards,
-                last_updated_at,
-                &failed_indexes.keys().map(IndexId::sql).collect::<Vec<_>>()
-            )
-            .fetch_one(&meta.pool)
-            .await?;
+            let failed_index_ids = failed_indexes.keys().map(IndexId::sql).collect::<Vec<_>>();
+            let delay = match meta.pool.into_exec() {
+                Exec::Pg(e) => sqlx::query_scalar!(
+                    "SELECT NOW() - MIN(updated_at) FROM indexes WHERE ((shard_id = ANY($1) AND updated_at > $2) OR id = ANY($3)) AND deleted_at IS NULL",
+                    &selected_shards,
+                    last_updated_at,
+                    &failed_index_ids
+                )
+                .fetch_one(e)
+                .await?
+                .map(interval_to_duration),
+                Exec::Sqlite(e) => {
+                    let oldest: Option<PrimitiveDateTime> = sqlx::query_scalar(
+                        "SELECT MIN(updated_at) FROM indexes
+                         WHERE ((shard_id IN (SELECT unhex(value) FROM json_each(?)) AND updated_at > ?)
+                                OR id IN (SELECT value FROM json_each(?)))
+                         AND deleted_at IS NULL",
+                    )
+                    .bind(json_uuids(&selected_shards))
+                    .bind(last_updated_at)
+                    .bind(json_ids(failed_index_ids))
+                    .fetch_one(e)
+                    .await?;
+                    oldest.map(|oldest| {
+                        let now = OffsetDateTime::now_utc();
+                        let now = PrimitiveDateTime::new(now.date(), now.time());
+                        (now - oldest).try_into().unwrap_or(Duration::ZERO)
+                    })
+                }
+            };
 
             // NULL = no indexes to update = 0 delay
-            let delay = delay.map(interval_to_duration).unwrap_or(Duration::ZERO);
+            let delay = delay.unwrap_or(Duration::ZERO);
             metrics::searcher::SYNC_DELAY.set(delay.as_secs_f64());
 
             if let Some(ref sync_status) = sync_status {
@@ -319,11 +341,16 @@ pub struct SeqMetadata {
 #[derive(Clone)]
 pub struct Operations(pub Vec<SeqMetadata>);
 
+/// SQLite row: (seq, JSON array of segment ids, JSON array of deleted keys)
+type SqliteOperationRow = (i64, Json<Vec<i64>>, Json<Vec<String>>);
+
 impl Operations {
-    async fn load_for_index(meta: impl Executor<'_, Database = Postgres>, index_id: &IndexId) -> anyhow::Result<Self> {
-        let loaded = sqlx::query_as!(
-            SeqMetadata,
-            r#"WITH ready_segments AS (
+    async fn load_for_index(meta: impl IntoExec<'_>, index_id: &IndexId) -> anyhow::Result<Self> {
+        let loaded = match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_as!(
+                    SeqMetadata,
+                    r#"WITH ready_segments AS (
                 SELECT index_id, seq, array_agg(id) AS segment_ids
                     FROM segments
                     WHERE delete_at IS NULL
@@ -337,10 +364,43 @@ impl Operations {
                 NATURAL FULL OUTER JOIN deletions
                 WHERE index_id = $1
                 ORDER BY seq;"#,
-            index_id as &IndexId
-        )
-        .fetch_all(meta)
-        .await?;
+                    index_id as &IndexId
+                )
+                .fetch_all(e)
+                .await?
+            }
+            Exec::Sqlite(e) => {
+                let rows: Vec<SqliteOperationRow> = sqlx::query_as(
+                    "WITH ready_segments AS (
+                         SELECT seq, json_group_array(id) AS segment_ids
+                         FROM segments
+                         WHERE index_id = ? AND delete_at IS NULL
+                         GROUP BY seq
+                     ),
+                     index_deletions AS (
+                         SELECT seq, keys FROM deletions WHERE index_id = ?
+                     )
+                     SELECT
+                         COALESCE(ready_segments.seq, index_deletions.seq) AS seq,
+                         COALESCE(ready_segments.segment_ids, '[]'),
+                         COALESCE(index_deletions.keys, '[]')
+                     FROM ready_segments
+                     FULL OUTER JOIN index_deletions ON ready_segments.seq = index_deletions.seq
+                     ORDER BY seq",
+                )
+                .bind(index_id)
+                .bind(index_id)
+                .fetch_all(e)
+                .await?;
+                rows.into_iter()
+                    .map(|(seq, Json(segment_ids), Json(deleted_keys))| SeqMetadata {
+                        seq: seq.into(),
+                        segment_ids: segment_ids.into_iter().map(SegmentId::from).collect(),
+                        deleted_keys,
+                    })
+                    .collect()
+            }
+        };
 
         Ok(Operations(loaded))
     }
@@ -620,6 +680,9 @@ impl GuardedIndexMetadata {
 
 #[cfg(test)]
 mod tests {
+    use crate::{db_test, metadata::Pool};
+    use macro_rules_attribute::apply;
+
     use std::{io::BufWriter, path::Path, sync::Arc};
 
     use nidx_vector::config::{VectorConfig, VectorType};
@@ -636,8 +699,8 @@ mod tests {
 
     const VECTOR_CONFIG: VectorConfig = VectorConfig::for_paragraphs(VectorType::DenseF32 { dimension: 3 });
 
-    #[sqlx::test]
-    async fn test_load_index_metadata(pool: sqlx::PgPool) -> anyhow::Result<()> {
+    #[apply(db_test!)]
+    async fn test_load_index_metadata(pool: Pool) -> anyhow::Result<()> {
         let index = Index::create(
             &pool,
             Shard::create(&pool, uuid::Uuid::new_v4()).await?.id,
@@ -698,8 +761,8 @@ mod tests {
         Ok(segment_ids.into_iter().map(SegmentId::from).collect())
     }
 
-    #[sqlx::test]
-    async fn test_sync_flow(pool: sqlx::PgPool) -> anyhow::Result<()> {
+    #[apply(db_test!)]
+    async fn test_sync_flow(pool: Pool) -> anyhow::Result<()> {
         let mut dummy_data = Vec::new();
         tar::Builder::new(BufWriter::new(&mut dummy_data)).finish()?;
 

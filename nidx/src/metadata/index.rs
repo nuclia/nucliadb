@@ -22,12 +22,17 @@ use nidx_vector::config::VectorConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::Map;
 use sqlx::{
-    self, Executor, Postgres,
+    self,
     types::{JsonValue, time::PrimitiveDateTime},
 };
 use uuid::Uuid;
 
+use super::db::{Exec, IntoExec, json_ids, json_uuids, now};
 use super::segment::Segment;
+
+/// Columns to select an [`Index`] in SQLite. `configuration` may be NULL, which is decoded as JSON null
+pub(crate) const SQLITE_INDEX_COLUMNS: &str =
+    "id, shard_id, kind, name, COALESCE(configuration, 'null') AS configuration, updated_at, deleted_at";
 
 #[derive(sqlx::Type, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 #[sqlx(type_name = "index_kind", rename_all = "snake_case")]
@@ -59,7 +64,7 @@ impl IndexId {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, sqlx::FromRow)]
 pub struct Index {
     pub id: IndexId,
     pub shard_id: Uuid,
@@ -82,185 +87,343 @@ pub enum IndexConfig {
 
 impl Index {
     pub async fn create(
-        meta: impl Executor<'_, Database = Postgres>,
+        meta: impl IntoExec<'_>,
         shard_id: Uuid,
         name: &str,
         config: IndexConfig,
     ) -> Result<Index, anyhow::Error> {
         let kind = config.kind();
         let json_config = serde_json::to_value(&config)?;
-        let inserted = sqlx::query!(
-            r#"INSERT INTO indexes (shard_id, kind, name, configuration)
+        let (id, updated_at) = match meta.into_exec() {
+            Exec::Pg(e) => {
+                let inserted = sqlx::query!(
+                    r#"INSERT INTO indexes (shard_id, kind, name, configuration)
                VALUES ($1, $2, $3, $4)
                RETURNING id AS "id: IndexId", updated_at"#,
-            shard_id,
-            kind as IndexKind,
-            name,
-            json_config,
-        )
-        .fetch_one(meta)
-        .await?;
+                    shard_id,
+                    kind as IndexKind,
+                    name,
+                    json_config,
+                )
+                .fetch_one(e)
+                .await?;
+                (inserted.id, inserted.updated_at)
+            }
+            Exec::Sqlite(e) => {
+                let mut locked = e.lock().await?;
+                let updated_at = now();
+                let id = sqlx::query_scalar(
+                    "INSERT INTO indexes (shard_id, kind, name, configuration, updated_at)
+                     VALUES (?, ?, ?, ?, ?) RETURNING id",
+                )
+                .bind(shard_id)
+                .bind(kind)
+                .bind(name)
+                .bind(&json_config)
+                .bind(updated_at)
+                .fetch_one(locked.conn())
+                .await?;
+                locked.commit().await?;
+                (id, updated_at)
+            }
+        };
         Ok(Index {
-            id: inserted.id,
+            id,
             shard_id,
             kind,
             name: name.to_owned(),
             configuration: json_config,
-            updated_at: inserted.updated_at,
+            updated_at,
             deleted_at: None,
         })
     }
 
-    pub async fn get(meta: impl Executor<'_, Database = Postgres>, id: IndexId) -> sqlx::Result<Index> {
-        sqlx::query_as!(
-            Index,
-            r#"SELECT id, shard_id, kind as "kind: IndexKind", name, configuration, updated_at, deleted_at
+    pub async fn get(meta: impl IntoExec<'_>, id: IndexId) -> sqlx::Result<Index> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_as!(
+                    Index,
+                    r#"SELECT id, shard_id, kind as "kind: IndexKind", name, configuration, updated_at, deleted_at
                FROM indexes
                WHERE id = $1 AND deleted_at IS NULL"#,
-            id as IndexId
-        )
-        .fetch_one(meta)
-        .await
+                    id as IndexId
+                )
+                .fetch_one(e)
+                .await
+            }
+            Exec::Sqlite(e) => {
+                sqlx::query_as(&format!(
+                    "SELECT {SQLITE_INDEX_COLUMNS} FROM indexes WHERE id = ? AND deleted_at IS NULL"
+                ))
+                .bind(id)
+                .fetch_one(e)
+                .await
+            }
+        }
     }
 
-    pub async fn get_many(meta: impl Executor<'_, Database = Postgres>, ids: &[&IndexId]) -> sqlx::Result<Vec<Index>> {
-        sqlx::query_as!(
-            Index,
-            r#"SELECT id, shard_id, kind as "kind: IndexKind", name, configuration, updated_at, deleted_at
+    pub async fn get_many(meta: impl IntoExec<'_>, ids: &[&IndexId]) -> sqlx::Result<Vec<Index>> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_as!(
+                    Index,
+                    r#"SELECT id, shard_id, kind as "kind: IndexKind", name, configuration, updated_at, deleted_at
                FROM indexes
                WHERE id = ANY($1) AND deleted_at IS NULL"#,
-            ids as &[&IndexId]
-        )
-        .fetch_all(meta)
-        .await
+                    ids as &[&IndexId]
+                )
+                .fetch_all(e)
+                .await
+            }
+            Exec::Sqlite(e) => {
+                sqlx::query_as(&format!(
+                    "SELECT {SQLITE_INDEX_COLUMNS} FROM indexes
+                     WHERE id IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL"
+                ))
+                .bind(json_ids(ids.iter().map(|id| id.0)))
+                .fetch_all(e)
+                .await
+            }
+        }
     }
 
-    pub async fn find(
-        meta: impl Executor<'_, Database = Postgres>,
-        shard_id: Uuid,
-        kind: IndexKind,
-        name: &str,
-    ) -> sqlx::Result<Index> {
-        sqlx::query_as!(
-            Index,
-            r#"SELECT id, shard_id, kind as "kind: IndexKind", name, configuration, updated_at, deleted_at
+    pub async fn find(meta: impl IntoExec<'_>, shard_id: Uuid, kind: IndexKind, name: &str) -> sqlx::Result<Index> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_as!(
+                    Index,
+                    r#"SELECT id, shard_id, kind as "kind: IndexKind", name, configuration, updated_at, deleted_at
                FROM indexes
                WHERE shard_id = $1 AND kind = $2 AND name = $3 AND deleted_at IS NULL"#,
-            shard_id,
-            kind as IndexKind,
-            name
-        )
-        .fetch_one(meta)
-        .await
+                    shard_id,
+                    kind as IndexKind,
+                    name
+                )
+                .fetch_one(e)
+                .await
+            }
+            Exec::Sqlite(e) => {
+                sqlx::query_as(&format!(
+                    "SELECT {SQLITE_INDEX_COLUMNS} FROM indexes
+                     WHERE shard_id = ? AND kind = ? AND name = ? AND deleted_at IS NULL"
+                ))
+                .bind(shard_id)
+                .bind(kind)
+                .bind(name)
+                .fetch_one(e)
+                .await
+            }
+        }
     }
 
-    pub async fn for_shard(meta: impl Executor<'_, Database = Postgres>, shard_id: Uuid) -> sqlx::Result<Vec<Index>> {
-        sqlx::query_as!(
-            Index,
-            r#"SELECT id, shard_id, kind as "kind: IndexKind", name, configuration, updated_at, deleted_at
+    pub async fn for_shard(meta: impl IntoExec<'_>, shard_id: Uuid) -> sqlx::Result<Vec<Index>> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_as!(
+                    Index,
+                    r#"SELECT id, shard_id, kind as "kind: IndexKind", name, configuration, updated_at, deleted_at
                FROM indexes
                WHERE shard_id = $1 AND deleted_at IS NULL"#,
-            shard_id
-        )
-        .fetch_all(meta)
-        .await
+                    shard_id
+                )
+                .fetch_all(e)
+                .await
+            }
+            Exec::Sqlite(e) => {
+                sqlx::query_as(&format!(
+                    "SELECT {SQLITE_INDEX_COLUMNS} FROM indexes WHERE shard_id = ? AND deleted_at IS NULL"
+                ))
+                .bind(shard_id)
+                .fetch_all(e)
+                .await
+            }
+        }
     }
 
-    pub async fn for_shards(
-        meta: impl Executor<'_, Database = Postgres>,
-        shard_ids: &[Uuid],
-    ) -> sqlx::Result<Vec<Index>> {
-        sqlx::query_as!(
-            Index,
-            r#"SELECT id, shard_id, kind as "kind: IndexKind", name, configuration, updated_at, deleted_at
+    pub async fn for_shards(meta: impl IntoExec<'_>, shard_ids: &[Uuid]) -> sqlx::Result<Vec<Index>> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_as!(
+                    Index,
+                    r#"SELECT id, shard_id, kind as "kind: IndexKind", name, configuration, updated_at, deleted_at
                FROM indexes
                WHERE shard_id = ANY($1) AND deleted_at IS NULL"#,
-            shard_ids
-        )
-        .fetch_all(meta)
-        .await
+                    shard_ids
+                )
+                .fetch_all(e)
+                .await
+            }
+            Exec::Sqlite(e) => {
+                sqlx::query_as(&format!(
+                    "SELECT {SQLITE_INDEX_COLUMNS} FROM indexes
+                     WHERE shard_id IN (SELECT unhex(value) FROM json_each(?)) AND deleted_at IS NULL"
+                ))
+                .bind(json_uuids(shard_ids))
+                .fetch_all(e)
+                .await
+            }
+        }
     }
 
     /// Mark indexes as updated. If there is a transaction already updating the index (holding a lock), it will skip
     /// the update since it's already being updated by another transaction. This means this function should be called
     /// after the changes it made are committed, in another transaction.
-    pub async fn updated_many(meta: impl Executor<'_, Database = Postgres>, index_id: &[IndexId]) -> sqlx::Result<()> {
-        sqlx::query!(
-            "UPDATE indexes SET updated_at = NOW() WHERE id IN (
+    pub async fn updated_many(meta: impl IntoExec<'_>, index_id: &[IndexId]) -> sqlx::Result<()> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query!(
+                    "UPDATE indexes SET updated_at = NOW() WHERE id IN (
                 SELECT id FROM indexes WHERE id = ANY ($1) FOR NO KEY UPDATE SKIP LOCKED
             )",
-            index_id as &[IndexId]
-        )
-        .execute(meta)
-        .await?;
+                    index_id as &[IndexId]
+                )
+                .execute(e)
+                .await?;
+            }
+            Exec::Sqlite(e) => {
+                // SQLite serializes writes, so there are no concurrent updates to skip. The timestamp is
+                // generated while holding the write lock so it follows commit order.
+                let mut locked = e.lock().await?;
+                sqlx::query("UPDATE indexes SET updated_at = ? WHERE id IN (SELECT value FROM json_each(?))")
+                    .bind(now())
+                    .bind(json_ids(index_id.iter().map(|id| id.0)))
+                    .execute(locked.conn())
+                    .await?;
+                locked.commit().await?;
+            }
+        }
         Ok(())
     }
 
     pub async fn update_config(
-        meta: impl Executor<'_, Database = Postgres>,
+        meta: impl IntoExec<'_>,
         index_id: &IndexId,
         config: IndexConfig,
     ) -> Result<(), anyhow::Error> {
         let json_config = serde_json::to_value(&config)?;
-        sqlx::query!(
-            "UPDATE indexes SET configuration = $1, updated_at = NOW() WHERE id = $2",
-            json_config,
-            index_id as &IndexId,
-        )
-        .execute(meta)
-        .await?;
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query!(
+                    "UPDATE indexes SET configuration = $1, updated_at = NOW() WHERE id = $2",
+                    json_config,
+                    index_id as &IndexId,
+                )
+                .execute(e)
+                .await?;
+            }
+            Exec::Sqlite(e) => {
+                let mut locked = e.lock().await?;
+                sqlx::query("UPDATE indexes SET configuration = ?, updated_at = ? WHERE id = ?")
+                    .bind(&json_config)
+                    .bind(now())
+                    .bind(index_id)
+                    .execute(locked.conn())
+                    .await?;
+                locked.commit().await?;
+            }
+        }
         Ok(())
     }
 
     pub async fn recently_updated(
-        meta: impl Executor<'_, Database = Postgres>,
+        meta: impl IntoExec<'_>,
         shards: &Vec<Uuid>,
         newer_than: PrimitiveDateTime,
     ) -> sqlx::Result<Vec<Index>> {
-        sqlx::query_as!(
-            Index,
-            r#"SELECT id, shard_id, kind as "kind: IndexKind", name, configuration, updated_at, deleted_at
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_as!(
+                    Index,
+                    r#"SELECT id, shard_id, kind as "kind: IndexKind", name, configuration, updated_at, deleted_at
                FROM indexes
                WHERE shard_id = ANY($1)
                AND updated_at > $2
                AND deleted_at IS NULL
                ORDER BY updated_at"#,
-            shards,
-            newer_than
-        )
-        .fetch_all(meta)
-        .await
+                    shards,
+                    newer_than
+                )
+                .fetch_all(e)
+                .await
+            }
+            Exec::Sqlite(e) => {
+                sqlx::query_as(&format!(
+                    "SELECT {SQLITE_INDEX_COLUMNS} FROM indexes
+                     WHERE shard_id IN (SELECT unhex(value) FROM json_each(?))
+                     AND updated_at > ?
+                     AND deleted_at IS NULL
+                     ORDER BY updated_at"
+                ))
+                .bind(json_uuids(shards))
+                .bind(newer_than)
+                .fetch_all(e)
+                .await
+            }
+        }
     }
 
-    pub async fn mark_delete(&self, meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<()> {
-        sqlx::query!(
-            "UPDATE indexes SET deleted_at = NOW(), name = name || '-deleted-' || gen_random_uuid() WHERE id = $1",
-            self.id as IndexId
-        )
-        .execute(meta)
-        .await?;
+    pub async fn mark_delete(&self, meta: impl IntoExec<'_>) -> sqlx::Result<()> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query!(
+                    "UPDATE indexes SET deleted_at = NOW(), name = name || '-deleted-' || gen_random_uuid() WHERE id = $1",
+                    self.id as IndexId
+                )
+                .execute(e)
+                .await?;
+            }
+            Exec::Sqlite(e) => {
+                sqlx::query("UPDATE indexes SET deleted_at = ?, name = name || '-deleted-' || ? WHERE id = ?")
+                    .bind(now())
+                    .bind(Uuid::new_v4().to_string())
+                    .bind(self.id)
+                    .execute(e)
+                    .await?;
+            }
+        };
         Ok(())
     }
 
-    pub async fn delete(&self, meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<()> {
-        sqlx::query!("DELETE FROM indexes WHERE id = $1", self.id as IndexId)
-            .execute(meta)
-            .await?;
+    pub async fn delete(&self, meta: impl IntoExec<'_>) -> sqlx::Result<()> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query!("DELETE FROM indexes WHERE id = $1", self.id as IndexId)
+                    .execute(e)
+                    .await?;
+            }
+            Exec::Sqlite(e) => {
+                sqlx::query("DELETE FROM indexes WHERE id = ?")
+                    .bind(self.id)
+                    .execute(e)
+                    .await?;
+            }
+        };
         Ok(())
     }
 
-    pub async fn marked_to_delete(meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<Vec<Index>> {
-        sqlx::query_as!(
-            Index,
-            r#"SELECT id, shard_id, kind as "kind: IndexKind", name, configuration, updated_at, deleted_at
+    pub async fn marked_to_delete(meta: impl IntoExec<'_>) -> sqlx::Result<Vec<Index>> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_as!(
+                    Index,
+                    r#"SELECT id, shard_id, kind as "kind: IndexKind", name, configuration, updated_at, deleted_at
                FROM indexes
                WHERE deleted_at IS NOT NULL"#,
-        )
-        .fetch_all(meta)
-        .await
+                )
+                .fetch_all(e)
+                .await
+            }
+            Exec::Sqlite(e) => {
+                sqlx::query_as(&format!(
+                    "SELECT {SQLITE_INDEX_COLUMNS} FROM indexes WHERE deleted_at IS NOT NULL"
+                ))
+                .fetch_all(e)
+                .await
+            }
+        }
     }
 
-    pub async fn segments(&self, meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<Vec<Segment>> {
+    pub async fn segments(&self, meta: impl IntoExec<'_>) -> sqlx::Result<Vec<Segment>> {
         Segment::in_index(meta, self.id).await
     }
 
@@ -364,13 +527,15 @@ mod tests {
     use nidx_text::TextConfig;
     use uuid::Uuid;
 
+    use macro_rules_attribute::apply;
+
     use crate::{
-        NidxMetadata,
-        metadata::{Index, IndexConfig, Shard},
+        NidxMetadata, db_test,
+        metadata::{Exec, Index, IndexConfig, IntoExec, Pool, Shard},
     };
 
-    #[sqlx::test]
-    async fn test_text_config(pool: sqlx::PgPool) -> anyhow::Result<()> {
+    #[apply(db_test!)]
+    async fn test_text_config(pool: Pool) -> anyhow::Result<()> {
         let meta = NidxMetadata::new_with_pool(pool).await.unwrap();
 
         // Default version for new indexes is 4
@@ -381,9 +546,18 @@ mod tests {
         assert_eq!(index.config::<TextConfig>()?.version, 5);
 
         // Default version if DB is empty is 1
-        sqlx::query("UPDATE indexes SET configuration = NULL")
-            .execute(&meta.pool)
-            .await?;
+        match meta.pool.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query("UPDATE indexes SET configuration = NULL")
+                    .execute(e)
+                    .await?;
+            }
+            Exec::Sqlite(e) => {
+                sqlx::query("UPDATE indexes SET configuration = NULL")
+                    .execute(e)
+                    .await?;
+            }
+        };
         let index = Index::get(&meta.pool, index.id).await?;
         assert_eq!(index.config::<TextConfig>()?.version, 1);
 
