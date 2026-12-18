@@ -29,6 +29,10 @@ pub mod nodewriter {
     tonic::include_proto!("nodewriter");
 }
 
+pub mod lpg {
+    tonic::include_proto!("lpg");
+}
+
 pub mod nidx {
     tonic::include_proto!("nidx");
 }

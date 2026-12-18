@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT\n                   kind as \"kind: IndexKind\",\n                   SUM(records)::bigint as \"records!\",\n                   SUM(size_bytes)::bigint as \"size_bytes!\"\n               FROM indexes\n               JOIN segments ON index_id = indexes.id\n               WHERE shard_id = $1\n               AND indexes.deleted_at IS NULL\n               AND segments.delete_at IS NULL\n               GROUP BY kind",
+  "query": "SELECT\n                   kind as \"kind: IndexKind\",\n                   SUM(records)::bigint as \"records!\",\n                   SUM(size_bytes)::bigint as \"size_bytes!\"\n               FROM indexes\n               JOIN segments ON index_id = indexes.id\n               WHERE shard_id = $1\n               AND indexes.deleted_at IS NULL\n               AND segments.delete_at IS NULL\n               GROUP BY indexes.kind",
   "describe": {
     "columns": [
       {
@@ -16,7 +16,8 @@
                 "vector",
                 "relation",
                 "vector_relation_node",
-                "vector_relation_edge"
+                "vector_relation_edge",
+                "json"
               ]
             }
           }
@@ -44,5 +45,5 @@
       null
     ]
   },
-  "hash": "c3ab694650f49a75b146fb877a92e48c4f20f0d99f70f8ec859fbb763b01a1e5"
+  "hash": "0bc8abc9b3326f940102e86a1acf405d68bb7f6dfe8c8c2ac13d828ff38f36d0"
 }

@@ -2623,6 +2623,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "nidx_lpg"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "nidx_protos",
+ "nidx_tantivy",
+ "nidx_types",
+ "serde_json",
+ "tantivy",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "nidx_paragraph"
 version = "0.1.0"
 dependencies = [

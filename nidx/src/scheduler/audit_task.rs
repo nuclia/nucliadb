@@ -45,8 +45,8 @@ pub async fn audit_kb_storage(
         r#"
         SELECT
             shards.kbid,
-            SUM(records) FILTER (WHERE kind = 'text')::bigint AS "fields!",
-            SUM(records) FILTER (WHERE kind = 'paragraph')::bigint AS "paragraphs!",
+            SUM(records) FILTER (WHERE indexes.kind = 'text')::bigint AS "fields!",
+            SUM(records) FILTER (WHERE indexes.kind = 'paragraph')::bigint AS "paragraphs!",
             SUM(size_bytes)::bigint AS "bytes!",
             MAX(updated_at) AS "last_update!"
         FROM segments

@@ -22,9 +22,6 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use nidx_protos::nidx::nidx_api_server::*;
-use nidx_protos::*;
-use nidx_vector::config::VectorConfig;
 use object_store::DynObjectStore;
 use tokio::sync::mpsc::Sender;
 use tokio_stream::wrappers::ReceiverStream;
@@ -32,6 +29,11 @@ use tonic::service::Routes;
 use tonic::{Request, Response, Result, Status};
 use tracing::error;
 use uuid::Uuid;
+
+use nidx_protos::lpg;
+use nidx_protos::nidx::nidx_api_server::*;
+use nidx_protos::*;
+use nidx_vector::config::VectorConfig;
 
 use crate::api::shards;
 use crate::errors::NidxError;
@@ -156,6 +158,13 @@ impl NidxApi for ApiServer {
         shards::configure_prewarm(&self.meta, shard_configs).await?;
 
         Ok(Response::new(EmptyQuery {}))
+    }
+
+    async fn new_graph_shard(
+        &self,
+        _request: Request<lpg::NewGraphShardRequest>,
+    ) -> Result<Response<lpg::NewGraphShardResponse>> {
+        todo!() // TODO(lpg): implement new_graph_shard
     }
 
     async fn add_vector_set(&self, request: Request<NewVectorSetRequest>) -> Result<Response<OpStatus>> {
