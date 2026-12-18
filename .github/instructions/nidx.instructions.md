@@ -25,4 +25,4 @@ Follow `CODE_STYLE_RUST.md` at the repository root. Key points:
 - Format and lint: `make rust-code-lint` (from repo root).
 - Tests need PostgreSQL: `cd nidx && DATABASE_URL=postgresql://postgres:postgres@localhost/postgres SQLX_OFFLINE=true cargo test --workspace --all-features`. CI uses `cargo nextest run` with the same flags (`cargo install cargo-nextest`). Narrow with `-p <crate>` or a test name filter when possible.
 - When changing SQL queries, run `cargo sqlx prepare --all -- --tests` and commit the `.sqlx` directory.
-- Python integration tests run nidx from the `nidx:latest` Docker image; rebuild it with `make build-nidx` after changing nidx before running them.
+- Python integration tests using the nidx service require the `nidx:latest` Docker image; rebuild it with `make build-nidx` after Rust changes. Default standalone integration tests use `nidx_binding` instead; rebuild/reinstall the binding before running them after Rust changes.
