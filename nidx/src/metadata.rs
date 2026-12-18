@@ -17,16 +17,22 @@ mod db;
 mod deletion;
 mod index;
 mod index_request;
+mod maintenance;
 mod merge_job;
 mod segment;
 mod shard;
+#[cfg(feature = "sqlite")]
+mod sqlite;
 
-use std::{str::FromStr, time::Duration};
+#[cfg(feature = "sqlite")]
+use std::str::FromStr;
+use std::time::Duration;
 
 pub use db::*;
 pub use deletion::*;
 pub use index::*;
 pub use index_request::*;
+pub use maintenance::*;
 pub use merge_job::*;
 pub use segment::*;
 pub use shard::*;
@@ -44,7 +50,12 @@ pub struct NidxMetadata {
 impl NidxMetadata {
     pub async fn new(settings: &MetadataSettings) -> sqlx::Result<Self> {
         if settings.database_url.starts_with("sqlite:") {
+            #[cfg(feature = "sqlite")]
             return Self::new_sqlite(settings).await;
+            #[cfg(not(feature = "sqlite"))]
+            return Err(sqlx::Error::Configuration(
+                "SQLite support is disabled; rebuild with the `sqlite` feature".into(),
+            ));
         }
 
         let connect_options: sqlx::postgres::PgConnectOptions = settings
@@ -72,6 +83,7 @@ impl NidxMetadata {
     }
 
     /// SQLite backend, intended for embedded usage where all nidx components run in a single process.
+    #[cfg(feature = "sqlite")]
     async fn new_sqlite(settings: &MetadataSettings) -> sqlx::Result<Self> {
         let connect_options = sqlx::sqlite::SqliteConnectOptions::from_str(&settings.database_url)
             .map_err(|e| sqlx::Error::Configuration(format!("Invalid database URL: {e}").into()))?
@@ -112,6 +124,7 @@ impl NidxMetadata {
                 sqlx::migrate!("./migrations").run(pool).await?;
                 tx.commit().await?;
             }
+            #[cfg(feature = "sqlite")]
             Pool::Sqlite(pool) => {
                 sqlx::migrate!("./migrations_sqlite").run(pool).await?;
             }
@@ -136,6 +149,7 @@ impl NidxMetadata {
                 .fetch_all(e)
                 .await?
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
                 sqlx::query_scalar(
                     "SELECT COALESCE(MAX(seq), 1) FROM segments UNION SELECT COALESCE(MAX(seq), 1) FROM deletions",

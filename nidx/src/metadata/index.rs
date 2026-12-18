@@ -27,12 +27,16 @@ use sqlx::{
 };
 use uuid::Uuid;
 
-use super::db::{Exec, IntoExec, json_ids, json_uuids, now};
+use super::db::{Exec, IntoExec};
+#[cfg(feature = "sqlite")]
+use super::db::{json_ids, json_uuids, now};
 use super::segment::Segment;
+#[cfg(feature = "sqlite")]
+use super::sqlite;
 
 /// Columns to select an [`Index`] in SQLite. `configuration` may be NULL, which is decoded as JSON null
-pub(crate) const SQLITE_INDEX_COLUMNS: &str =
-    "id, shard_id, kind, name, COALESCE(configuration, 'null') AS configuration, updated_at, deleted_at";
+#[cfg(feature = "sqlite")]
+pub(crate) use super::sqlite::index::INDEX_COLUMNS as SQLITE_INDEX_COLUMNS;
 
 #[derive(sqlx::Type, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 #[sqlx(type_name = "index_kind", rename_all = "snake_case")]
@@ -109,20 +113,18 @@ impl Index {
                 .await?;
                 (inserted.id, inserted.updated_at)
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
                 let mut locked = e.lock().await?;
                 let updated_at = now();
-                let id = sqlx::query_scalar(
-                    "INSERT INTO indexes (shard_id, kind, name, configuration, updated_at)
-                     VALUES (?, ?, ?, ?, ?) RETURNING id",
-                )
-                .bind(shard_id)
-                .bind(kind)
-                .bind(name)
-                .bind(&json_config)
-                .bind(updated_at)
-                .fetch_one(locked.conn())
-                .await?;
+                let id = sqlx::query_scalar(sqlite::index::CREATE)
+                    .bind(shard_id)
+                    .bind(kind)
+                    .bind(name)
+                    .bind(&json_config)
+                    .bind(updated_at)
+                    .fetch_one(locked.conn())
+                    .await?;
                 locked.commit().await?;
                 (id, updated_at)
             }
@@ -151,13 +153,12 @@ impl Index {
                 .fetch_one(e)
                 .await
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query_as(&format!(
-                    "SELECT {SQLITE_INDEX_COLUMNS} FROM indexes WHERE id = ? AND deleted_at IS NULL"
-                ))
-                .bind(id)
-                .fetch_one(e)
-                .await
+                sqlx::query_as(&sqlite::index::with_columns(sqlite::index::GET))
+                    .bind(id)
+                    .fetch_one(e)
+                    .await
             }
         }
     }
@@ -175,14 +176,12 @@ impl Index {
                 .fetch_all(e)
                 .await
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query_as(&format!(
-                    "SELECT {SQLITE_INDEX_COLUMNS} FROM indexes
-                     WHERE id IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL"
-                ))
-                .bind(json_ids(ids.iter().map(|id| id.0)))
-                .fetch_all(e)
-                .await
+                sqlx::query_as(&sqlite::index::with_columns(sqlite::index::GET_MANY))
+                    .bind(json_ids(ids.iter().map(|id| id.0)))
+                    .fetch_all(e)
+                    .await
             }
         }
     }
@@ -202,16 +201,14 @@ impl Index {
                 .fetch_one(e)
                 .await
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query_as(&format!(
-                    "SELECT {SQLITE_INDEX_COLUMNS} FROM indexes
-                     WHERE shard_id = ? AND kind = ? AND name = ? AND deleted_at IS NULL"
-                ))
-                .bind(shard_id)
-                .bind(kind)
-                .bind(name)
-                .fetch_one(e)
-                .await
+                sqlx::query_as(&sqlite::index::with_columns(sqlite::index::FIND))
+                    .bind(shard_id)
+                    .bind(kind)
+                    .bind(name)
+                    .fetch_one(e)
+                    .await
             }
         }
     }
@@ -229,13 +226,12 @@ impl Index {
                 .fetch_all(e)
                 .await
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query_as(&format!(
-                    "SELECT {SQLITE_INDEX_COLUMNS} FROM indexes WHERE shard_id = ? AND deleted_at IS NULL"
-                ))
-                .bind(shard_id)
-                .fetch_all(e)
-                .await
+                sqlx::query_as(&sqlite::index::with_columns(sqlite::index::FOR_SHARD))
+                    .bind(shard_id)
+                    .fetch_all(e)
+                    .await
             }
         }
     }
@@ -253,14 +249,12 @@ impl Index {
                 .fetch_all(e)
                 .await
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query_as(&format!(
-                    "SELECT {SQLITE_INDEX_COLUMNS} FROM indexes
-                     WHERE shard_id IN (SELECT unhex(value) FROM json_each(?)) AND deleted_at IS NULL"
-                ))
-                .bind(json_uuids(shard_ids))
-                .fetch_all(e)
-                .await
+                sqlx::query_as(&sqlite::index::with_columns(sqlite::index::FOR_SHARDS))
+                    .bind(json_uuids(shard_ids))
+                    .fetch_all(e)
+                    .await
             }
         }
     }
@@ -280,11 +274,12 @@ impl Index {
                 .execute(e)
                 .await?;
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
                 // SQLite serializes writes, so there are no concurrent updates to skip. The timestamp is
                 // generated while holding the write lock so it follows commit order.
                 let mut locked = e.lock().await?;
-                sqlx::query("UPDATE indexes SET updated_at = ? WHERE id IN (SELECT value FROM json_each(?))")
+                sqlx::query(sqlite::index::UPDATED_MANY)
                     .bind(now())
                     .bind(json_ids(index_id.iter().map(|id| id.0)))
                     .execute(locked.conn())
@@ -311,9 +306,10 @@ impl Index {
                 .execute(e)
                 .await?;
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
                 let mut locked = e.lock().await?;
-                sqlx::query("UPDATE indexes SET configuration = ?, updated_at = ? WHERE id = ?")
+                sqlx::query(sqlite::index::UPDATE_CONFIG)
                     .bind(&json_config)
                     .bind(now())
                     .bind(index_id)
@@ -346,18 +342,13 @@ impl Index {
                 .fetch_all(e)
                 .await
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query_as(&format!(
-                    "SELECT {SQLITE_INDEX_COLUMNS} FROM indexes
-                     WHERE shard_id IN (SELECT unhex(value) FROM json_each(?))
-                     AND updated_at > ?
-                     AND deleted_at IS NULL
-                     ORDER BY updated_at"
-                ))
-                .bind(json_uuids(shards))
-                .bind(newer_than)
-                .fetch_all(e)
-                .await
+                sqlx::query_as(&sqlite::index::with_columns(sqlite::index::RECENTLY_UPDATED))
+                    .bind(json_uuids(shards))
+                    .bind(newer_than)
+                    .fetch_all(e)
+                    .await
             }
         }
     }
@@ -372,8 +363,9 @@ impl Index {
                 .execute(e)
                 .await?;
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query("UPDATE indexes SET deleted_at = ?, name = name || '-deleted-' || ? WHERE id = ?")
+                sqlx::query(sqlite::index::MARK_DELETE)
                     .bind(now())
                     .bind(Uuid::new_v4().to_string())
                     .bind(self.id)
@@ -391,11 +383,9 @@ impl Index {
                     .execute(e)
                     .await?;
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query("DELETE FROM indexes WHERE id = ?")
-                    .bind(self.id)
-                    .execute(e)
-                    .await?;
+                sqlx::query(sqlite::index::DELETE).bind(self.id).execute(e).await?;
             }
         };
         Ok(())
@@ -413,12 +403,11 @@ impl Index {
                 .fetch_all(e)
                 .await
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query_as(&format!(
-                    "SELECT {SQLITE_INDEX_COLUMNS} FROM indexes WHERE deleted_at IS NOT NULL"
-                ))
-                .fetch_all(e)
-                .await
+                sqlx::query_as(&sqlite::index::with_columns(sqlite::index::MARKED_TO_DELETE))
+                    .fetch_all(e)
+                    .await
             }
         }
     }
@@ -552,6 +541,7 @@ mod tests {
                     .execute(e)
                     .await?;
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
                 sqlx::query("UPDATE indexes SET configuration = NULL")
                     .execute(e)

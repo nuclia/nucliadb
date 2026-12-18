@@ -24,13 +24,18 @@
 //! - Timestamps are always generated in Rust (see [`now`]) and stored as text, which sorts chronologically.
 //! - UUIDs are stored as 16-byte blobs, arrays are passed as JSON (see [`json_uuids`] and [`json_ids`]).
 
+#[cfg(feature = "sqlite")]
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use either::Either;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
+#[cfg(feature = "sqlite")]
 use sqlx::types::time::{OffsetDateTime, PrimitiveDateTime};
-use sqlx::{Describe, Execute, Executor, PgConnection, PgPool, Postgres, Sqlite, SqliteConnection, SqlitePool};
+use sqlx::{Describe, Execute, Executor, PgConnection, PgPool, Postgres};
+#[cfg(feature = "sqlite")]
+use sqlx::{Sqlite, SqliteConnection, SqlitePool};
+#[cfg(feature = "sqlite")]
 use uuid::Uuid;
 
 /// Executor over a PostgreSQL pool or connection
@@ -41,6 +46,7 @@ pub enum PgExec<'c> {
 
 /// Executor over a SQLite pool or connection. `Conn` always comes from a [`Tx`], that is,
 /// it is a connection inside a write (`BEGIN IMMEDIATE`) transaction.
+#[cfg(feature = "sqlite")]
 pub enum SqliteExec<'c> {
     Pool(&'c SqlitePool),
     Conn(&'c mut SqliteConnection),
@@ -125,11 +131,13 @@ macro_rules! impl_executor {
     };
 }
 impl_executor!(PgExec, Postgres);
+#[cfg(feature = "sqlite")]
 impl_executor!(SqliteExec, Sqlite);
 
 /// A backend-specific executor, obtained via [`IntoExec`]
 pub enum Exec<'c> {
     Pg(PgExec<'c>),
+    #[cfg(feature = "sqlite")]
     Sqlite(SqliteExec<'c>),
 }
 
@@ -141,6 +149,7 @@ pub trait IntoExec<'c> {
 #[derive(Clone, Debug)]
 pub enum Pool {
     Pg(PgPool),
+    #[cfg(feature = "sqlite")]
     Sqlite(SqlitePool),
 }
 
@@ -150,6 +159,7 @@ impl From<PgPool> for Pool {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl From<SqlitePool> for Pool {
     fn from(value: SqlitePool) -> Self {
         Self::Sqlite(value)
@@ -160,6 +170,7 @@ impl Pool {
     pub async fn begin(&self) -> sqlx::Result<Tx> {
         Ok(match self {
             Self::Pg(p) => Tx::Pg(p.begin().await?),
+            #[cfg(feature = "sqlite")]
             Self::Sqlite(p) => Tx::Sqlite(p.begin_with("BEGIN IMMEDIATE").await?),
         })
     }
@@ -168,18 +179,27 @@ impl Pool {
     pub async fn is_healthy(&self) -> bool {
         match self {
             Self::Pg(p) => p.acquire().await.is_ok(),
+            #[cfg(feature = "sqlite")]
             Self::Sqlite(p) => p.acquire().await.is_ok(),
         }
     }
 
     pub fn is_sqlite(&self) -> bool {
-        matches!(self, Self::Sqlite(_))
+        #[cfg(feature = "sqlite")]
+        {
+            matches!(self, Self::Sqlite(_))
+        }
+        #[cfg(not(feature = "sqlite"))]
+        {
+            false
+        }
     }
 
     /// Returns the PostgreSQL pool, for features only available on PostgreSQL
     pub fn as_pg(&self) -> Option<&PgPool> {
         match self {
             Self::Pg(p) => Some(p),
+            #[cfg(feature = "sqlite")]
             Self::Sqlite(_) => None,
         }
     }
@@ -187,6 +207,7 @@ impl Pool {
     pub async fn close(&self) {
         match self {
             Self::Pg(p) => p.close().await,
+            #[cfg(feature = "sqlite")]
             Self::Sqlite(p) => p.close().await,
         }
     }
@@ -196,6 +217,7 @@ impl<'c> IntoExec<'c> for &'c Pool {
     fn into_exec(self) -> Exec<'c> {
         match self {
             Pool::Pg(p) => Exec::Pg(PgExec::Pool(p)),
+            #[cfg(feature = "sqlite")]
             Pool::Sqlite(p) => Exec::Sqlite(SqliteExec::Pool(p)),
         }
     }
@@ -203,6 +225,7 @@ impl<'c> IntoExec<'c> for &'c Pool {
 
 pub enum Tx {
     Pg(sqlx::Transaction<'static, Postgres>),
+    #[cfg(feature = "sqlite")]
     Sqlite(sqlx::Transaction<'static, Sqlite>),
 }
 
@@ -210,6 +233,7 @@ impl Tx {
     pub async fn commit(self) -> sqlx::Result<()> {
         match self {
             Self::Pg(t) => t.commit().await,
+            #[cfg(feature = "sqlite")]
             Self::Sqlite(t) => t.commit().await,
         }
     }
@@ -217,6 +241,7 @@ impl Tx {
     pub async fn rollback(self) -> sqlx::Result<()> {
         match self {
             Self::Pg(t) => t.rollback().await,
+            #[cfg(feature = "sqlite")]
             Self::Sqlite(t) => t.rollback().await,
         }
     }
@@ -226,17 +251,20 @@ impl<'c> IntoExec<'c> for &'c mut Tx {
     fn into_exec(self) -> Exec<'c> {
         match self {
             Tx::Pg(t) => Exec::Pg(PgExec::Conn(t)),
+            #[cfg(feature = "sqlite")]
             Tx::Sqlite(t) => Exec::Sqlite(SqliteExec::Conn(t)),
         }
     }
 }
 
 /// A SQLite connection holding the database write lock, see [`SqliteExec::lock`]
+#[cfg(feature = "sqlite")]
 pub enum SqliteLocked<'c> {
     Borrowed(&'c mut SqliteConnection),
     Owned(sqlx::Transaction<'static, Sqlite>),
 }
 
+#[cfg(feature = "sqlite")]
 impl<'c> SqliteExec<'c> {
     /// Gets a connection that holds the database write lock. If the executor is a pool, a short
     /// `BEGIN IMMEDIATE` transaction is started, which must be finished with [`SqliteLocked::commit`].
@@ -250,6 +278,7 @@ impl<'c> SqliteExec<'c> {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl SqliteLocked<'_> {
     pub fn conn(&mut self) -> &mut SqliteConnection {
         match self {
@@ -266,9 +295,11 @@ impl SqliteLocked<'_> {
     }
 }
 
+#[cfg(feature = "sqlite")]
 static LAST_TIMESTAMP_MICROS: AtomicI64 = AtomicI64::new(0);
 
 /// Current UTC time, as stored in SQLite. Strictly monotonic within the process, with microsecond precision.
+#[cfg(feature = "sqlite")]
 pub fn now() -> PrimitiveDateTime {
     let real = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1000) as i64;
     let mut last = LAST_TIMESTAMP_MICROS.load(Ordering::Relaxed);
@@ -284,12 +315,14 @@ pub fn now() -> PrimitiveDateTime {
 }
 
 /// Encodes a list of UUIDs as a JSON array of hex strings, to be used with `IN (SELECT unhex(value) FROM json_each(?))`
+#[cfg(feature = "sqlite")]
 pub fn json_uuids<'a>(ids: impl IntoIterator<Item = &'a Uuid>) -> String {
     let ids: Vec<String> = ids.into_iter().map(|id| id.simple().to_string()).collect();
     serde_json::to_string(&ids).unwrap()
 }
 
 /// Encodes a list of integer ids as a JSON array, to be used with `IN (SELECT value FROM json_each(?))`
+#[cfg(feature = "sqlite")]
 pub fn json_ids(ids: impl IntoIterator<Item = i64>) -> String {
     let ids: Vec<i64> = ids.into_iter().collect();
     serde_json::to_string(&ids).unwrap()
@@ -320,6 +353,7 @@ macro_rules! db_test {
                 inner(meta.pool).await
             }
 
+            #[cfg(feature = "sqlite")]
             #[sqlx::test(migrations = false)]
             async fn sqlite(pool: sqlx::SqlitePool) $(-> $ret)? {
                 let meta = $crate::NidxMetadata::new_with_pool(pool).await.expect("migrations failed");
@@ -329,10 +363,11 @@ macro_rules! db_test {
     };
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn test_now_is_strictly_monotonic() {
         let mut last = now();

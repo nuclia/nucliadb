@@ -18,8 +18,12 @@ use std::collections::HashMap;
 use sqlx::types::time::PrimitiveDateTime;
 use uuid::Uuid;
 
-use super::db::{Exec, IntoExec, json_uuids, now};
+use super::db::{Exec, IntoExec};
+#[cfg(feature = "sqlite")]
+use super::db::{json_uuids, now};
 use super::index::*;
+#[cfg(feature = "sqlite")]
+use super::sqlite;
 
 #[derive(sqlx::FromRow)]
 pub struct Shard {
@@ -41,8 +45,9 @@ impl Shard {
                     .fetch_one(e)
                     .await
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query_as("INSERT INTO shards (id, kbid) VALUES (?, ?) RETURNING *")
+                sqlx::query_as(sqlite::shard::CREATE)
                     .bind(Uuid::new_v4())
                     .bind(kbid)
                     .fetch_one(e)
@@ -58,12 +63,8 @@ impl Shard {
                     .fetch_one(e)
                     .await
             }
-            Exec::Sqlite(e) => {
-                sqlx::query_as("SELECT * FROM shards WHERE id = ? AND deleted_at IS NULL")
-                    .bind(id)
-                    .fetch_one(e)
-                    .await
-            }
+            #[cfg(feature = "sqlite")]
+            Exec::Sqlite(e) => sqlx::query_as(sqlite::shard::GET).bind(id).fetch_one(e).await,
         }
     }
 
@@ -74,13 +75,12 @@ impl Shard {
                     .fetch_all(e)
                     .await
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query_scalar(
-                    "SELECT id FROM shards WHERE id IN (SELECT unhex(value) FROM json_each(?)) AND deleted_at IS NULL",
-                )
-                .bind(json_uuids(ids))
-                .fetch_all(e)
-                .await
+                sqlx::query_scalar(sqlite::shard::EXIST_MANY)
+                    .bind(json_uuids(ids))
+                    .fetch_all(e)
+                    .await
             }
         }
     }
@@ -92,8 +92,9 @@ impl Shard {
                     .execute(e)
                     .await?;
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query("UPDATE shards SET deleted_at = ? WHERE id = ?")
+                sqlx::query(sqlite::shard::MARK_DELETE)
                     .bind(now())
                     .bind(self.id)
                     .execute(e)
@@ -115,13 +116,12 @@ impl Shard {
                 .fetch_all(e)
                 .await
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query_as(&format!(
-                    "SELECT {SQLITE_INDEX_COLUMNS} FROM indexes WHERE shard_id = ?"
-                ))
-                .bind(self.id)
-                .fetch_all(e)
-                .await
+                sqlx::query_as(&sqlite::shard::INDEXES.replace("{INDEX_COLUMNS}", super::SQLITE_INDEX_COLUMNS))
+                    .bind(self.id)
+                    .fetch_all(e)
+                    .await
             }
         }
     }
@@ -146,18 +146,8 @@ impl Shard {
             .into_iter()
             .map(|r| (r.kind, r.records, r.size_bytes))
             .collect(),
-            Exec::Sqlite(e) => sqlx::query_as(
-                "SELECT kind, CAST(COALESCE(SUM(records), 0) AS INTEGER), CAST(COALESCE(SUM(size_bytes), 0) AS INTEGER)
-                     FROM indexes
-                     JOIN segments ON index_id = indexes.id
-                     WHERE shard_id = ?
-                     AND indexes.deleted_at IS NULL
-                     AND segments.delete_at IS NULL
-                     GROUP BY kind",
-            )
-            .bind(self.id)
-            .fetch_all(e)
-            .await?,
+            #[cfg(feature = "sqlite")]
+            Exec::Sqlite(e) => sqlx::query_as(sqlite::shard::STATS).bind(self.id).fetch_all(e).await?,
         };
 
         Ok(results
@@ -173,11 +163,8 @@ impl Shard {
                     .fetch_all(e)
                     .await
             }
-            Exec::Sqlite(e) => {
-                sqlx::query_scalar("SELECT id FROM shards WHERE deleted_at IS NULL")
-                    .fetch_all(e)
-                    .await
-            }
+            #[cfg(feature = "sqlite")]
+            Exec::Sqlite(e) => sqlx::query_scalar(sqlite::shard::LIST_IDS).fetch_all(e).await,
         }
     }
 }

@@ -21,7 +21,7 @@ use tracing::*;
 
 use crate::{
     NidxMetadata,
-    metadata::{Exec, IntoExec, Segment},
+    metadata::{Segment, purge_deleted_indexes, purge_deleted_shards, purge_deletions as purge_metadata_deletions},
 };
 
 /// Purge segments that have not been ready for a while:
@@ -48,107 +48,14 @@ pub async fn purge_segments(meta: &NidxMetadata, storage: &Arc<DynObjectStore>) 
 }
 
 pub async fn purge_deletions(meta: &NidxMetadata, oldest_pending_seq: i64) -> anyhow::Result<()> {
-    match meta.pool.into_exec() {
-        Exec::Pg(mut e) => {
-            // Purge deletions that don't apply to any segment and won't apply to any
-            // segment pending to process
-            sqlx::query!(
-                "WITH oldest_segments AS (
-            SELECT index_id, MIN(seq) AS seq FROM segments
-            WHERE delete_at IS NULL
-            GROUP BY index_id
-        )
-        DELETE FROM deletions USING oldest_segments
-        WHERE deletions.index_id = oldest_segments.index_id
-        AND deletions.seq <= oldest_segments.seq
-        AND deletions.seq <= $1",
-                oldest_pending_seq
-            )
-            .execute(e.reborrow())
-            .await?;
-
-            // Purge deletions for indexes marked to delete
-            sqlx::query!(
-                "WITH indexes_to_delete AS (
-             SELECT indexes.id
-             FROM indexes
-             WHERE indexes.deleted_at IS NOT NULL
-         )
-         DELETE FROM deletions USING indexes_to_delete
-         WHERE deletions.index_id = indexes_to_delete.id"
-            )
-            .execute(e)
-            .await?;
-        }
-        Exec::Sqlite(mut e) => {
-            sqlx::query(
-                "DELETE FROM deletions
-                 WHERE seq <= ?
-                 AND seq <= (
-                     SELECT MIN(seq) FROM segments
-                     WHERE segments.index_id = deletions.index_id AND delete_at IS NULL
-                 )",
-            )
-            .bind(oldest_pending_seq)
-            .execute(e.reborrow())
-            .await?;
-
-            sqlx::query(
-                "DELETE FROM deletions WHERE index_id IN (SELECT id FROM indexes WHERE deleted_at IS NOT NULL)",
-            )
-            .execute(e)
-            .await?;
-        }
-    }
-
+    purge_metadata_deletions(&meta.pool, oldest_pending_seq).await?;
     Ok(())
 }
 
 /// Purge shards and indexes marked to delete when it's safe to do so, i.e.,
 /// after all segments and deletions have been removed
 pub async fn purge_deleted_shards_and_indexes(meta: &NidxMetadata) -> anyhow::Result<()> {
-    match meta.pool.into_exec() {
-        Exec::Pg(mut e) => {
-            sqlx::query!(
-                "DELETE FROM indexes
-         WHERE (
-             deleted_at IS NOT NULL
-             AND NOT EXISTS(SELECT 1 FROM segments WHERE index_id = indexes.id)
-             AND NOT EXISTS(SELECT 1 FROM deletions where index_id = indexes.id)
-         )"
-            )
-            .execute(e.reborrow())
-            .await?;
-
-            sqlx::query!(
-                "DELETE FROM shards
-         WHERE (
-             deleted_at IS NOT NULL
-             AND NOT EXISTS(SELECT 1 FROM indexes WHERE shard_id = shards.id)
-         )"
-            )
-            .execute(e)
-            .await?;
-        }
-        Exec::Sqlite(mut e) => {
-            sqlx::query(
-                "DELETE FROM indexes
-                 WHERE deleted_at IS NOT NULL
-                 AND NOT EXISTS(SELECT 1 FROM segments WHERE index_id = indexes.id)
-                 AND NOT EXISTS(SELECT 1 FROM deletions WHERE index_id = indexes.id)",
-            )
-            .execute(e.reborrow())
-            .await?;
-
-            sqlx::query(
-                "DELETE FROM shards
-                 WHERE deleted_at IS NOT NULL
-                 AND NOT EXISTS(SELECT 1 FROM indexes WHERE shard_id = shards.id)",
-            )
-            .execute(e)
-            .await?;
-        }
-    }
-
+    purge_deleted_indexes(&meta.pool).await?;
+    purge_deleted_shards(&meta.pool).await?;
     Ok(())
 }

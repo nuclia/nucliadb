@@ -14,9 +14,14 @@
 //
 
 use nidx_types::Seq;
+#[cfg(feature = "sqlite")]
 use std::time::Duration;
 
-use super::db::{Exec, IntoExec, now};
+#[cfg(feature = "sqlite")]
+use super::db::now;
+use super::db::{Exec, IntoExec};
+#[cfg(feature = "sqlite")]
+use super::sqlite;
 
 pub struct IndexRequest {
     seq: i64,
@@ -34,8 +39,9 @@ impl IndexRequest {
                     .fetch_one(e)
                     .await?
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query_scalar("INSERT INTO index_requests (received_at) VALUES (?) RETURNING seq")
+                sqlx::query_scalar(sqlite::index_request::CREATE)
                     .bind(now())
                     .fetch_one(e)
                     .await?
@@ -51,8 +57,9 @@ impl IndexRequest {
                     .execute(e)
                     .await?;
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query("DELETE FROM index_requests WHERE seq = ?")
+                sqlx::query(sqlite::index_request::DELETE)
                     .bind(self.seq)
                     .execute(e)
                     .await?;
@@ -68,8 +75,9 @@ impl IndexRequest {
                     .execute(e)
                     .await?;
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query("DELETE FROM index_requests WHERE received_at < ?")
+                sqlx::query(sqlite::index_request::DELETE_OLD)
                     .bind(now() - Duration::from_secs(60))
                     .execute(e)
                     .await?;
@@ -88,20 +96,14 @@ impl IndexRequest {
                 .fetch_one(e)
                 .await
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
                 // sqlite_sequence holds the last assigned seq (missing before the first insert, like
                 // a fresh PostgreSQL sequence whose last_value is 1)
-                sqlx::query_scalar(
-                    "SELECT COALESCE(
-                         MIN(seq) - 1,
-                         (SELECT seq FROM sqlite_sequence WHERE name = 'index_requests'),
-                         1
-                     )
-                     FROM index_requests WHERE received_at > ?",
-                )
-                .bind(now() - Duration::from_secs(60))
-                .fetch_one(e)
-                .await
+                sqlx::query_scalar(sqlite::index_request::LAST_ACK_SEQ)
+                    .bind(now() - Duration::from_secs(60))
+                    .fetch_one(e)
+                    .await
             }
         }
     }

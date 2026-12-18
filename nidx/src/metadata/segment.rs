@@ -14,14 +14,20 @@
 //
 
 use super::IndexId;
-use super::db::{Exec, IntoExec, json_ids, now};
+use super::db::{Exec, IntoExec};
+#[cfg(feature = "sqlite")]
+use super::db::{json_ids, now};
+#[cfg(feature = "sqlite")]
+use super::sqlite;
 use nidx_types::{SegmentMetadata, Seq};
 use serde::{Deserialize, Serialize};
 use sqlx::types::{JsonValue, time::PrimitiveDateTime};
 use std::path::PathBuf;
+#[cfg(feature = "sqlite")]
 use std::time::Duration;
 
 /// Segments pending to be deleted are kept for a while in case some searcher is still using them
+#[cfg(feature = "sqlite")]
 pub(crate) fn sqlite_delete_at() -> PrimitiveDateTime {
     now() + Duration::from_secs(5 * 60)
 }
@@ -43,6 +49,7 @@ impl SegmentId {
         format!("{}/{}", index_id.0, self.0).into()
     }
 
+    #[cfg(feature = "sqlite")]
     pub(crate) fn sql(&self) -> i64 {
         self.0
     }
@@ -94,18 +101,16 @@ impl Segment {
             )
             .fetch_one(e)
             .await,
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query_as(
-                    "INSERT INTO segments (index_id, seq, records, index_metadata, delete_at)
-                     VALUES (?, ?, ?, ?, ?) RETURNING *",
-                )
-                .bind(index_id)
-                .bind(i64::from(&seq))
-                .bind(records)
-                .bind(index_metadata)
-                .bind(sqlite_delete_at())
-                .fetch_one(e)
-                .await
+                sqlx::query_as(sqlite::segment::CREATE)
+                    .bind(index_id)
+                    .bind(i64::from(&seq))
+                    .bind(records)
+                    .bind(index_metadata)
+                    .bind(sqlite_delete_at())
+                    .fetch_one(e)
+                    .await
             }
         }
     }
@@ -121,8 +126,9 @@ impl Segment {
                 .execute(e)
                 .await?;
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query("UPDATE segments SET delete_at = NULL, size_bytes = ? WHERE id = ?")
+                sqlx::query(sqlite::segment::MARK_READY)
                     .bind(size_bytes)
                     .bind(self.id)
                     .execute(e)
@@ -144,8 +150,9 @@ impl Segment {
                 .execute(e)
                 .await?;
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query("UPDATE segments SET delete_at = ? WHERE index_id = ?")
+                sqlx::query(sqlite::segment::MARK_DELETE_BY_INDEX)
                     .bind(sqlite_delete_at())
                     .bind(index_id)
                     .execute(e)
@@ -168,16 +175,12 @@ impl Segment {
                 .fetch_all(e)
                 .await
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query_scalar(
-                    "SELECT segments.id
-                     FROM segments
-                     LEFT JOIN indexes ON segments.index_id = indexes.id
-                     WHERE segments.delete_at < ? OR indexes.deleted_at IS NOT NULL",
-                )
-                .bind(now())
-                .fetch_all(e)
-                .await
+                sqlx::query_scalar(sqlite::segment::MARKED_AS_DELETED)
+                    .bind(now())
+                    .fetch_all(e)
+                    .await
             }
         }
     }
@@ -191,14 +194,13 @@ impl Segment {
             .execute(e)
             .await?
             .rows_affected(),
-            Exec::Sqlite(e) => {
-                sqlx::query("UPDATE segments SET delete_at = ? WHERE id IN (SELECT value FROM json_each(?))")
-                    .bind(sqlite_delete_at())
-                    .bind(json_ids(segment_ids.iter().map(SegmentId::sql)))
-                    .execute(e)
-                    .await?
-                    .rows_affected()
-            }
+            #[cfg(feature = "sqlite")]
+            Exec::Sqlite(e) => sqlx::query(sqlite::segment::MARK_MANY_FOR_DELETION)
+                .bind(sqlite_delete_at())
+                .bind(json_ids(segment_ids.iter().map(SegmentId::sql)))
+                .execute(e)
+                .await?
+                .rows_affected(),
         };
         if affected != segment_ids.len() as u64 {
             Err(sqlx::Error::RowNotFound)
@@ -213,7 +215,8 @@ impl Segment {
                 .execute(e)
                 .await?
                 .rows_affected(),
-            Exec::Sqlite(e) => sqlx::query("DELETE FROM segments WHERE id IN (SELECT value FROM json_each(?))")
+            #[cfg(feature = "sqlite")]
+            Exec::Sqlite(e) => sqlx::query(sqlite::segment::DELETE_MANY)
                 .bind(json_ids(segment_ids.iter().map(SegmentId::sql)))
                 .execute(e)
                 .await?
@@ -237,8 +240,9 @@ impl Segment {
                 .fetch_all(e)
                 .await
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query_as("SELECT * FROM segments WHERE id IN (SELECT value FROM json_each(?))")
+                sqlx::query_as(sqlite::segment::SELECT_MANY)
                     .bind(json_ids(segment_ids.iter().map(SegmentId::sql)))
                     .fetch_all(e)
                     .await
@@ -257,8 +261,9 @@ impl Segment {
                 .fetch_all(e)
                 .await
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query_as("SELECT * FROM segments WHERE index_id = ? AND delete_at IS NULL")
+                sqlx::query_as(sqlite::segment::IN_INDEX)
                     .bind(index_id)
                     .fetch_all(e)
                     .await
@@ -277,13 +282,12 @@ impl Segment {
                 .fetch_all(e)
                 .await
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query_as(
-                    "SELECT * FROM segments WHERE index_id IN (SELECT value FROM json_each(?)) AND delete_at IS NULL",
-                )
-                .bind(json_ids(indexes.iter().map(IndexId::sql)))
-                .fetch_all(e)
-                .await
+                sqlx::query_as(sqlite::segment::IN_INDEXES)
+                    .bind(json_ids(indexes.iter().map(IndexId::sql)))
+                    .fetch_all(e)
+                    .await
             }
         }
     }
@@ -299,8 +303,9 @@ impl Segment {
                 .fetch_all(e)
                 .await
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query_as("SELECT * FROM segments WHERE merge_job_id = ? ORDER BY seq ASC")
+                sqlx::query_as(sqlite::segment::IN_MERGE_JOB)
                     .bind(merge_job_id)
                     .fetch_all(e)
                     .await

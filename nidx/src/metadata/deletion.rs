@@ -16,6 +16,8 @@ use nidx_types::Seq;
 
 use super::IndexId;
 use super::db::{Exec, IntoExec};
+#[cfg(feature = "sqlite")]
+use super::sqlite;
 
 #[derive(sqlx::FromRow)]
 pub struct Deletion {
@@ -46,8 +48,9 @@ impl Deletion {
                 .fetch_one(e)
                 .await
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query_as("INSERT INTO deletions (index_id, seq, keys) VALUES (?, ?, ?) RETURNING *")
+                sqlx::query_as(sqlite::deletion::CREATE)
                     .bind(index_id)
                     .bind(i64::from(&seq))
                     .bind(sqlx::types::Json(keys))
@@ -73,8 +76,9 @@ impl Deletion {
                 .fetch_all(e)
                 .await
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query_as("SELECT * FROM deletions WHERE index_id = ? AND seq <= ? ORDER BY seq ASC")
+                sqlx::query_as(sqlite::deletion::FOR_INDEX_AND_SEQ)
                     .bind(index_id)
                     .bind(i64::from(&seq))
                     .fetch_all(e)

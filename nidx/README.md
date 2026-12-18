@@ -50,8 +50,9 @@ development:
   contains a cached version of the information needed for compile-time checking. See the sqlx
   [docs](https://github.com/launchbadge/sqlx/blob/main/sqlx-cli/README.md#enable-building-in-offline-mode-with-query)
   for more information about offline mode.
-- Metadata queries support both PostgreSQL and SQLite (`src/metadata/db.rs`). PostgreSQL queries use the
-  compile-time checked `query!` macros; SQLite queries are runtime checked, use the schema in `migrations_sqlite/`
-  and are exercised by the tests. Any schema change must be done in both `migrations/` and `migrations_sqlite/`.
-- Tests that need a database use `#[apply(db_test!)]` and receive a `metadata::Pool`; they run once per backend
-  (`<test>::postgres` and `<test>::sqlite`). PostgreSQL tests need `DATABASE_URL`, SQLite tests need nothing.
+- SQLite support is opt-in via the `sqlite` Cargo feature; it is enabled by `nidx_binding` and omitted from the
+  default nidx build. PostgreSQL queries use compile-time checked `query!` macros; SQLite queries are runtime
+  checked and their SQL is kept in `src/metadata/sqlite/`. Any schema change must be made in both `migrations/`
+  and `migrations_sqlite/`.
+- Tests that need a database use `#[apply(db_test!)]` and receive a `metadata::Pool`. PostgreSQL tests need
+  `DATABASE_URL`; SQLite tests need no external database and are included when testing with `--features sqlite`.

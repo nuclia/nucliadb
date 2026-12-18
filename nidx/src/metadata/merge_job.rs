@@ -12,7 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
-use super::db::{Exec, IntoExec, json_ids, now};
+use super::db::{Exec, IntoExec};
+#[cfg(feature = "sqlite")]
+use super::db::{json_ids, now};
+#[cfg(feature = "sqlite")]
+use super::sqlite;
 use super::{IndexId, NidxMetadata, Segment, SegmentId};
 use nidx_types::Seq;
 use sqlx::types::time::PrimitiveDateTime;
@@ -61,25 +65,21 @@ impl MergeJob {
                 .rows_affected();
                 (job, affected)
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(mut e) => {
-                let job: MergeJob = sqlx::query_as(
-                    "INSERT INTO merge_jobs (seq, index_id, priority, enqueued_at) VALUES (?, ?, ?, ?) RETURNING *",
-                )
-                .bind(i64::from(seq))
-                .bind(index_id)
-                .bind(priority)
-                .bind(now())
-                .fetch_one(e.reborrow())
-                .await?;
-                let affected = sqlx::query(
-                    "UPDATE segments SET merge_job_id = ?
-                     WHERE id IN (SELECT value FROM json_each(?)) AND merge_job_id IS NULL",
-                )
-                .bind(job.id)
-                .bind(json_ids(segment_ids.iter().map(SegmentId::sql)))
-                .execute(e.reborrow())
-                .await?
-                .rows_affected();
+                let job: MergeJob = sqlx::query_as(sqlite::merge_job::CREATE)
+                    .bind(i64::from(seq))
+                    .bind(index_id)
+                    .bind(priority)
+                    .bind(now())
+                    .fetch_one(e.reborrow())
+                    .await?;
+                let affected = sqlx::query(sqlite::merge_job::ADD_SEGMENTS)
+                    .bind(job.id)
+                    .bind(json_ids(segment_ids.iter().map(SegmentId::sql)))
+                    .execute(e.reborrow())
+                    .await?
+                    .rows_affected();
                 (job, affected)
             }
         };
@@ -116,22 +116,15 @@ impl MergeJob {
                 .fetch_optional(e)
                 .await
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
                 // SQLite serializes writes, so a single UPDATE statement takes the job atomically
                 let now = now();
-                sqlx::query_as(
-                    "UPDATE merge_jobs
-                     SET started_at = ?, running_at = ?
-                     WHERE id = (
-                         SELECT id FROM merge_jobs
-                         WHERE started_at IS NULL ORDER BY priority DESC, id LIMIT 1
-                     )
-                     RETURNING *",
-                )
-                .bind(now)
-                .bind(now)
-                .fetch_optional(e)
-                .await
+                sqlx::query_as(sqlite::merge_job::TAKE)
+                    .bind(now)
+                    .bind(now)
+                    .fetch_optional(e)
+                    .await
             }
         }
     }
@@ -143,8 +136,9 @@ impl MergeJob {
                     .execute(e)
                     .await?;
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query("UPDATE merge_jobs SET running_at = ? WHERE id = ?")
+                sqlx::query(sqlite::merge_job::KEEP_ALIVE)
                     .bind(now())
                     .bind(self.id)
                     .execute(e)
@@ -161,11 +155,9 @@ impl MergeJob {
                     .execute(e)
                     .await?;
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query("DELETE FROM merge_jobs WHERE id = ?")
-                    .bind(self.id)
-                    .execute(e)
-                    .await?;
+                sqlx::query(sqlite::merge_job::FINISH).bind(self.id).execute(e).await?;
             }
         };
         Ok(())
@@ -178,8 +170,9 @@ impl MergeJob {
                     .execute(e)
                     .await?;
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
-                sqlx::query("DELETE FROM merge_jobs WHERE index_id = ?")
+                sqlx::query(sqlite::merge_job::DELETE_MANY_BY_INDEX)
                     .bind(index_id)
                     .execute(e)
                     .await?;

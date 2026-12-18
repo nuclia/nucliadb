@@ -29,6 +29,7 @@ pub mod metadata {
                     .fetch_one(e)
                     .await?
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
                 sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM shards")
                     .fetch_one(e)
@@ -45,6 +46,7 @@ pub mod metadata {
                     .fetch_one(e)
                     .await?
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
                 sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM indexes")
                     .fetch_one(e)
@@ -61,6 +63,7 @@ pub mod metadata {
                     .fetch_one(e)
                     .await?
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
                 sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM segments")
                     .fetch_one(e)
@@ -77,6 +80,7 @@ pub mod metadata {
                     .fetch_one(e)
                     .await?
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
                 sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM merge_jobs")
                     .fetch_one(e)
@@ -93,6 +97,7 @@ pub mod metadata {
                     .fetch_one(e)
                     .await?
             }
+            #[cfg(feature = "sqlite")]
             Exec::Sqlite(e) => {
                 sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM deletions")
                     .fetch_one(e)

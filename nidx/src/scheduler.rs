@@ -22,7 +22,7 @@ mod vector_merge;
 
 use crate::{
     NidxMetadata, Settings,
-    metadata::{Exec, IndexRequest, IntoExec, MergeJob, now},
+    metadata::{IndexRequest, retry_stuck_merge_jobs},
 };
 use async_nats::jetstream::consumer::PullConsumer;
 use audit_task::{NatsSendReport, audit_kb_storage};
@@ -215,49 +215,7 @@ pub async fn run_tasks(
 
 /// Re-enqueues jobs that have been stuck for a while without ack'ing
 pub async fn retry_jobs(meta: &NidxMetadata) -> anyhow::Result<()> {
-    let (retry_jobs, failed_jobs) = match meta.pool.into_exec() {
-        Exec::Pg(mut e) => {
-            // Requeue failed jobs (with retries left)
-            let retry_jobs = sqlx::query_as!(
-                MergeJob,
-                "UPDATE merge_jobs
-         SET started_at = NULL, running_at = NULL, retries = retries + 1
-         WHERE running_at < NOW() - INTERVAL '1 minute' AND retries < 4 RETURNING *"
-            )
-            .fetch_all(e.reborrow())
-            .await?;
-
-            // Delete failed jobs (no retries left)
-            let failed_jobs = sqlx::query_as!(
-                MergeJob,
-                "DELETE FROM merge_jobs
-         WHERE running_at < NOW() - INTERVAL '1 minute' AND retries >= 4 RETURNING *"
-            )
-            .fetch_all(e)
-            .await?;
-            (retry_jobs, failed_jobs)
-        }
-        Exec::Sqlite(mut e) => {
-            let stuck_since = now() - Duration::from_secs(60);
-            let retry_jobs = sqlx::query_as(
-                "UPDATE merge_jobs
-                 SET started_at = NULL, running_at = NULL, retries = retries + 1
-                 WHERE running_at < ? AND retries < 4 RETURNING *",
-            )
-            .bind(stuck_since)
-            .fetch_all(e.reborrow())
-            .await?;
-
-            let failed_jobs = sqlx::query_as(
-                "DELETE FROM merge_jobs
-                 WHERE running_at < ? AND retries >= 4 RETURNING *",
-            )
-            .bind(stuck_since)
-            .fetch_all(e)
-            .await?;
-            (retry_jobs, failed_jobs)
-        }
-    };
+    let (retry_jobs, failed_jobs) = retry_stuck_merge_jobs(&meta.pool).await?;
     for j in retry_jobs {
         debug!(j.id, j.retries, "Retrying job");
     }

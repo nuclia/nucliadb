@@ -14,13 +14,12 @@
 //
 
 use crate::NidxMetadata;
-use crate::metadata::{Exec, IntoExec};
+use crate::metadata::kb_storage_since;
 use nidx_protos::kb_usage::{self, KbSource, Service};
 use nidx_protos::prost::*;
 
 use sqlx::types::time::PrimitiveDateTime;
 use std::{cmp::max, time::SystemTime};
-use uuid::Uuid;
 
 pub trait SendReport {
     async fn send(&self, report: kb_usage::KbUsage) -> anyhow::Result<()>;
@@ -44,54 +43,22 @@ pub async fn audit_kb_storage(
     last_updated: PrimitiveDateTime,
 ) -> anyhow::Result<Option<PrimitiveDateTime>> {
     // (kbid, fields, paragraphs, bytes, last_update)
-    let updated_storage: Vec<(Uuid, i64, i64, i64, PrimitiveDateTime)> = match meta.pool.into_exec() {
-        Exec::Pg(e) => sqlx::query!(
-            r#"
-        SELECT
-            shards.kbid,
-            SUM(records) FILTER (WHERE kind = 'text')::bigint AS "fields!",
-            SUM(records) FILTER (WHERE kind = 'paragraph')::bigint AS "paragraphs!",
-            SUM(size_bytes)::bigint AS "bytes!",
-            MAX(updated_at) AS "last_update!"
-        FROM segments
-        JOIN indexes ON segments.index_id = indexes.id
-        JOIN shards ON indexes.shard_id = shards.id
-        WHERE shards.id IN (SELECT shard_id FROM indexes WHERE updated_at > $1)
-        GROUP BY shards.kbid;"#,
-            last_updated
-        )
-        .fetch_all(e)
-        .await?
-        .into_iter()
-        .map(|r| (r.kbid, r.fields, r.paragraphs, r.bytes, r.last_update))
-        .collect(),
-        Exec::Sqlite(e) => {
-            sqlx::query_as(
-                "SELECT
-                     shards.kbid,
-                     CAST(COALESCE(SUM(records) FILTER (WHERE kind = 'text'), 0) AS INTEGER),
-                     CAST(COALESCE(SUM(records) FILTER (WHERE kind = 'paragraph'), 0) AS INTEGER),
-                     CAST(COALESCE(SUM(size_bytes), 0) AS INTEGER),
-                     MAX(updated_at)
-                 FROM segments
-                 JOIN indexes ON segments.index_id = indexes.id
-                 JOIN shards ON indexes.shard_id = shards.id
-                 WHERE shards.id IN (SELECT shard_id FROM indexes WHERE updated_at > ?)
-                 GROUP BY shards.kbid",
-            )
-            .bind(last_updated)
-            .fetch_all(e)
-            .await?
-        }
-    };
+    let updated_storage = kb_storage_since(&meta.pool, last_updated).await?;
 
     if updated_storage.is_empty() {
         return Ok(None);
     }
 
-    let mut latest_update = updated_storage[0].4;
+    let mut latest_update = updated_storage[0].last_update;
 
-    for (kbid, fields, paragraphs, bytes, last_update) in updated_storage {
+    for row in updated_storage {
+        let crate::metadata::KbStorage {
+            kbid,
+            fields,
+            paragraphs,
+            bytes,
+            last_update,
+        } = row;
         let report = kb_usage::KbUsage {
             service: Service::NucliaDb.into(),
             timestamp: Some(SystemTime::now().into()),
