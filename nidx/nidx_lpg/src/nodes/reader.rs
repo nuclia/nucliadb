@@ -15,9 +15,9 @@
 
 use nidx_protos::lpg;
 use tantivy::collector::TopDocs;
-use tantivy::query::AllQuery;
-use tantivy::schema::{Facet, OwnedValue, Value};
-use tantivy::{Index, IndexReader, TantivyDocument};
+use tantivy::query::{AllQuery, Query, TermQuery};
+use tantivy::schema::{Facet, IndexRecordOption, OwnedValue, Value};
+use tantivy::{Index, IndexReader, TantivyDocument, Term};
 
 use super::schema::NodeSchema;
 
@@ -30,16 +30,20 @@ pub struct NodeReaderService {
 }
 
 pub struct Filter {
-    // TODO(lpg): node scan filters
+    // REVIEW(lpg): this could be a parsed version to avoid propagating protos here
+    inner: lpg::NodeFilter,
 }
 
 impl NodeReaderService {
-    pub fn scan(&self, _filter: Filter, limit: Option<usize>) -> anyhow::Result<Vec<nidx_protos::lpg::Node>> {
+    pub fn scan(&self, filter: Option<Filter>, limit: Option<usize>) -> anyhow::Result<Vec<nidx_protos::lpg::Node>> {
+        let query = match filter {
+            Some(filter) => build_tantivy_query(filter, &self.schema),
+            None => Box::new(AllQuery),
+        };
         let limit = std::cmp::min(limit.unwrap_or(NODE_SCAN_LIMIT), NODE_SCAN_LIMIT);
 
-        let query = AllQuery;
-
         let searcher = self.reader.searcher();
+        // TODO(lpg): paginate results and ignore scores (we don't really care)
         let results = searcher.search(&query, &TopDocs::with_limit(limit).order_by_score())?;
 
         let mut nodes = Vec::with_capacity(results.len());
@@ -101,6 +105,25 @@ impl NodeReaderService {
         match self.reader.searcher().space_usage() {
             Ok(usage) => usage.total().get_bytes() as usize,
             Err(_) => 0,
+        }
+    }
+}
+
+impl From<lpg::NodeFilter> for Filter {
+    fn from(value: lpg::NodeFilter) -> Self {
+        Self { inner: value }
+    }
+}
+
+fn build_tantivy_query(filter: Filter, schema: &NodeSchema) -> Box<dyn Query> {
+    let Some(expr) = filter.inner.expr else {
+        return Box::new(AllQuery);
+    };
+
+    match expr {
+        lpg::node_filter::Expr::Id(val) => {
+            let term = Term::from_field_u64(schema.id, val.id);
+            Box::new(TermQuery::new(term, IndexRecordOption::Basic))
         }
     }
 }

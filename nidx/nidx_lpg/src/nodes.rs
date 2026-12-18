@@ -100,8 +100,9 @@ impl NodeSearcher {
 
     #[instrument(name = "lpg_nodes::scan", skip_all)]
     pub fn scan(&self, request: lpg::ScanNodesRequest) -> anyhow::Result<ScanNodesResponse> {
+        let filter = request.filter.map(reader::Filter::from);
         let limit = request.limit.map(|limit| limit as usize);
-        let nodes = self.reader.scan(reader::Filter {}, limit)?;
+        let nodes = self.reader.scan(filter, limit)?;
         Ok(ScanNodesResponse { nodes })
     }
 

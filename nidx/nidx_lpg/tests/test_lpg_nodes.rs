@@ -50,6 +50,22 @@ fn test_lpg_nodes() {
         .nodes;
     let node_ids: HashSet<u64> = nodes.iter().map(|node| node.id).collect();
     assert_eq!(node_ids, HashSet::from([1]));
+
+    // Filter by id
+
+    let nodes = reader
+        .scan(lpg::ScanNodesRequest {
+            filter: Some(lpg::NodeFilter {
+                expr: Some(lpg::node_filter::Expr::Id(lpg::node_filter::NodeId { id: 2 })),
+            }),
+            limit: None,
+        })
+        .unwrap()
+        .nodes;
+    let node_ids: HashSet<u64> = nodes.iter().map(|node| node.id).collect();
+    assert_eq!(node_ids, HashSet::from([2]));
+
+    println!("Nodes: {nodes:#?}");
 }
 
 fn nodes() -> Vec<lpg::Node> {

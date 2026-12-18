@@ -13,7 +13,7 @@
 // limitations under the License.
 //
 
-use tantivy::schema::{FAST, FacetOptions, Field, STORED, STRING, Schema};
+use tantivy::schema::{FAST, FacetOptions, Field, INDEXED, STORED, STRING, Schema};
 
 /// A labeled property graph (LPG) node
 #[derive(Debug, Clone)]
@@ -39,7 +39,7 @@ impl NodeSchema {
     pub fn new() -> Self {
         let mut sb = Schema::builder();
 
-        let id = sb.add_u64_field("id", FAST | STORED);
+        let id = sb.add_u64_field("id", FAST | INDEXED | STORED);
         let labels = sb.add_text_field("labels", STRING | STORED);
         let properties = sb.add_json_field("properties", FAST | STORED);
         let taxonomies = sb.add_facet_field("taxonomies", FacetOptions::default().set_stored());

@@ -117,7 +117,16 @@ message ExpandResponse {
 
 
 message NodeFilter {
-    optional uint64 id = 1;
+    message NodeId {
+        uint64 id = 1;
+    }
+    // TODO(lpg): add more filters
+
+    oneof expr {
+        // TODO(lpg): implement AND/OR/NOT filters
+        NodeId id = 1;
+    }
+
 }
 
 message EdgeFilter {
