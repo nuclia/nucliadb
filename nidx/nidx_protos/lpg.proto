@@ -43,7 +43,7 @@ message Subgraph {
 
 message Node {
     // Unique internal id
-    uint32 id = 1;
+    uint64 id = 1;
     repeated string labels = 2;
     repeated Property properties = 5;
     repeated string taxonomies = 4;
@@ -51,11 +51,11 @@ message Node {
 
 message Edge {
     // Unique internal id
-    uint32 id = 1;
+    uint64 id = 1;
     // source node id
-    uint32 source = 2;
+    uint64 source = 2;
     // destination node id
-    uint32 destination = 3;
+    uint64 destination = 3;
 
     string label = 4;
     repeated Property properties = 5;
@@ -73,6 +73,8 @@ message Property {
         string str = 5;
         string text = 6;
         Embedding embedding = 7;
+        // TODO: date...
+        // TODO: list[..]
     }
 
     message Embedding {
