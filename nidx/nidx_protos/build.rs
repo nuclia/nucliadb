@@ -17,6 +17,7 @@ use std::io::Result;
 
 fn main() -> Result<()> {
     println!("cargo:rerun-if-changed=nidx.proto");
+    println!("cargo:rerun-if-changed=lpg.proto");
     println!("cargo:rerun-if-changed=nodereader.proto");
     println!("cargo:rerun-if-changed=noderesources.proto");
     println!("cargo:rerun-if-changed=nodewriter.proto");

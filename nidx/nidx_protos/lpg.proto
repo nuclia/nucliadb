@@ -1,0 +1,81 @@
+// nidx labeled property graph (LPG) protos
+//
+
+syntax = "proto3";
+
+package lpg;
+
+//
+// Graph shards API
+//
+
+message NewGraphShardRequest {
+    bytes tenant_id = 1;        // tenant UUID (equivalent to kbid)
+
+    // TODO: vectorset (nodes and/or edges or by property?)
+}
+
+message NewGraphShardResponse {
+    bytes shard_id = 1;
+}
+
+//
+// Graph indexing API
+//
+
+message IndexSubgraphRequest {
+    bytes shard_id = 1;
+
+    string storage_key = 3;
+}
+
+message IndexSubgraphResponse {}
+
+message IndexSubgraphPayload {
+    Subgraph delete = 1;
+    Subgraph create = 2;
+}
+
+message Subgraph {
+    repeated Node nodes = 1;
+    repeated Edge edges = 2;
+}
+
+message Node {
+    // Unique internal id
+    uint32 id = 1;
+    repeated string labels = 2;
+    repeated Property properties = 5;
+    repeated string taxonomies = 4;
+}
+
+message Edge {
+    // Unique internal id
+    uint32 id = 1;
+    // source node id
+    uint32 source = 2;
+    // destination node id
+    uint32 destination = 3;
+
+    string label = 4;
+    repeated Property properties = 5;
+}
+
+// A property is defined as a key-value pair. A custom proto for it allows us to
+// better define our type system
+message Property {
+    string name = 1;
+
+    oneof value {
+        bool boolean = 2;
+        int64 int = 3;
+        double float = 4;
+        string str = 5;
+        string text = 6;
+        Embedding embedding = 7;
+    }
+
+    message Embedding {
+        repeated float embedding = 1;
+    }
+}
