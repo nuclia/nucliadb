@@ -1,0 +1,50 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO shards (kbid) VALUES ($1)\n               RETURNING id, kbid, kind AS \"kind: ShardKind\", deleted_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "kbid",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "kind: ShardKind",
+        "type_info": {
+          "Custom": {
+            "name": "shard_kind",
+            "kind": {
+              "Enum": [
+                "ndb",
+                "lpg"
+              ]
+            }
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "deleted_at",
+        "type_info": "Timestamp"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "f42a2655c490ef38f12e63f3702a2ab6e356eab439ace8bb4ce4a9ae2966b824"
+}

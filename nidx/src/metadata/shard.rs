@@ -21,9 +21,17 @@ use uuid::Uuid;
 
 use super::index::*;
 
+#[derive(sqlx::Type, Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[sqlx(type_name = "shard_kind", rename_all = "snake_case")]
+pub enum ShardKind {
+    Ndb,
+    Lpg,
+}
+
 pub struct Shard {
     pub id: Uuid,
     pub kbid: Uuid,
+    pub kind: ShardKind,
     pub deleted_at: Option<PrimitiveDateTime>,
 }
 
@@ -34,15 +42,25 @@ pub struct IndexStats {
 
 impl Shard {
     pub async fn create(meta: impl Executor<'_, Database = Postgres>, kbid: Uuid) -> sqlx::Result<Shard> {
-        sqlx::query_as!(Shard, "INSERT INTO shards (kbid) VALUES ($1) RETURNING *", kbid)
-            .fetch_one(meta)
-            .await
+        sqlx::query_as!(
+            Shard,
+            r#"INSERT INTO shards (kbid) VALUES ($1)
+               RETURNING id, kbid, kind AS "kind: ShardKind", deleted_at"#,
+            kbid
+        )
+        .fetch_one(meta)
+        .await
     }
 
     pub async fn get(meta: impl Executor<'_, Database = Postgres>, id: Uuid) -> sqlx::Result<Shard> {
-        sqlx::query_as!(Shard, "SELECT * FROM shards WHERE id = $1 AND deleted_at IS NULL", id)
-            .fetch_one(meta)
-            .await
+        sqlx::query_as!(
+            Shard,
+            r#"SELECT id, kbid, kind AS "kind: ShardKind", deleted_at
+               FROM shards WHERE id = $1 AND deleted_at IS NULL"#,
+            id
+        )
+        .fetch_one(meta)
+        .await
     }
 
     pub async fn exist_many(meta: impl Executor<'_, Database = Postgres>, ids: &[Uuid]) -> sqlx::Result<Vec<Uuid>> {
@@ -84,7 +102,7 @@ impl Shard {
                WHERE shard_id = $1
                AND indexes.deleted_at IS NULL
                AND segments.delete_at IS NULL
-               GROUP BY kind"#,
+               GROUP BY indexes.kind"#,
             self.id
         )
         .fetch(meta);

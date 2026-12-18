@@ -106,7 +106,7 @@ pub async fn configure_prewarm(meta: &NidxMetadata, shard_configs: HashMap<Uuid,
     let kind = IndexKind::Vector;
     let indexes: Vec<Index> = sqlx::query_as!(
         Index,
-        r#"SELECT indexes.id, shard_id, kind as "kind: IndexKind", name, configuration, updated_at, indexes.deleted_at
+        r#"SELECT indexes.id, shard_id, indexes.kind as "kind: IndexKind", name, configuration, updated_at, indexes.deleted_at
                FROM indexes
                JOIN shards ON indexes.shard_id = shards.id
                WHERE shard_id = ANY($1) AND indexes.kind = $2
