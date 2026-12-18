@@ -13,18 +13,16 @@
 // limitations under the License.
 //
 
-use crate::metadata::{Index, IndexId, IndexKind, SegmentId, Shard};
+pub use crate::metadata::Operations;
+use crate::metadata::{Index, IndexId, IndexKind, SegmentId, Shard, sync_delay};
 use crate::metrics;
 use crate::metrics::searcher::{ACTIVE_SHARDS, DESIRED_SHARDS, EVICTED_SHARDS};
 use crate::settings::SearcherSettings;
 use crate::{NidxMetadata, segment_store::download_segment};
 use anyhow::anyhow;
-use nidx_types::Seq;
 use nidx_vector::config::VectorConfig;
 use object_store::DynObjectStore;
-use sqlx::postgres::types::PgInterval;
 use sqlx::types::time::PrimitiveDateTime;
-use sqlx::{Executor, Postgres};
 use std::time::Instant;
 use std::{
     collections::{HashMap, HashSet},
@@ -46,11 +44,6 @@ const SHARD_EVICTION_TIME: Duration = Duration::from_secs(120);
 pub enum SyncStatus {
     Syncing,
     Synced,
-}
-
-pub fn interval_to_duration(interval: PgInterval) -> Duration {
-    let micros = interval.days as u64 * 24 * 3600 * 1_000_000 + interval.microseconds as u64;
-    Duration::from_micros(micros)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -90,17 +83,10 @@ pub async fn run_sync(
             };
             metrics::searcher::SHARD_SELECTOR_TIME.observe(t.elapsed().as_secs_f64());
 
-            let delay = sqlx::query_scalar!(
-                "SELECT NOW() - MIN(updated_at) FROM indexes WHERE ((shard_id = ANY($1) AND updated_at > $2) OR id = ANY($3)) AND deleted_at IS NULL",
-                &selected_shards,
-                last_updated_at,
-                &failed_indexes.keys().map(IndexId::sql).collect::<Vec<_>>()
-            )
-            .fetch_one(&meta.pool)
-            .await?;
-
-            // NULL = no indexes to update = 0 delay
-            let delay = delay.map(interval_to_duration).unwrap_or(Duration::ZERO);
+            let failed_index_ids = failed_indexes.keys().copied().collect::<Vec<_>>();
+            let delay = sync_delay(&meta.pool, &selected_shards, last_updated_at, &failed_index_ids)
+                .await?
+                .unwrap_or(Duration::ZERO);
             metrics::searcher::SYNC_DELAY.set(delay.as_secs_f64());
 
             if let Some(ref sync_status) = sync_status {
@@ -115,7 +101,10 @@ pub async fn run_sync(
                 }
 
                 if let Err(e) = delete_index(shard_id, index_id, Arc::clone(&index_metadata), &notifier).await {
-                    warn!(?index_id, "Could not delete index, some files will be left behind: {e:?}");
+                    warn!(
+                        ?index_id,
+                        "Could not delete index, some files will be left behind: {e:?}"
+                    );
                 }
             }
 
@@ -126,8 +115,10 @@ pub async fn run_sync(
 
             retry_interval = (retry_interval + 1) % 10;
             let retry_indexes = if retry_interval == 0 {
-                let failed_ids: Vec<_> =
-                    failed_indexes.keys().filter(|failed| indexes.iter().all(|i| &&i.id != failed)).collect();
+                let failed_ids: Vec<_> = failed_indexes
+                    .keys()
+                    .filter(|failed| indexes.iter().all(|i| &&i.id != failed))
+                    .collect();
                 Index::get_many(&meta.pool, failed_ids.as_slice()).await?
             } else {
                 vec![]
@@ -149,7 +140,10 @@ pub async fn run_sync(
                         return (index_id, Err(anyhow!("Cancelled")));
                     };
                     info!(?index_id, "Syncing index");
-                    (index_id, sync_index(&meta2, storage2, index_metadata2, index, &notifier2).await)
+                    (
+                        index_id,
+                        sync_index(&meta2, storage2, index_metadata2, index, &notifier2).await,
+                    )
                 });
             }
 
@@ -165,7 +159,10 @@ pub async fn run_sync(
                     }
                     let retries = failed_indexes.entry(index_id).or_default();
                     if *retries > 2 {
-                        error!(?index_id, "Index failed to update multiple times, will keep retrying forever: {e:?}")
+                        error!(
+                            ?index_id,
+                            "Index failed to update multiple times, will keep retrying forever: {e:?}"
+                        )
                     } else {
                         warn!(?index_id, "Index failed to update, will retry: {e:?}")
                     }
@@ -187,10 +184,9 @@ pub async fn run_sync(
             }
 
             // We do not marked as synced until initial sync has fully finished without error
-            if !initial_sync
-                && let Some(ref sync_status) = sync_status {
-                    let _ = sync_status.send(SyncStatus::Synced);
-                }
+            if !initial_sync && let Some(ref sync_status) = sync_status {
+                let _ = sync_status.send(SyncStatus::Synced);
+            }
 
             // If we didn't sync anything, wait for a bit
             if no_updates {
@@ -307,47 +303,6 @@ async fn delete_index(
 pub struct SegmentDiff {
     pub added_segments: HashSet<SegmentId>,
     pub removed_segments: HashSet<SegmentId>,
-}
-
-#[derive(Clone)]
-pub struct SeqMetadata {
-    pub seq: Seq,
-    pub segment_ids: Vec<SegmentId>,
-    pub deleted_keys: Vec<String>,
-}
-
-#[derive(Clone)]
-pub struct Operations(pub Vec<SeqMetadata>);
-
-impl Operations {
-    async fn load_for_index(meta: impl Executor<'_, Database = Postgres>, index_id: &IndexId) -> anyhow::Result<Self> {
-        let loaded = sqlx::query_as!(
-            SeqMetadata,
-            r#"WITH ready_segments AS (
-                SELECT index_id, seq, array_agg(id) AS segment_ids
-                    FROM segments
-                    WHERE delete_at IS NULL
-                    GROUP BY index_id, seq
-                )
-                SELECT
-                COALESCE(ready_segments.seq, deletions.seq) AS "seq!",
-                COALESCE(segment_ids, '{}') AS "segment_ids!: Vec<SegmentId>",
-                COALESCE(deletions.keys, '{}') AS "deleted_keys!"
-                FROM ready_segments
-                NATURAL FULL OUTER JOIN deletions
-                WHERE index_id = $1
-                ORDER BY seq;"#,
-            index_id as &IndexId
-        )
-        .fetch_all(meta)
-        .await?;
-
-        Ok(Operations(loaded))
-    }
-
-    pub fn segments(&self) -> impl Iterator<Item = SegmentId> + '_ {
-        self.0.iter().flat_map(|o| o.segment_ids.iter().cloned())
-    }
 }
 
 pub struct IndexMetadata {
@@ -620,6 +575,9 @@ impl GuardedIndexMetadata {
 
 #[cfg(test)]
 mod tests {
+    use crate::{db_test, metadata::Pool};
+    use macro_rules_attribute::apply;
+
     use std::{io::BufWriter, path::Path, sync::Arc};
 
     use nidx_vector::config::{VectorConfig, VectorType};
@@ -629,15 +587,15 @@ mod tests {
 
     use crate::{
         NidxMetadata,
-        metadata::{Deletion, Index, Segment, SegmentId, Shard},
+        metadata::{Deletion, Index, Operations, Segment, SegmentId, Shard},
         scheduler::purge_deletions,
-        searcher::sync::{Operations, SyncMetadata, sync_index},
+        searcher::sync::{SyncMetadata, sync_index},
     };
 
     const VECTOR_CONFIG: VectorConfig = VectorConfig::for_paragraphs(VectorType::DenseF32 { dimension: 3 });
 
-    #[sqlx::test]
-    async fn test_load_index_metadata(pool: sqlx::PgPool) -> anyhow::Result<()> {
+    #[apply(db_test!)]
+    async fn test_load_index_metadata(pool: Pool) -> anyhow::Result<()> {
         let index = Index::create(
             &pool,
             Shard::create(&pool, uuid::Uuid::new_v4()).await?.id,
@@ -698,8 +656,8 @@ mod tests {
         Ok(segment_ids.into_iter().map(SegmentId::from).collect())
     }
 
-    #[sqlx::test]
-    async fn test_sync_flow(pool: sqlx::PgPool) -> anyhow::Result<()> {
+    #[apply(db_test!)]
+    async fn test_sync_flow(pool: Pool) -> anyhow::Result<()> {
         let mut dummy_data = Vec::new();
         tar::Builder::new(BufWriter::new(&mut dummy_data)).finish()?;
 

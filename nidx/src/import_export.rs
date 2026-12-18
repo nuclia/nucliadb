@@ -35,6 +35,12 @@ use crate::{
     metadata::{Index, IndexId, Segment},
 };
 
+fn pg_pool(meta: &NidxMetadata) -> anyhow::Result<&sqlx::PgPool> {
+    meta.pool
+        .as_pg()
+        .ok_or_else(|| anyhow!("Shard import/export is only supported with PostgreSQL metadata"))
+}
+
 /// Some metadata summary that is useful during import
 #[derive(Debug, Serialize, Deserialize)]
 struct ExportMetadata {
@@ -50,6 +56,7 @@ pub async fn export_shard(
     index_id: Option<IndexId>,
     writer: impl Write + Send + 'static,
 ) -> anyhow::Result<()> {
+    pg_pool(&meta)?;
     let indexes = if let Some(index_id) = index_id {
         let index = Index::get(&meta.pool, index_id).await?;
         if index.shard_id != shard_id {
@@ -139,7 +146,9 @@ async fn archive_query<W>(
 where
     W: Write + Send + 'static,
 {
-    let mut query = meta.pool.copy_out_raw(&format!("COPY ({query}) TO STDOUT")).await?;
+    let mut query = pg_pool(meta)?
+        .copy_out_raw(&format!("COPY ({query}) TO STDOUT"))
+        .await?;
 
     // Read all the data to a buffer since we need to know the length beforehand
     let mut data = Vec::new();
@@ -162,6 +171,7 @@ pub async fn import_shard(
     storage: Arc<DynObjectStore>,
     reader: impl Read + Send + 'static,
 ) -> anyhow::Result<()> {
+    pg_pool(&meta)?;
     let mut metadata = None;
     let mut segment_count = 0;
     tokio::task::spawn_blocking(move || {
@@ -216,7 +226,9 @@ pub async fn import_shard(
 }
 
 async fn import_sql(meta: &NidxMetadata, table: &str, mut reader: impl Read) -> anyhow::Result<()> {
-    let mut copy = meta.pool.copy_in_raw(&format!("COPY {table:?} FROM STDIN")).await?;
+    let mut copy = pg_pool(meta)?
+        .copy_in_raw(&format!("COPY {table:?} FROM STDIN"))
+        .await?;
     let mut buf = [0; 4096];
     while let Ok(read) = reader.read(&mut buf) {
         if read == 0 {
@@ -313,12 +325,12 @@ mod tests {
         // Some quick sanity checks to see that we indexed something
         assert_eq!(
             sqlx::query_scalar!("SELECT COUNT(*) AS \"cnt!\" FROM segments WHERE delete_at IS NULL")
-                .fetch_one(&meta_source.pool)
+                .fetch_one(meta_source.pool.as_pg().unwrap())
                 .await?,
             3
         );
         let deletions_count = sqlx::query_scalar!("SELECT COUNT(*) AS \"cnt!\" FROM deletions")
-            .fetch_one(&meta_source.pool)
+            .fetch_one(meta_source.pool.as_pg().unwrap())
             .await?;
         assert!(deletions_count >= 1, "Expected at least one deletion");
 
@@ -339,7 +351,7 @@ mod tests {
         assert_eq!(shard_dest.kbid, shard.kbid);
         assert_eq!(Index::for_shard(&meta_dest.pool, shard.id).await?.len(), 3);
         let after_deletions_count = sqlx::query_scalar!("SELECT COUNT(*) AS \"cnt!\" FROM deletions")
-            .fetch_one(&meta_dest.pool)
+            .fetch_one(meta_dest.pool.as_pg().unwrap())
             .await?;
         assert_eq!(after_deletions_count, deletions_count);
 

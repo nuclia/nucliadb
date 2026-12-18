@@ -16,14 +16,16 @@
 use std::collections::HashMap;
 
 use crate::common::services::NidxFixture;
+use macro_rules_attribute::apply;
+use nidx::db_test;
+use nidx::metadata::Pool;
 use nidx_protos::paragraph_result;
 use nidx_protos::{NewShardRequest, SearchAfter, SearchRequest, VectorIndexConfig};
 use nidx_tests::little_prince;
-use sqlx::PgPool;
 use tonic::Request;
 
-#[sqlx::test]
-async fn test_search_after_multiple_shards(pool: PgPool) -> anyhow::Result<()> {
+#[apply(db_test!)]
+async fn test_search_after_multiple_shards(pool: Pool) -> anyhow::Result<()> {
     let mut fixture = NidxFixture::new(pool).await?;
 
     let mut shard_ids = Vec::new();

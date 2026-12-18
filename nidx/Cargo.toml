@@ -32,7 +32,8 @@ nidx_vector = { version = "0.1.0", path = "nidx_vector" }
 object_store = { version = "0.14", features = ["gcp", "aws", "azure"] }
 serde = "1.0.230"
 serde_json = "1.0.132"
-sqlx = { version = "0.8.2", features = ["postgres", "uuid", "runtime-tokio", "time", "tls-rustls-aws-lc-rs"] }
+sqlx = { version = "0.8.2", features = ["postgres", "json", "uuid", "runtime-tokio", "time", "tls-rustls-aws-lc-rs"] }
+either = "1.15.0"
 tar = "0.4.45"
 tempfile = "3.13.0"
 tokio = { version = "1.40.0", features = ["macros", "rt-multi-thread", "signal"] }
@@ -86,11 +87,13 @@ telemetry = [
     "dep:tracing-core",
     "dep:tracing-serde"
 ]
+sqlite = ["sqlx/sqlite"]
 
 [dev-dependencies]
 nidx_tests = { path = "nidx_tests" }
 rand = "0.10.1"
 rstest = "0.26.1"
+macro_rules_attribute = "0.2"
 
 [profile.samply]
 inherits = "release"

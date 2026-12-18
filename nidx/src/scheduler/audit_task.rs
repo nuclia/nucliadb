@@ -14,6 +14,7 @@
 //
 
 use crate::NidxMetadata;
+use crate::metadata::kb_storage_since;
 use nidx_protos::kb_usage::{self, KbSource, Service};
 use nidx_protos::prost::*;
 
@@ -41,23 +42,8 @@ pub async fn audit_kb_storage(
     nats: impl SendReport,
     last_updated: PrimitiveDateTime,
 ) -> anyhow::Result<Option<PrimitiveDateTime>> {
-    let updated_storage = sqlx::query!(
-        r#"
-        SELECT
-            shards.kbid,
-            SUM(records) FILTER (WHERE kind = 'text')::bigint AS "fields!",
-            SUM(records) FILTER (WHERE kind = 'paragraph')::bigint AS "paragraphs!",
-            SUM(size_bytes)::bigint AS "bytes!",
-            MAX(updated_at) AS "last_update!"
-        FROM segments
-        JOIN indexes ON segments.index_id = indexes.id
-        JOIN shards ON indexes.shard_id = shards.id
-        WHERE shards.id IN (SELECT shard_id FROM indexes WHERE updated_at > $1)
-        GROUP BY shards.kbid;"#,
-        last_updated
-    )
-    .fetch_all(&meta.pool)
-    .await?;
+    // (kbid, fields, paragraphs, bytes, last_update)
+    let updated_storage = kb_storage_since(&meta.pool, last_updated).await?;
 
     if updated_storage.is_empty() {
         return Ok(None);
@@ -65,24 +51,31 @@ pub async fn audit_kb_storage(
 
     let mut latest_update = updated_storage[0].last_update;
 
-    for updated_kb in updated_storage {
+    for row in updated_storage {
+        let crate::metadata::KbStorage {
+            kbid,
+            fields,
+            paragraphs,
+            bytes,
+            last_update,
+        } = row;
         let report = kb_usage::KbUsage {
             service: Service::NucliaDb.into(),
             timestamp: Some(SystemTime::now().into()),
             account_id: None,
-            kb_id: Some(updated_kb.kbid.into()),
+            kb_id: Some(kbid.into()),
             kb_source: KbSource::Hosted.into(),
             activity_log_match: None,
             storage: Some(kb_usage::Storage {
-                paragraphs: Some(updated_kb.paragraphs as u64),
-                fields: Some(updated_kb.fields as u64),
+                paragraphs: Some(paragraphs as u64),
+                fields: Some(fields as u64),
                 resources: None,
-                bytes: Some(updated_kb.bytes as u64),
+                bytes: Some(bytes as u64),
             }),
             ..Default::default()
         };
         nats.send(report).await?;
-        latest_update = max(latest_update, updated_kb.last_update);
+        latest_update = max(latest_update, last_update);
     }
 
     Ok(Some(latest_update))
@@ -90,6 +83,9 @@ pub async fn audit_kb_storage(
 
 #[cfg(test)]
 mod tests {
+    use crate::{db_test, metadata::Pool};
+    use macro_rules_attribute::apply;
+
     use std::sync::Mutex;
 
     use nidx_protos::kb_usage;
@@ -112,8 +108,8 @@ mod tests {
         }
     }
 
-    #[sqlx::test]
-    async fn test_audit_report(pool: sqlx::PgPool) -> anyhow::Result<()> {
+    #[apply(db_test!)]
+    async fn test_audit_report(pool: Pool) -> anyhow::Result<()> {
         let meta = NidxMetadata::new_with_pool(pool).await.unwrap();
 
         // Create an index with some segments

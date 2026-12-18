@@ -196,15 +196,15 @@ pub async fn run_job(
 
         // Record new segment and delete old ones
         let mut tx = meta.transaction().await?;
-        segment.mark_ready(&mut *tx, size as i64).await?;
+        segment.mark_ready(&mut tx, size as i64).await?;
         tx
     };
 
     // Delete old segments
-    Segment::mark_many_for_deletion(&mut *tx, &segment_ids).await?;
+    Segment::mark_many_for_deletion(&mut tx, &segment_ids).await?;
 
     // Delete task if successful.
-    job.finish(&mut *tx).await?;
+    job.finish(&mut tx).await?;
     tx.commit().await?;
 
     Index::updated_many(&meta.pool, &[index.id]).await?;
@@ -218,6 +218,9 @@ pub async fn run_job(
 
 #[cfg(test)]
 mod tests {
+    use crate::{db_test, metadata::Pool};
+    use macro_rules_attribute::apply;
+
     use tempfile::tempdir;
     use uuid::Uuid;
 
@@ -230,8 +233,8 @@ mod tests {
     use nidx_tests::*;
     use nidx_vector::config::{VectorConfig, VectorType};
 
-    #[sqlx::test]
-    async fn test_merge_deleted_resource(pool: sqlx::PgPool) -> anyhow::Result<()> {
+    #[apply(db_test!)]
+    async fn test_merge_deleted_resource(pool: Pool) -> anyhow::Result<()> {
         let meta = NidxMetadata::new_with_pool(pool).await.unwrap();
         let kbid = Uuid::new_v4();
         let shard = Shard::create(&meta.pool, kbid).await.unwrap();
@@ -272,8 +275,8 @@ mod tests {
     /// Regression test for a bug where merging two segments — when the database returns them in
     /// descending ID order (newest ID first) — caused the newest resource's vectors to be
     /// incorrectly deleted. This is because the nidx_vector opener was order sensitive.
-    #[sqlx::test]
-    async fn test_merge_keeps_new_resource_when_segment_order_is_reversed(pool: sqlx::PgPool) -> anyhow::Result<()> {
+    #[apply(db_test!)]
+    async fn test_merge_keeps_new_resource_when_segment_order_is_reversed(pool: Pool) -> anyhow::Result<()> {
         const VECTOR_CONFIG: VectorConfig = VectorConfig::for_paragraphs(VectorType::DenseF32 { dimension: 3 });
 
         let meta = NidxMetadata::new_with_pool(pool).await?;

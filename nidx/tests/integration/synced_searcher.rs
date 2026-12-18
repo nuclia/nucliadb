@@ -13,6 +13,9 @@
 // limitations under the License.
 //
 
+use macro_rules_attribute::apply;
+use nidx::db_test;
+use nidx::metadata::Pool;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,8 +37,8 @@ use tokio_util::sync::CancellationToken;
 
 const VECTOR_CONFIG: VectorConfig = VectorConfig::for_paragraphs(VectorType::DenseF32 { dimension: 3 });
 
-#[sqlx::test]
-async fn test_synchronization(pool: sqlx::PgPool) -> anyhow::Result<()> {
+#[apply(db_test!)]
+async fn test_synchronization(pool: Pool) -> anyhow::Result<()> {
     let meta = NidxMetadata::new_with_pool(pool).await?;
     let storage = Arc::new(object_store::memory::InMemory::new());
     let work_dir = tempdir()?;

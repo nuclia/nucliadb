@@ -16,6 +16,9 @@
 use std::collections::HashMap;
 
 use crate::common::services::NidxFixture;
+use macro_rules_attribute::apply;
+use nidx::db_test;
+use nidx::metadata::Pool;
 use nidx_protos::nodereader::{
     self, JsonFieldPathFilter, JsonFilterExpression, json_field_path_filter, json_filter_expression,
 };
@@ -24,7 +27,6 @@ use nidx_protos::{
     IndexParagraph, IndexParagraphs, NewShardRequest, Resource, Security, TextInformation, VectorIndexConfig,
 };
 use nidx_tests::minimal_resource;
-use sqlx::PgPool;
 use tonic::Request;
 
 const VECTOR_DIMENSION: usize = 3;
@@ -125,7 +127,7 @@ fn json_not(operand: JsonFilterExpression) -> JsonFilterExpression {
 }
 
 async fn setup_fixture(
-    pool: PgPool,
+    pool: Pool,
 ) -> Result<(NidxFixture, String, String, String, String), Box<dyn std::error::Error>> {
     let mut fixture = NidxFixture::new(pool).await?;
 
@@ -178,8 +180,8 @@ fn uuids_from_suggest_results(results: &nodereader::SuggestResponse) -> Vec<Stri
     results.results.iter().map(|p| p.uuid.clone()).collect()
 }
 
-#[sqlx::test]
-async fn test_json_exact_match(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
+#[apply(db_test!)]
+async fn test_json_exact_match(pool: Pool) -> Result<(), Box<dyn std::error::Error>> {
     let (mut fixture, shard_id, apple_uuid, banana_uuid, _hammer_uuid) = setup_fixture(pool).await?;
 
     // "fruit" matches apple and banana
@@ -208,8 +210,8 @@ async fn test_json_exact_match(pool: PgPool) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-#[sqlx::test]
-async fn test_suggest_json_exact_match(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
+#[apply(db_test!)]
+async fn test_suggest_json_exact_match(pool: Pool) -> Result<(), Box<dyn std::error::Error>> {
     let (mut fixture, shard_id, apple_uuid, banana_uuid, _hammer_uuid) = setup_fixture(pool).await?;
 
     // "fruit" matches apple and banana
@@ -238,8 +240,8 @@ async fn test_suggest_json_exact_match(pool: PgPool) -> Result<(), Box<dyn std::
     Ok(())
 }
 
-#[sqlx::test]
-async fn test_json_no_match(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
+#[apply(db_test!)]
+async fn test_json_no_match(pool: Pool) -> Result<(), Box<dyn std::error::Error>> {
     let (mut fixture, shard_id, ..) = setup_fixture(pool).await?;
 
     // "vegetable" matches nothing
@@ -266,8 +268,8 @@ async fn test_json_no_match(pool: PgPool) -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
-#[sqlx::test]
-async fn test_json_int_range(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
+#[apply(db_test!)]
+async fn test_json_int_range(pool: Pool) -> Result<(), Box<dyn std::error::Error>> {
     let (mut fixture, shard_id, apple_uuid, banana_uuid, _hammer_uuid) = setup_fixture(pool).await?;
 
     // price in [80, 150] matches apple (150) and banana (80), not hammer (200)
@@ -301,8 +303,8 @@ async fn test_json_int_range(pool: PgPool) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-#[sqlx::test]
-async fn test_json_bool_match(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
+#[apply(db_test!)]
+async fn test_json_bool_match(pool: Pool) -> Result<(), Box<dyn std::error::Error>> {
     let (mut fixture, shard_id, apple_uuid, _banana_uuid, hammer_uuid) = setup_fixture(pool).await?;
 
     // available=true matches apple and hammer
@@ -331,8 +333,8 @@ async fn test_json_bool_match(pool: PgPool) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
-#[sqlx::test]
-async fn test_json_and_filter(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
+#[apply(db_test!)]
+async fn test_json_and_filter(pool: Pool) -> Result<(), Box<dyn std::error::Error>> {
     let (mut fixture, shard_id, apple_uuid, _banana_uuid, _hammer_uuid) = setup_fixture(pool).await?;
 
     // category="fruit" AND available=true → only apple
@@ -366,8 +368,8 @@ async fn test_json_and_filter(pool: PgPool) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
-#[sqlx::test]
-async fn test_json_or_filter(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
+#[apply(db_test!)]
+async fn test_json_or_filter(pool: Pool) -> Result<(), Box<dyn std::error::Error>> {
     let (mut fixture, shard_id, _apple_uuid, banana_uuid, hammer_uuid) = setup_fixture(pool).await?;
 
     // available=false OR category="tool" → banana and hammer
@@ -403,8 +405,8 @@ async fn test_json_or_filter(pool: PgPool) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-#[sqlx::test]
-async fn test_json_filter_combined_with_security(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
+#[apply(db_test!)]
+async fn test_json_filter_combined_with_security(pool: Pool) -> Result<(), Box<dyn std::error::Error>> {
     let mut fixture = NidxFixture::new(pool).await?;
 
     let new_shard_response = fixture
@@ -477,8 +479,8 @@ async fn test_json_filter_combined_with_security(pool: PgPool) -> Result<(), Box
     Ok(())
 }
 
-#[sqlx::test]
-async fn test_json_not_filter(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
+#[apply(db_test!)]
+async fn test_json_not_filter(pool: Pool) -> Result<(), Box<dyn std::error::Error>> {
     let (mut fixture, shard_id, apple_uuid, _banana_uuid, hammer_uuid) = setup_fixture(pool).await?;
 
     // NOT available=false → apple and hammer

@@ -275,7 +275,7 @@ pub async fn delete_resource(meta: &NidxMetadata, shard_id: &str, resource: Stri
 
     let mut tx = meta.transaction().await?;
     for index in &indexes {
-        Deletion::create(&mut *tx, index.id, seq, std::slice::from_ref(&resource)).await?;
+        Deletion::create(&mut tx, index.id, seq, std::slice::from_ref(&resource)).await?;
     }
     tx.commit().await?;
     Index::updated_many(&meta.pool, &indexes.iter().map(|i| i.id).collect::<Vec<_>>()).await?;
@@ -359,11 +359,11 @@ pub async fn index_resource(
     for (index_id, segment_result, deletions) in results?.into_iter() {
         let mut update_index = false;
         if let Some((segment, size)) = segment_result {
-            segment.mark_ready(&mut *tx, size as i64).await?;
+            segment.mark_ready(&mut tx, size as i64).await?;
             update_index = true;
         }
         if !deletions.is_empty() {
-            Deletion::create(&mut *tx, index_id, seq, &deletions).await?;
+            Deletion::create(&mut tx, index_id, seq, &deletions).await?;
             update_index = true;
         }
         if update_index {
@@ -420,6 +420,9 @@ fn index_resource_to_index(
 
 #[cfg(test)]
 mod tests {
+    use crate::{db_test, metadata::Pool};
+    use macro_rules_attribute::apply;
+
     use std::io::{Seek, Write};
 
     use nidx_protos::StringList;
@@ -434,8 +437,8 @@ mod tests {
 
     const VECTOR_CONFIG: VectorConfig = VectorConfig::for_paragraphs(VectorType::DenseF32 { dimension: 3 });
 
-    #[sqlx::test]
-    async fn test_index_resource(pool: sqlx::PgPool) {
+    #[apply(db_test!)]
+    async fn test_index_resource(pool: Pool) {
         let meta = NidxMetadata::new_with_pool(pool).await.unwrap();
         let kbid = Uuid::new_v4();
         let shard = Shard::create(&meta.pool, kbid).await.unwrap();
@@ -472,8 +475,8 @@ mod tests {
         assert_eq!(downloaded_size, segment.size_bytes.unwrap());
     }
 
-    #[sqlx::test]
-    async fn test_index_deletions(pool: sqlx::PgPool) -> anyhow::Result<()> {
+    #[apply(db_test!)]
+    async fn test_index_deletions(pool: Pool) -> anyhow::Result<()> {
         let meta = NidxMetadata::new_with_pool(pool).await?;
         let storage = Arc::new(object_store::memory::InMemory::new());
 
@@ -524,8 +527,8 @@ mod tests {
         Ok(())
     }
 
-    #[sqlx::test]
-    async fn test_index_deletions_empty_segment(pool: sqlx::PgPool) -> anyhow::Result<()> {
+    #[apply(db_test!)]
+    async fn test_index_deletions_empty_segment(pool: Pool) -> anyhow::Result<()> {
         let meta = NidxMetadata::new_with_pool(pool).await?;
         let storage = Arc::new(object_store::memory::InMemory::new());
 

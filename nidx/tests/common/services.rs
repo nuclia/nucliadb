@@ -19,6 +19,7 @@ use std::time::Duration;
 use nidx::api::grpc::ApiServer;
 use nidx::grpc_server::GrpcServer;
 use nidx::indexer::{delete_resource, index_resource};
+use nidx::metadata::Pool;
 use nidx::searcher::SyncedSearcher;
 use nidx::searcher::grpc::SearchServer;
 use nidx::searcher::shard_selector::ShardSelector;
@@ -28,7 +29,6 @@ use nidx_protos::Resource;
 use nidx_protos::nidx::nidx_api_client::NidxApiClient;
 use nidx_protos::nidx::nidx_searcher_client::NidxSearcherClient;
 use object_store::memory::InMemory;
-use sqlx::PgPool;
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Channel;
@@ -41,7 +41,7 @@ pub struct NidxFixture {
 }
 
 impl NidxFixture {
-    pub async fn new(pool: PgPool) -> anyhow::Result<Self> {
+    pub async fn new(pool: impl Into<Pool>) -> anyhow::Result<Self> {
         let shutdown = CancellationToken::new();
         let settings = Settings {
             metadata: NidxMetadata::new_with_pool(pool).await?,

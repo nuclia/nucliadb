@@ -17,6 +17,9 @@ use std::collections::HashMap;
 use std::time::SystemTime;
 
 use crate::common::services::NidxFixture;
+use macro_rules_attribute::apply;
+use nidx::db_test;
+use nidx::metadata::Pool;
 use nidx_protos::nodewriter::VectorIndexConfig;
 use nidx_protos::prost_types::Timestamp;
 use nidx_protos::relation::RelationType;
@@ -26,7 +29,6 @@ use nidx_protos::{
     GraphSearchRequest, IndexMetadata, NewShardRequest, RelationNode, Resource, ResourceId, SearchRequest,
 };
 use nidx_protos::{IndexRelation, IndexRelations, Relation, Security};
-use sqlx::PgPool;
 use tonic::Request;
 use uuid::Uuid;
 
@@ -104,8 +106,8 @@ async fn create_dummy_resources(total: u8, fixture: &mut NidxFixture, shard_id: 
     }
 }
 
-#[sqlx::test]
-async fn test_security_search(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
+#[apply(db_test!)]
+async fn test_security_search(pool: Pool) -> Result<(), Box<dyn std::error::Error>> {
     let mut fixture = NidxFixture::new(pool).await?;
     let new_shard_response = fixture
         .api_client
@@ -292,8 +294,8 @@ async fn test_security_search(pool: PgPool) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
-#[sqlx::test]
-async fn test_security_search_public_resource(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
+#[apply(db_test!)]
+async fn test_security_search_public_resource(pool: Pool) -> Result<(), Box<dyn std::error::Error>> {
     let mut fixture = NidxFixture::new(pool).await?;
     let new_shard_response = fixture
         .api_client

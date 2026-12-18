@@ -68,13 +68,15 @@ pub struct NidxBinding {
 #[pymethods]
 impl NidxBinding {
     #[new]
-    pub fn start(mut settings: HashMap<String, String>) -> NidxBinding {
+    pub fn start(mut settings: HashMap<String, String>) -> PyResult<NidxBinding> {
         settings.insert("INDEXER__NATS_SERVER".to_string(), "".to_string());
 
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let mut binding = rt.block_on(NidxBinding::new(settings)).unwrap();
+        let rt = tokio::runtime::Runtime::new()?;
+        let mut binding = rt
+            .block_on(NidxBinding::new(settings))
+            .map_err(|e| PyException::new_err(format!("Error starting nidx: {e:?}")))?;
         binding.runtime = Some(rt);
-        binding
+        Ok(binding)
     }
 
     pub fn index(&mut self, bytes: Vec<u8>) -> PyResult<i64> {

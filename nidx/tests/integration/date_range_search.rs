@@ -16,6 +16,9 @@
 use std::collections::HashMap;
 
 use crate::common::services::NidxFixture;
+use macro_rules_attribute::apply;
+use nidx::db_test;
+use nidx::metadata::Pool;
 use nidx_protos::filter_expression::date_range_filter::DateField;
 use nidx_protos::filter_expression::{DateRangeFilter, Expr, FilterExpressionList};
 use nidx_protos::prost_types::Timestamp;
@@ -24,7 +27,6 @@ use nidx_protos::{
     FilterExpression, IndexMetadata, IndexParagraph, IndexParagraphs, NewShardRequest, Resource, ResourceId,
     SearchRequest, TextInformation, VectorIndexConfig, VectorSentence, VectorsetSentences,
 };
-use sqlx::PgPool;
 use tonic::Request;
 use uuid::Uuid;
 
@@ -90,8 +92,8 @@ async fn populate(fixture: &mut NidxFixture, shard_id: String, metadata: IndexMe
     fixture.index_resource(&shard_id, resource).await.unwrap();
 }
 
-#[sqlx::test]
-async fn test_date_range_search(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
+#[apply(db_test!)]
+async fn test_date_range_search(pool: Pool) -> Result<(), Box<dyn std::error::Error>> {
     let base_time = Timestamp::default();
     let mut fixture = NidxFixture::new(pool).await?;
 

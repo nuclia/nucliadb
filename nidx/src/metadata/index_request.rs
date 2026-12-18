@@ -14,7 +14,14 @@
 //
 
 use nidx_types::Seq;
-use sqlx::{self, Executor, Postgres};
+#[cfg(feature = "sqlite")]
+use std::time::Duration;
+
+#[cfg(feature = "sqlite")]
+use super::db::now;
+use super::db::{Exec, IntoExec};
+#[cfg(feature = "sqlite")]
+use super::sqlite;
 
 pub struct IndexRequest {
     seq: i64,
@@ -25,33 +32,79 @@ impl IndexRequest {
         self.seq.into()
     }
 
-    pub async fn create(meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<IndexRequest> {
-        let seq = sqlx::query_scalar!("INSERT INTO index_requests DEFAULT VALUES RETURNING seq",)
-            .fetch_one(meta)
-            .await?;
+    pub async fn create(meta: impl IntoExec<'_>) -> sqlx::Result<IndexRequest> {
+        let seq = match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_scalar!("INSERT INTO index_requests DEFAULT VALUES RETURNING seq",)
+                    .fetch_one(e)
+                    .await?
+            }
+            #[cfg(feature = "sqlite")]
+            Exec::Sqlite(e) => {
+                sqlx::query_scalar(sqlite::index_request::CREATE)
+                    .bind(now())
+                    .fetch_one(e)
+                    .await?
+            }
+        };
         Ok(IndexRequest { seq })
     }
 
-    pub async fn delete(&self, meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<()> {
-        sqlx::query!("DELETE FROM index_requests WHERE seq = $1", self.seq)
-            .execute(meta)
-            .await?;
+    pub async fn delete(&self, meta: impl IntoExec<'_>) -> sqlx::Result<()> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query!("DELETE FROM index_requests WHERE seq = $1", self.seq)
+                    .execute(e)
+                    .await?;
+            }
+            #[cfg(feature = "sqlite")]
+            Exec::Sqlite(e) => {
+                sqlx::query(sqlite::index_request::DELETE)
+                    .bind(self.seq)
+                    .execute(e)
+                    .await?;
+            }
+        };
         Ok(())
     }
 
-    pub async fn delete_old(meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<()> {
-        sqlx::query!("DELETE FROM index_requests WHERE received_at < NOW() - INTERVAL '1 minute'")
-            .execute(meta)
-            .await?;
+    pub async fn delete_old(meta: impl IntoExec<'_>) -> sqlx::Result<()> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query!("DELETE FROM index_requests WHERE received_at < NOW() - INTERVAL '1 minute'")
+                    .execute(e)
+                    .await?;
+            }
+            #[cfg(feature = "sqlite")]
+            Exec::Sqlite(e) => {
+                sqlx::query(sqlite::index_request::DELETE_OLD)
+                    .bind(now() - Duration::from_secs(60))
+                    .execute(e)
+                    .await?;
+            }
+        };
         Ok(())
     }
 
-    pub async fn last_ack_seq(meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<i64> {
-        sqlx::query_scalar!(
-            "SELECT COALESCE(MIN(seq) - 1, (SELECT last_value FROM index_requests_seq_seq)) AS \"seq!\"
+    pub async fn last_ack_seq(meta: impl IntoExec<'_>) -> sqlx::Result<i64> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_scalar!(
+                    "SELECT COALESCE(MIN(seq) - 1, (SELECT last_value FROM index_requests_seq_seq)) AS \"seq!\"
              FROM index_requests WHERE received_at > NOW() - INTERVAL '1 minute'"
-        )
-        .fetch_one(meta)
-        .await
+                )
+                .fetch_one(e)
+                .await
+            }
+            #[cfg(feature = "sqlite")]
+            Exec::Sqlite(e) => {
+                // sqlite_sequence holds the last assigned seq (missing before the first insert, like
+                // a fresh PostgreSQL sequence whose last_value is 1)
+                sqlx::query_scalar(sqlite::index_request::LAST_ACK_SEQ)
+                    .bind(now() - Duration::from_secs(60))
+                    .fetch_one(e)
+                    .await
+            }
+        }
     }
 }

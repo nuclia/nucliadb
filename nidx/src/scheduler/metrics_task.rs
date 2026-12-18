@@ -15,6 +15,7 @@
 
 use crate::{
     NidxMetadata,
+    metadata::merge_job_counts,
     metrics::{
         self,
         scheduler::{JobFamily, JobState},
@@ -22,32 +23,22 @@ use crate::{
 };
 
 pub async fn update_merge_job_metric(metadb: &NidxMetadata) -> anyhow::Result<()> {
-    let job_states = sqlx::query!(
-        r#"
-        SELECT
-        COUNT(*) FILTER (WHERE started_at IS NULL AND enqueued_at < NOW() - INTERVAL '1 minute') AS "queued!",
-        COUNT(*) FILTER (WHERE started_at IS NULL AND enqueued_at > NOW() - INTERVAL '1 minute') AS "recently_queued!",
-        COUNT(*) FILTER (WHERE started_at IS NOT NULL) AS "running!"
-        FROM merge_jobs;
-        "#
-    )
-    .fetch_one(&metadb.pool)
-    .await?;
+    let (queued, _recently_queued, running) = merge_job_counts(&metadb.pool).await?;
     metrics::scheduler::QUEUED_JOBS
         .get_or_create(&JobFamily {
             state: JobState::Queued,
         })
-        .set(job_states.queued);
+        .set(queued);
     metrics::scheduler::QUEUED_JOBS
         .get_or_create(&JobFamily {
             state: JobState::RecentlyQueued,
         })
-        .set(job_states.queued);
+        .set(queued);
     metrics::scheduler::QUEUED_JOBS
         .get_or_create(&JobFamily {
             state: JobState::Running,
         })
-        .set(job_states.running);
+        .set(running);
 
     Ok(())
 }

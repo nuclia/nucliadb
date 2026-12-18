@@ -663,6 +663,11 @@ mod tests {
     }
 
     mod index_cache {
+
+        use crate::{db_test, metadata::Pool};
+
+        use macro_rules_attribute::apply;
+
         use std::{path::PathBuf, sync::Arc};
 
         use sqlx::types::JsonValue;
@@ -678,8 +683,8 @@ mod tests {
             },
         };
 
-        #[sqlx::test]
-        async fn test_reload(pool: sqlx::PgPool) -> anyhow::Result<()> {
+        #[apply(db_test!)]
+        async fn test_reload(pool: Pool) -> anyhow::Result<()> {
             let metadb = NidxMetadata::new_with_pool(pool).await?;
             let sync_meta = Arc::new(SyncMetadata::new(PathBuf::new()));
             let cache = IndexCache::new(sync_meta.clone(), metadb);
