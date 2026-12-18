@@ -12,7 +12,7 @@ package lpg;
 message NewGraphShardRequest {
     bytes tenant_id = 1;        // tenant UUID (equivalent to kbid)
 
-    // TODO: vectorset (nodes and/or edges or by property?)
+    // TODO(lpg): vectorset (nodes and/or edges or by property?)
 }
 
 message NewGraphShardResponse {
@@ -75,11 +75,51 @@ message Property {
         string str = 5;
         string text = 6;
         Embedding embedding = 7;
-        // TODO: date...
-        // TODO: list[..]
+        // TODO(lpg): date...
+        // TODO(lpg): list[..]
     }
 
     message Embedding {
         repeated float embedding = 1;
     }
+}
+
+
+//
+// Graph search API
+//
+
+message ScanNodesRequest {
+    NodeFilter filter = 1;
+    optional uint32 limit = 2;
+}
+
+message ScanNodesResponse {
+    repeated Node nodes = 1;
+}
+
+message ScanEdgesRequest {
+    EdgeFilter filter = 1;
+    optional uint32 limit = 2;
+}
+
+message ScanEdgesResponse {
+    repeated Edge edges = 1;
+}
+
+message ExpandRequest {
+    // TODO(lpg)
+}
+
+message ExpandResponse {
+    // TODO(lpg)
+}
+
+
+message NodeFilter {
+    optional uint64 id = 1;
+}
+
+message EdgeFilter {
+    optional uint64 id = 1;
 }

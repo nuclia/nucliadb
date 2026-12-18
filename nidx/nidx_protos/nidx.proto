@@ -33,6 +33,13 @@ service NidxSearcher {
   rpc Documents(nodereader.StreamRequest) returns (stream nodereader.DocumentItem) {}
 }
 
+// Labeled Property Graph (LPG) searcher API
+service NidxGraphSearcher {
+    rpc ScanNodes(lpg.ScanNodesRequest) returns (lpg.ScanNodesResponse) {}
+    rpc ScanEdges(lpg.ScanEdgesRequest) returns (lpg.ScanEdgesResponse) {}
+    rpc Expand(lpg.ExpandRequest) returns (lpg.ExpandResponse) {}
+}
+
 service NidxIndexer {
   rpc Index(nodewriter.IndexMessage) returns (nodewriter.OpStatus) {}
   rpc IndexSubgraph(lpg.IndexSubgraphRequest) returns (lpg.IndexSubgraphResponse) {}

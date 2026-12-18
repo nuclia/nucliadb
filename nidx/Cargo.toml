@@ -12,6 +12,7 @@ required-features = ["telemetry"]
 members = [
     "nidx_binding",
     "nidx_json",
+    "nidx_lpg",
     "nidx_paragraph",
     "nidx_protos",
     "nidx_relation",

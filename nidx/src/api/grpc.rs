@@ -164,7 +164,7 @@ impl NidxApi for ApiServer {
         &self,
         _request: Request<lpg::NewGraphShardRequest>,
     ) -> Result<Response<lpg::NewGraphShardResponse>> {
-        todo!() // TODO: implement new_graph_shard
+        todo!() // TODO(lpg): implement new_graph_shard
     }
 
     async fn add_vector_set(&self, request: Request<NewVectorSetRequest>) -> Result<Response<OpStatus>> {

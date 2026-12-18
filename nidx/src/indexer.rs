@@ -122,7 +122,7 @@ impl NidxIndexer for IndexerServer {
         &self,
         _request: tonic::Request<lpg::IndexSubgraphRequest>,
     ) -> tonic::Result<tonic::Response<lpg::IndexSubgraphResponse>> {
-        todo!() // TODO: implement index_subgraph
+        todo!() // TODO(lpg): implement index_subgraph
     }
 }
 
