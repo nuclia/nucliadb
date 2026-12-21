@@ -98,6 +98,15 @@ spec:
         volumeMounts:
         - name: data-dir
           mountPath: "/data"
+        {{- with .Values.indexer.livenessProbe }}
         livenessProbe:
-          exec:
-            command: ["nidx", "ctl", "alive"]
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        {{- with .Values.indexer.readinessProbe }}
+        readinessProbe:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        {{- with .Values.indexer.startupProbe }}
+        startupProbe:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
