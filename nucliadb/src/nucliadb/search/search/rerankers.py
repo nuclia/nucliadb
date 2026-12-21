@@ -23,7 +23,12 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import assert_never
 
-from nucliadb.search.predict import PredictTimeoutError, ProxiedPredictAPIError, SendToPredictError
+from nucliadb.search.predict import (
+    PREDICT_METRIC_BUCKETS,
+    PredictTimeoutError,
+    ProxiedPredictAPIError,
+    SendToPredictError,
+)
 from nucliadb.search.search.query_parser import models as parser_models
 from nucliadb.search.settings import settings
 from nucliadb.search.utilities import get_predict
@@ -40,10 +45,11 @@ reranker_observer = Observer(
     "reranker",
     labels={"type": ""},
     error_mappings={
-        "proxied_predict_api_error": ProxiedPredictAPIError,
+        "proxied_predict_api": ProxiedPredictAPIError,
         "send_to_predict_error": SendToPredictError,
         "predict_timeout": PredictTimeoutError,
     },
+    buckets=PREDICT_METRIC_BUCKETS,
 )
 
 
