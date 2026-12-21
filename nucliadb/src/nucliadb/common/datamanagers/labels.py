@@ -19,7 +19,7 @@
 #
 import logging
 
-import orjson
+import meteorjson
 
 from nucliadb.common.maindb.driver import Transaction
 from nucliadb_protos import knowledgebox_pb2 as kb_pb2
@@ -52,7 +52,7 @@ async def list_labelset_ids(txn: Transaction, *, kbid: str) -> list[str] | None:
     data = await txn.get(key)
     if not data:
         return None
-    return orjson.loads(data)
+    return meteorjson.loads(data)
 
 
 async def _get_labelset_ids(txn: Transaction, *, kbid: str) -> list[str] | None:
@@ -60,7 +60,7 @@ async def _get_labelset_ids(txn: Transaction, *, kbid: str) -> list[str] | None:
     data = await txn.get(key, for_update=True)
     if not data:
         return None
-    return orjson.loads(data)
+    return meteorjson.loads(data)
 
 
 async def _add_to_labelset_ids(txn: Transaction, *, kbid: str, labelsets: list[str]) -> None:
@@ -85,7 +85,7 @@ async def _delete_from_labelset_ids(txn: Transaction, *, kbid: str, labelsets: l
 
 async def _set_labelset_ids(txn: Transaction, *, kbid: str, labelsets: list[str]) -> None:
     key = KB_LABELSET_IDS.format(kbid=kbid)
-    data = orjson.dumps(labelsets)
+    data = meteorjson.dumps(labelsets)
     await txn.set(key, data)
 
 

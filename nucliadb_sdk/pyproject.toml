@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nucliadb_sdk"
-version = "7.2.0"
+version = "7.2.1"
 license = "Apache-2.0"
 description = "NucliaDB SDK"
 authors = [{ name = "Nuclia", email = "nucliadb@nuclia.com" }]
@@ -25,7 +25,7 @@ classifiers = [
 requires-python = ">=3.11, <4"
 dependencies = [
     "httpx",
-    "orjson",
+    "meteorjson>=3.13,<4",
     "pydantic>=2.6",
     "nuclia-models>=0.62.0",
     # automatically bumped during release

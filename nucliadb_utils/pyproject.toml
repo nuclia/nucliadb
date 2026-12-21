@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nucliadb_utils"
-version = "7.2.0"
+version = "7.2.1"
 license = "Apache-2.0"
 description = "NucliaDB util library"
 authors = [ { name = "Nuclia", email = "nucliadb@nuclia.com" }]
@@ -44,7 +44,7 @@ dependencies = [
 [project.optional-dependencies]
 cache = [
     "redis>=4.3.4",
-    "orjson>=3.6.7",
+    "meteorjson>=3.13,<4",
 ]
 fastapi = [
     "fastapi>=0.95.2",

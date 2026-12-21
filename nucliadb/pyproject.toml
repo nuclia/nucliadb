@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nucliadb"
-version = "7.2.0"
+version = "7.2.1"
 license = "AGPL-3.0-or-later"
 description = "NucliaDB"
 authors = [{ name = "Nuclia", email = "nucliadb@nuclia.com" }]
@@ -53,7 +53,7 @@ dependencies = [
     "grpcio-tools>=1.71.0",
     "grpcio-testing>=1.71.0",
     "grpcio-reflection>=1.71.0",
-    "orjson>=3.6.7",
+    "meteorjson>=3.13,<4",
     "types-setuptools",
     "pydantic>=2.6",
     "pydantic-settings>=2.2",
@@ -73,8 +73,6 @@ dependencies = [
     "httpx>=0.23.0",
     "grpc-stubs",
     "aiodns>=3.0.0",
-
-    "types-orjson",
 
     "psycopg[binary,pool]",
 

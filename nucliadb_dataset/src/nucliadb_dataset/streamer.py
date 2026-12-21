@@ -26,6 +26,7 @@ SIZE_BYTES = 4
 
 class Streamer:
     resp: requests.Response | None
+    stream_session: requests.Session | None
 
     def __init__(
         self,
@@ -33,43 +34,57 @@ class Streamer:
         reader_headers: dict[str, str],
         base_url: str,
         kbid: str,
+        *,
+        timeout: float | None = None,
     ):
         self.reader_headers = reader_headers
         self.base_url = base_url
         self.trainset = trainset
         self.kbid = kbid
+        self.timeout = timeout
         self.resp = None
+        self.stream_session = None
 
     @property
     def initialized(self):
         return self.resp is not None
 
     def initialize(self, partition_id: str):
-        self.stream_session = requests.Session()
-        self.stream_session.headers.update(self.reader_headers)
-        if isinstance(self.trainset, TrainSetPB):
-            # Legacy version of the endpoint is passing the protobuffer as bytes in the request content
-            self.resp = self.stream_session.post(
-                f"{self.base_url}/v1/kb/{self.kbid}/trainset/{partition_id}",
-                data=self.trainset.SerializeToString(),
-                stream=True,
-                timeout=None,
-            )
-        elif isinstance(self.trainset, TrainSetModel):
-            self.resp = self.stream_session.post(
-                f"{self.base_url}/v1/kb/{self.kbid}/trainset/{partition_id}",
-                json=self.trainset.model_dump(),
-                stream=True,
-                timeout=None,
-            )
-        else:  # pragma: no cover
-            raise ValueError("Invalid trainset type")
-        self.resp.raise_for_status()
+        session = self.stream_session = requests.Session()
+        initialized = False
+        try:
+            session.headers.update(self.reader_headers)
+            url = f"{self.base_url}/v1/kb/{self.kbid}/trainset/{partition_id}"
+            if isinstance(self.trainset, TrainSetPB):
+                # The legacy endpoint takes protobuf bytes instead of JSON.
+                self.resp = session.post(
+                    url, data=self.trainset.SerializeToString(), stream=True, timeout=self.timeout
+                )
+            elif isinstance(self.trainset, TrainSetModel):
+                self.resp = session.post(
+                    url, json=self.trainset.model_dump(), stream=True, timeout=self.timeout
+                )
+            else:  # pragma: no cover
+                raise ValueError("Invalid trainset type")
+            self.resp.raise_for_status()
+            initialized = True
+        finally:
+            if not initialized:
+                self.finalize()
 
     def finalize(self):
-        if self.resp is not None:
-            self.resp.close()
+        response, session = self.resp, self.stream_session
         self.resp = None
+        self.stream_session = None
+        try:
+            if response is not None:
+                response.close()
+        finally:
+            if session is not None:
+                session.close()
+
+    def close(self) -> None:
+        self.finalize()
 
     def __iter__(self):
         return self

@@ -49,6 +49,7 @@ from nucliadb_protos.resources_pb2 import (
     Classification,
     ExtractedTextWrapper,
     FieldComputedMetadataWrapper,
+    FieldID,
     FieldType,
     Metadata,
     Paragraph,
@@ -97,8 +98,17 @@ def parse_basic_modify(bm: BrokerMessage, item: ComingResourcePayload, toprocess
         bm.basic.metadata.status = Metadata.Status.PENDING
 
         toprocess.genericfield["summary"] = Text(body=item.summary, format=PushTextFormat.PLAIN)
+    elif item.summary == "":
+        # Delete the summary
+        bm.basic.summary = ""
+        bm.delete_fields.append(FieldID(field_type=FieldType.GENERIC, field="summary"))
     if item.thumbnail:
         bm.basic.thumbnail = item.thumbnail
+    elif item.thumbnail == "":
+        bm.basic.thumbnail = ""
+        # Thumbnail is not a field but we use the delete_fields mechanism to indicate its removal.
+        # We can safely do so because we fully control which generic fields a resource can have.
+        bm.delete_fields.append(FieldID(field_type=FieldType.GENERIC, field="thumbnail"))
     if item.metadata is not None:
         bm.basic.metadata.metadata.update(item.metadata.metadata)
         if item.metadata.language:

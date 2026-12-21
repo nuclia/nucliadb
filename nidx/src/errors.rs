@@ -38,6 +38,8 @@ pub enum NidxError {
     #[error("Query error: {0}")]
     QueryError(String),
     #[error(transparent)]
+    PercolateError(#[from] aho_corasick::BuildError),
+    #[error(transparent)]
     Unknown(#[from] anyhow::Error),
 }
 

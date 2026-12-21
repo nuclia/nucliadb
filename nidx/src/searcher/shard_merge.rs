@@ -19,8 +19,8 @@ use std::time::Instant;
 use itertools::Itertools;
 use nidx_protos::{
     DocumentResult, DocumentSearchResponse, FacetResult, FacetResults, GraphSearchResponse, ParagraphResult,
-    ParagraphSearchResponse, RelationPrefixSearchResponse, SearchRequest, SearchResponse, SuggestResponse,
-    VectorSearchResponse, document_result, order_by, paragraph_result,
+    ParagraphSearchResponse, PercolateResponse, RelationPrefixSearchResponse, SearchRequest, SearchResponse,
+    SuggestResponse, VectorSearchResponse, document_result, order_by, paragraph_result,
 };
 use tracing::field::Empty;
 use tracing::{Span, instrument};
@@ -433,6 +433,26 @@ impl From<&SearchRequest> for OrderBy {
             },
         }
     }
+}
+
+#[instrument(skip_all, fields(shards_count = Empty, terms_count = Empty))]
+pub fn merge_percolate(shard_responses: Vec<PercolateResponse>) -> PercolateResponse {
+    let t = Instant::now();
+    let mut merged = PercolateResponse::default();
+
+    for response in shard_responses {
+        merged.shard_ids.extend(response.shard_ids);
+        merged.terms.extend(response.terms);
+    }
+
+    let span = Span::current();
+    span.record("shards_count", merged.shard_ids.len());
+    span.record("terms_count", merged.terms.len());
+
+    SHARD_SEARCH_MERGE
+        .get_or_create(&ShardMergeLabels::new(ShardMergeKind::Percolate))
+        .observe(t.elapsed().as_secs_f64());
+    merged
 }
 
 #[cfg(test)]

@@ -20,7 +20,7 @@ import base64
 import logging
 import time
 
-import orjson
+import meteorjson
 from jwcrypto import jwe, jwk  # type: ignore[import-untyped]
 from starlette.authentication import AuthCredentials, AuthenticationBackend
 from starlette.requests import HTTPConnection
@@ -58,7 +58,7 @@ async def authenticate_auth_token(
     try:
         jwetoken = jwe.JWE()
         jwetoken.deserialize(jwt_token.decode("utf-8"))
-        jwetoken.decrypt(jwk.JWK(**orjson.loads(settings.jwk_key)))
+        jwetoken.decrypt(jwk.JWK(**meteorjson.loads(settings.jwk_key)))
         payload = jwetoken.payload
     except jwe.InvalidJWEOperation:
         logger.info(f"Invalid operation", exc_info=True)
@@ -66,7 +66,7 @@ async def authenticate_auth_token(
     except jwe.InvalidJWEData:
         logger.info(f"Error decrypting JWT token", exc_info=True)
         return None
-    json_payload = orjson.loads(payload)
+    json_payload = meteorjson.loads(payload)
     if json_payload["exp"] <= int(time.time()):
         logger.debug(f"Expired token", exc_info=True)
         return None
@@ -124,7 +124,7 @@ class OAuth2AuthenticationBackend(NucliaCloudAuthenticationBackend):
             return None
 
         try:
-            token_data = orjson.loads(base64.b64decode(token_split[1] + "==="))
+            token_data = meteorjson.loads(base64.b64decode(token_split[1] + "==="))
         except Exception:
             logger.warning("Could not parse JWT bearer token", exc_info=True)
             return None

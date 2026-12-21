@@ -21,6 +21,7 @@ service NidxSearcher {
   rpc Search(nodereader.SearchRequest) returns (nodereader.SearchResponse) {}
   rpc GraphSearch(nodereader.GraphSearchRequest) returns (nodereader.GraphSearchResponse) {}
   rpc Suggest(nodereader.SuggestRequest) returns (nodereader.SuggestResponse) {}
+  rpc Percolate(PercolateRequest) returns (PercolateResponse) {}
 
   rpc ExtractedTexts(ExtractedTextsRequest) returns (ExtractedTextsResponse) {}
 
@@ -91,4 +92,29 @@ message ExtractedTextsResponse {
     map<string, string> splits = 2;
     // extracted paragraph text
     map<string, string> paragraphs = 3;
+}
+
+
+message PercolateRequest {
+    repeated string shard_ids = 1;
+    // Textual query we want to match with any stored term, e.g., "my teacher told my doctor..."
+    string query = 2;
+}
+
+message PercolateResponse {
+    message Term {
+        // Textual value of the matched term, e.g., Doctor, Teacher...
+        string value = 1;
+        // Start position of the match inside the query
+        uint32 start = 2;
+        // End position of the match inside the query
+        uint32 end = 3;
+        // Exact term (paragraph) id that matched the query
+        string id = 4;
+        // Term (paragraph) labels
+        repeated string labels = 5;
+    }
+
+    repeated string shard_ids = 1;
+    repeated Term terms = 2;
 }
