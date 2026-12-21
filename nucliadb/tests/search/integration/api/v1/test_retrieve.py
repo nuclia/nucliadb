@@ -25,8 +25,10 @@ from pydantic import ValidationError
 
 from nucliadb.common.ids import ParagraphId
 from nucliadb.search.api.v1.router import KB_PREFIX
+from nucliadb.search.predict import PredictTimeoutError, ProxiedPredictAPIError
 from nucliadb.search.search.query_parser.models import ParsedQuery
 from nucliadb.search.search.query_parser.parsers.retrieve import parse_retrieve
+from nucliadb.search.utilities import get_predict
 from nucliadb.tests.vectors import Q
 from nucliadb_models.retrieval import (
     KeywordOverrides,
@@ -42,6 +44,7 @@ from nucliadb_models.retrieval import (
 from nucliadb_models.search import Image, PredictReranker, RerankerName
 from nucliadb_protos import knowledgebox_pb2
 from nucliadb_protos.writer_pb2_grpc import WriterStub
+from nucliadb_utils.exceptions import LimitsExceededError
 from tests.ndbfixtures.resources import clothing_store_resources, smb_wonder_resource
 
 
@@ -258,6 +261,44 @@ async def test_retrieve_with_reranking(
         assert match.score.history[-1].type == "reranker"
         assert match.score.history[-1].score == score
         score -= 1
+
+
+@pytest.mark.deploy_modes("standalone")
+async def test_retrieve_handles_predict_errors(
+    nucliadb_reader: AsyncClient,
+    nucliadb_writer: AsyncClient,
+    nucliadb_ingest_grpc: WriterStub,
+    standalone_knowledgebox: str,
+) -> None:
+    kbid = standalone_knowledgebox
+    await smb_wonder_resource(kbid, nucliadb_writer, nucliadb_ingest_grpc)
+
+    predict = get_predict()
+
+    # A timeout on reranking can't be recovered
+    with patch.object(predict, "rerank", side_effect=PredictTimeoutError()):
+        resp = await nucliadb_reader.post(
+            f"/kb/{kbid}/retrieve",
+            json={"query": {"query": "wonder"}, "reranker": "predict"},
+        )
+        assert resp.status_code == 503
+        assert (
+            resp.json()["detail"]
+            == "Predict service is currently unavailable, please try later or try disabling reranking"
+        )
+
+    # Predict API errors are proxied to the client
+    with patch.object(
+        predict, "query", side_effect=ProxiedPredictAPIError(status=412, detail="Invalid query")
+    ):
+        resp = await nucliadb_reader.post(f"/kb/{kbid}/retrieve", json={"query": {"query": "wonder"}})
+        assert resp.status_code == 412
+        assert resp.json()["detail"] == "Invalid query"
+
+    with patch.object(predict, "query", side_effect=LimitsExceededError(402, "Over limits")):
+        resp = await nucliadb_reader.post(f"/kb/{kbid}/retrieve", json={"query": {"query": "wonder"}})
+        assert resp.status_code == 402
+        assert resp.json()["detail"] == "Over limits"
 
 
 @pytest.mark.deploy_modes("standalone")
