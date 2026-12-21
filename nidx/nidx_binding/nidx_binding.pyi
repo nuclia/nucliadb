@@ -12,10 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import TracebackType
+from typing import Self
+
 class NidxBinding:
     """Embedded nidx instance that runs an indexer, searcher, scheduler and
     worker in-process.  Intended for use in standalone / testing deployments
     where a full nidx service is not available.
+
+    Supports both PostgreSQL (``postgresql://...``) and SQLite
+    (``sqlite:///path/to/nidx.db`` or ``sqlite::memory:``) metadata backends,
+    selected at runtime via ``METADATA__DATABASE_URL``.
     """
 
     searcher_port: int
@@ -29,9 +36,28 @@ class NidxBinding:
 
         Args:
             settings: Configuration key/value pairs that mirror the nidx
-                environment-variable schema (e.g.
-                ``{"METADATA__DATABASE_URL": "postgresql://…",
-                   "STORAGE__OBJECT_STORE": "file", …}``).
+                environment-variable schema.
+
+                PostgreSQL example::
+
+                    {
+                        "METADATA__DATABASE_URL": "postgresql://...",
+                        "INDEXER__OBJECT_STORE": "file",
+                        "INDEXER__FILE_PATH": "/path/to/messages",
+                        "STORAGE__OBJECT_STORE": "file",
+                        "STORAGE__FILE_PATH": "/path/to/segments",
+                    }
+
+                SQLite (fully local, single-process) example::
+
+                    {
+                        "METADATA__DATABASE_URL": "sqlite:///path/to/nidx.db",
+                        "INDEXER__OBJECT_STORE": "file",
+                        "INDEXER__FILE_PATH": "/path/to/messages",
+                        "STORAGE__OBJECT_STORE": "file",
+                        "STORAGE__FILE_PATH": "/path/to/segments",
+                    }
+
                 ``INDEXER__NATS_SERVER`` is always overridden to an empty
                 string so that the in-process indexer is used instead of NATS.
 
@@ -60,8 +86,20 @@ class NidxBinding:
     def wait_for_sync(self) -> None:
         """Block until the searcher has completed a full synchronisation cycle.
 
-        This method is primarily intended for use in tests where you need to
-        ensure that a previously indexed message is visible to search queries
-        before proceeding.
+        This method is primarily intended for use in tests and embedded usage
+        where you need to ensure that previously indexed messages (or persisted
+        state after restart) are visible to search queries before proceeding.
         """
         ...
+
+    def close(self) -> None:
+        """Stop background tasks, close the metadata database pool, and release ports."""
+        ...
+
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None: ...

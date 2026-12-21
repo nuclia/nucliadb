@@ -13,7 +13,10 @@
 // limitations under the License.
 //
 
-use crate::NidxMetadata;
+use crate::{
+    NidxMetadata,
+    metadata::{MetadataDb, Shard},
+};
 use nidx_protos::kb_usage::{self, KbSource, Service};
 use nidx_protos::prost::*;
 
@@ -36,28 +39,12 @@ impl SendReport for NatsSendReport<'_> {
 }
 
 /// Send storage metrics to audit, only for KB's that have been recently updated
-pub async fn audit_kb_storage(
-    meta: &NidxMetadata,
+pub async fn audit_kb_storage<DB: MetadataDb>(
+    meta: &NidxMetadata<DB>,
     nats: impl SendReport,
     last_updated: PrimitiveDateTime,
 ) -> anyhow::Result<Option<PrimitiveDateTime>> {
-    let updated_storage = sqlx::query!(
-        r#"
-        SELECT
-            shards.kbid,
-            SUM(records) FILTER (WHERE kind = 'text')::bigint AS "fields!",
-            SUM(records) FILTER (WHERE kind = 'paragraph')::bigint AS "paragraphs!",
-            SUM(size_bytes)::bigint AS "bytes!",
-            MAX(updated_at) AS "last_update!"
-        FROM segments
-        JOIN indexes ON segments.index_id = indexes.id
-        JOIN shards ON indexes.shard_id = shards.id
-        WHERE shards.id IN (SELECT shard_id FROM indexes WHERE updated_at > $1)
-        GROUP BY shards.kbid;"#,
-        last_updated
-    )
-    .fetch_all(&meta.pool)
-    .await?;
+    let updated_storage = Shard::updated_storage_stats(&meta.pool, last_updated).await?;
 
     if updated_storage.is_empty() {
         return Ok(None);

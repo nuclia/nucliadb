@@ -46,8 +46,8 @@ use crate::{Settings, metadata::*};
 #[cfg(feature = "telemetry")]
 use crate::telemetry;
 
-pub async fn run(
-    settings: Settings,
+pub async fn run<DB: MetadataDb>(
+    settings: Settings<DB>,
     shutdown: CancellationToken,
     nats_client: Option<async_nats::Client>,
 ) -> anyhow::Result<()> {
@@ -64,14 +64,14 @@ pub async fn run(
     }
 }
 
-pub struct IndexerServer {
-    meta: NidxMetadata,
+pub struct IndexerServer<DB: MetadataDb = sqlx::Postgres> {
+    meta: NidxMetadata<DB>,
     indexer_storage: Arc<DynObjectStore>,
     segment_storage: Arc<DynObjectStore>,
 }
 
-impl IndexerServer {
-    pub fn new(settings: Settings) -> anyhow::Result<Self> {
+impl<DB: MetadataDb> IndexerServer<DB> {
+    pub fn new(settings: Settings<DB>) -> anyhow::Result<Self> {
         let meta = settings.metadata.clone();
 
         let indexer_settings = settings.indexer.as_ref().ok_or(anyhow!("Indexer settings required"))?;
@@ -93,7 +93,7 @@ impl IndexerServer {
 }
 
 #[tonic::async_trait]
-impl NidxIndexer for IndexerServer {
+impl<DB: MetadataDb> NidxIndexer for IndexerServer<DB> {
     async fn index(&self, request: tonic::Request<IndexMessage>) -> tonic::Result<tonic::Response<OpStatus>> {
         let msg = request.into_inner();
 
@@ -118,8 +118,8 @@ impl NidxIndexer for IndexerServer {
     }
 }
 
-pub async fn run_nats(
-    settings: Settings,
+pub async fn run_nats<DB: MetadataDb>(
+    settings: Settings<DB>,
     shutdown: CancellationToken,
     nats_client: async_nats::Client,
 ) -> anyhow::Result<()> {
@@ -251,8 +251,8 @@ pub async fn run_nats(
     Ok(())
 }
 
-pub async fn process_index_message(
-    meta: &NidxMetadata,
+pub async fn process_index_message<DB: MetadataDb>(
+    meta: &NidxMetadata<DB>,
     indexer_storage: Arc<DynObjectStore>,
     segment_storage: Arc<DynObjectStore>,
     work_path: &Path,
@@ -269,13 +269,18 @@ pub async fn process_index_message(
 }
 
 #[instrument(skip(meta))]
-pub async fn delete_resource(meta: &NidxMetadata, shard_id: &str, resource: String, seq: Seq) -> anyhow::Result<()> {
+pub async fn delete_resource<DB: MetadataDb>(
+    meta: &NidxMetadata<DB>,
+    shard_id: &str,
+    resource: String,
+    seq: Seq,
+) -> anyhow::Result<()> {
     let shard_id = Uuid::parse_str(shard_id)?;
     let indexes = Index::for_shard(&meta.pool, shard_id).await?;
 
     let mut tx = meta.transaction().await?;
     for index in &indexes {
-        Deletion::create(&mut *tx, index.id, seq, std::slice::from_ref(&resource)).await?;
+        Deletion::create(&mut tx, index.id, seq, std::slice::from_ref(&resource)).await?;
     }
     tx.commit().await?;
     Index::updated_many(&meta.pool, &indexes.iter().map(|i| i.id).collect::<Vec<_>>()).await?;
@@ -295,8 +300,8 @@ pub async fn download_message(storage: Arc<DynObjectStore>, storage_key: &str) -
 type IndexingResult = (IndexId, Option<(Segment, usize)>, Vec<String>);
 
 #[instrument(skip_all, fields(shard_id = shard_id))]
-pub async fn index_resource(
-    meta: &NidxMetadata,
+pub async fn index_resource<DB: MetadataDb>(
+    meta: &NidxMetadata<DB>,
     storage: Arc<DynObjectStore>,
     work_path: &Path,
     shard_id: &str,
@@ -359,11 +364,11 @@ pub async fn index_resource(
     for (index_id, segment_result, deletions) in results?.into_iter() {
         let mut update_index = false;
         if let Some((segment, size)) = segment_result {
-            segment.mark_ready(&mut *tx, size as i64).await?;
+            segment.mark_ready(&mut tx, size as i64).await?;
             update_index = true;
         }
         if !deletions.is_empty() {
-            Deletion::create(&mut *tx, index_id, seq, &deletions).await?;
+            Deletion::create(&mut tx, index_id, seq, &deletions).await?;
             update_index = true;
         }
         if update_index {

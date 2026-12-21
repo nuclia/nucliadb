@@ -20,10 +20,10 @@ use uuid::Uuid;
 
 use crate::NidxMetadata;
 use crate::errors::{NidxError, NidxResult};
-use crate::metadata::{Index, IndexConfig, IndexKind, MergeJob, Segment, Shard};
+use crate::metadata::{Index, IndexConfig, IndexKind, MergeJob, MetadataDb, Segment, Shard};
 
-pub async fn create_shard(
-    meta: &NidxMetadata,
+pub async fn create_shard<DB: MetadataDb>(
+    meta: &NidxMetadata<DB>,
     kbid: Uuid,
     vector_configs: Vec<(String, VectorConfig)>,
     _features: HashSet<&str>,
@@ -33,13 +33,13 @@ pub async fn create_shard(
     }
 
     let mut tx = meta.transaction().await?;
-    let shard = Shard::create(&mut *tx, kbid).await?;
-    Index::create(&mut *tx, shard.id, "text", IndexConfig::new_text()).await?;
-    Index::create(&mut *tx, shard.id, "paragraph", IndexConfig::new_paragraph()).await?;
-    Index::create(&mut *tx, shard.id, "relation", IndexConfig::new_relation()).await?;
-    Index::create(&mut *tx, shard.id, "json", IndexConfig::new_json()).await?;
+    let shard = Shard::create(&mut tx, kbid).await?;
+    Index::create(&mut tx, shard.id, "text", IndexConfig::new_text()).await?;
+    Index::create(&mut tx, shard.id, "paragraph", IndexConfig::new_paragraph()).await?;
+    Index::create(&mut tx, shard.id, "relation", IndexConfig::new_relation()).await?;
+    Index::create(&mut tx, shard.id, "json", IndexConfig::new_json()).await?;
     for (vectorset_id, config) in vector_configs.into_iter() {
-        Index::create(&mut *tx, shard.id, &vectorset_id, config.into()).await?;
+        Index::create(&mut tx, shard.id, &vectorset_id, config.into()).await?;
     }
     tx.commit().await?;
 
@@ -49,30 +49,34 @@ pub async fn create_shard(
 /// Mark a shard, its indexes and segments for eventual deletion. Delete merge
 /// jobs scheduled for its indexes, as we don't want to keep working on it.
 /// Segment deletions will be purged eventually by the worker.
-pub async fn delete_shard(meta: &NidxMetadata, shard_id: Uuid) -> NidxResult<()> {
+pub async fn delete_shard<DB: MetadataDb>(meta: &NidxMetadata<DB>, shard_id: Uuid) -> NidxResult<()> {
     let mut tx = meta.transaction().await?;
-    let shard = match Shard::get(&mut *tx, shard_id).await {
+    let shard = match Shard::get(&mut tx, shard_id).await {
         Ok(shard) => shard,
         Err(sqlx::error::Error::RowNotFound) => return Ok(()),
         Err(e) => return Err(e.into()),
     };
 
-    for index in shard.indexes(&mut *tx).await?.into_iter() {
-        MergeJob::delete_many_by_index(&mut *tx, index.id).await?;
-        Segment::mark_delete_by_index(&mut *tx, index.id).await?;
-        index.mark_delete(&mut *tx).await?;
+    for index in shard.indexes(&mut tx).await?.into_iter() {
+        MergeJob::delete_many_by_index(&mut tx, index.id).await?;
+        Segment::mark_delete_by_index(&mut tx, index.id).await?;
+        index.mark_delete(&mut tx).await?;
     }
 
-    shard.mark_delete(&mut *tx).await?;
+    shard.mark_delete(&mut tx).await?;
     tx.commit().await?;
 
     Ok(())
 }
 
-pub async fn delete_vectorset(meta: &NidxMetadata, shard_id: Uuid, vectorset: &str) -> NidxResult<()> {
+pub async fn delete_vectorset<DB: MetadataDb>(
+    meta: &NidxMetadata<DB>,
+    shard_id: Uuid,
+    vectorset: &str,
+) -> NidxResult<()> {
     let mut tx = meta.transaction().await?;
 
-    let count = Index::for_shard(&mut *tx, shard_id)
+    let count = Index::for_shard(&mut tx, shard_id)
         .await?
         .iter()
         .filter(|i| i.kind == IndexKind::Vector)
@@ -81,10 +85,10 @@ pub async fn delete_vectorset(meta: &NidxMetadata, shard_id: Uuid, vectorset: &s
         return Err(NidxError::InvalidRequest("Can't delete the last vectorset".to_string()));
     }
 
-    let index = Index::find(&mut *tx, shard_id, IndexKind::Vector, vectorset).await?;
-    MergeJob::delete_many_by_index(&mut *tx, index.id).await?;
-    Segment::mark_delete_by_index(&mut *tx, index.id).await?;
-    index.mark_delete(&mut *tx).await?;
+    let index = Index::find(&mut tx, shard_id, IndexKind::Vector, vectorset).await?;
+    MergeJob::delete_many_by_index(&mut tx, index.id).await?;
+    Segment::mark_delete_by_index(&mut tx, index.id).await?;
+    index.mark_delete(&mut tx).await?;
 
     tx.commit().await?;
 
@@ -94,7 +98,10 @@ pub async fn delete_vectorset(meta: &NidxMetadata, shard_id: Uuid, vectorset: &s
 /// Configure pre-warm for multiple shards. If at some point we have more things
 /// to configure, don't hesitate to replace the bool for a struct and rename
 /// this to configure_shards or whatever
-pub async fn configure_prewarm(meta: &NidxMetadata, shard_configs: HashMap<Uuid, bool>) -> NidxResult<()> {
+pub async fn configure_prewarm<DB: MetadataDb>(
+    meta: &NidxMetadata<DB>,
+    shard_configs: HashMap<Uuid, bool>,
+) -> NidxResult<()> {
     // REVIEW: accessing the JSON value here breaks an abstraction, but
     // using a transaction and one update per index is costly. We prefer the
     // slow query rather than breaking the abstraction although there's
@@ -103,28 +110,16 @@ pub async fn configure_prewarm(meta: &NidxMetadata, shard_configs: HashMap<Uuid,
     let mut tx = meta.transaction().await.map_err(NidxError::from)?;
 
     let shard_ids: Vec<Uuid> = shard_configs.keys().cloned().collect();
-    let kind = IndexKind::Vector;
-    let indexes: Vec<Index> = sqlx::query_as!(
-        Index,
-        r#"SELECT indexes.id, shard_id, kind as "kind: IndexKind", name, configuration, updated_at, indexes.deleted_at
-               FROM indexes
-               JOIN shards ON indexes.shard_id = shards.id
-               WHERE shard_id = ANY($1) AND indexes.kind = $2
-               FOR UPDATE
-            "#,
-        &shard_ids,
-        kind as IndexKind,
-    )
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(NidxError::from)?;
+    let indexes = Index::for_shards_by_kind_for_update(&mut tx, &shard_ids, IndexKind::Vector)
+        .await
+        .map_err(NidxError::from)?;
 
     for index in indexes {
         let prewarm = *shard_configs.get(&index.shard_id).unwrap();
         let mut config = index.config::<VectorConfig>().unwrap();
         if prewarm != config.prewarm {
             config.prewarm = prewarm;
-            Index::update_config(&mut *tx, &index.id, IndexConfig::from(config))
+            Index::update_config(&mut tx, &index.id, IndexConfig::from(config))
                 .await
                 .map_err(NidxError::from)?;
         }

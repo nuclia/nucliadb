@@ -13,7 +13,7 @@
 // limitations under the License.
 //
 
-use std::{any::TypeId, path::PathBuf};
+use std::{any::TypeId, future::Future, path::PathBuf, time::Duration};
 
 use anyhow::anyhow;
 use nidx_relation::RelationConfig;
@@ -22,12 +22,12 @@ use nidx_vector::config::VectorConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::Map;
 use sqlx::{
-    self, Executor, Postgres,
+    self, Acquire, ColumnIndex, Decode, QueryBuilder, Row, Type,
     types::{JsonValue, time::PrimitiveDateTime},
 };
 use uuid::Uuid;
 
-use super::segment::Segment;
+use super::{MetadataDb, segment::Segment, with_db};
 
 #[derive(sqlx::Type, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 #[sqlx(type_name = "index_kind", rename_all = "snake_case")]
@@ -70,6 +70,31 @@ pub struct Index {
     pub deleted_at: Option<PrimitiveDateTime>,
 }
 
+impl<'r, R: Row> sqlx::FromRow<'r, R> for Index
+where
+    &'static str: ColumnIndex<R>,
+    IndexId: Type<R::Database> + Decode<'r, R::Database>,
+    Uuid: Type<R::Database> + Decode<'r, R::Database>,
+    IndexKind: Type<R::Database> + Decode<'r, R::Database>,
+    String: Type<R::Database> + Decode<'r, R::Database>,
+    Option<JsonValue>: Type<R::Database> + Decode<'r, R::Database>,
+    PrimitiveDateTime: Type<R::Database> + Decode<'r, R::Database>,
+    Option<PrimitiveDateTime>: Type<R::Database> + Decode<'r, R::Database>,
+{
+    fn from_row(row: &'r R) -> sqlx::Result<Self> {
+        let configuration: Option<JsonValue> = row.try_get("configuration")?;
+        Ok(Self {
+            id: row.try_get("id")?,
+            shard_id: row.try_get("shard_id")?,
+            kind: row.try_get("kind")?,
+            name: row.try_get("name")?,
+            configuration: configuration.unwrap_or(JsonValue::Null),
+            updated_at: row.try_get("updated_at")?,
+            deleted_at: row.try_get("deleted_at")?,
+        })
+    }
+}
+
 pub enum IndexConfig {
     Text(TextConfig),
     Paragraph(()),
@@ -81,187 +106,302 @@ pub enum IndexConfig {
 }
 
 impl Index {
-    pub async fn create(
-        meta: impl Executor<'_, Database = Postgres>,
+    pub fn create<'a, 'c, DB: MetadataDb>(
+        meta: impl Acquire<'c, Database = DB> + Send + 'a,
         shard_id: Uuid,
-        name: &str,
+        name: &'a str,
         config: IndexConfig,
-    ) -> Result<Index, anyhow::Error> {
-        let kind = config.kind();
-        let json_config = serde_json::to_value(&config)?;
-        let inserted = sqlx::query!(
-            r#"INSERT INTO indexes (shard_id, kind, name, configuration)
-               VALUES ($1, $2, $3, $4)
-               RETURNING id AS "id: IndexId", updated_at"#,
-            shard_id,
-            kind as IndexKind,
-            name,
-            json_config,
-        )
-        .fetch_one(meta)
-        .await?;
-        Ok(Index {
-            id: inserted.id,
-            shard_id,
-            kind,
-            name: name.to_owned(),
-            configuration: json_config,
-            updated_at: inserted.updated_at,
-            deleted_at: None,
-        })
+    ) -> impl Future<Output = Result<Index, anyhow::Error>> + Send + 'a {
+        async move {
+            let kind = config.kind();
+            let json_config = serde_json::to_value(&config)?;
+            let (id, updated_at): (IndexId, PrimitiveDateTime) = with_db!(DB, meta, |Db, conn| {
+                let mut qb = QueryBuilder::<Db>::new(
+                    "INSERT INTO indexes (shard_id, kind, name, configuration, updated_at) VALUES (",
+                );
+                qb.push_bind(shard_id)
+                    .push(", ")
+                    .push_bind(kind)
+                    .push(", ")
+                    .push_bind(name)
+                    .push(", ")
+                    .push_bind(&json_config)
+                    .push(", ");
+                Db::push_now(&mut qb);
+                qb.push(") RETURNING id, updated_at");
+                qb.build_query_as().fetch_one(conn).await?
+            });
+            Ok(Index {
+                id,
+                shard_id,
+                kind,
+                name: name.to_owned(),
+                configuration: json_config,
+                updated_at,
+                deleted_at: None,
+            })
+        }
     }
 
-    pub async fn get(meta: impl Executor<'_, Database = Postgres>, id: IndexId) -> sqlx::Result<Index> {
-        sqlx::query_as!(
-            Index,
-            r#"SELECT id, shard_id, kind as "kind: IndexKind", name, configuration, updated_at, deleted_at
-               FROM indexes
-               WHERE id = $1 AND deleted_at IS NULL"#,
-            id as IndexId
-        )
-        .fetch_one(meta)
-        .await
+    pub fn get<'a, 'c, DB: MetadataDb>(
+        meta: impl Acquire<'c, Database = DB> + Send + 'a,
+        id: IndexId,
+    ) -> impl Future<Output = sqlx::Result<Index>> + Send + 'a {
+        async move {
+            with_db!(DB, meta, |Db, conn| {
+                sqlx::query_as::<Db, Index>(
+                    "SELECT id, shard_id, kind, name, configuration, updated_at, deleted_at
+                     FROM indexes
+                     WHERE id = $1 AND deleted_at IS NULL",
+                )
+                .bind(id)
+                .fetch_one(conn)
+                .await
+            })
+        }
     }
 
-    pub async fn get_many(meta: impl Executor<'_, Database = Postgres>, ids: &[&IndexId]) -> sqlx::Result<Vec<Index>> {
-        sqlx::query_as!(
-            Index,
-            r#"SELECT id, shard_id, kind as "kind: IndexKind", name, configuration, updated_at, deleted_at
-               FROM indexes
-               WHERE id = ANY($1) AND deleted_at IS NULL"#,
-            ids as &[&IndexId]
-        )
-        .fetch_all(meta)
-        .await
+    pub fn get_many<'a, 'c, DB: MetadataDb>(
+        meta: impl Acquire<'c, Database = DB> + Send + 'a,
+        ids: &'a [&'a IndexId],
+    ) -> impl Future<Output = sqlx::Result<Vec<Index>>> + Send + 'a {
+        async move {
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let ids: Vec<i64> = ids.iter().map(|id| id.sql()).collect();
+            with_db!(DB, meta, |Db, conn| {
+                let mut qb = QueryBuilder::<Db>::new(
+                    "SELECT id, shard_id, kind, name, configuration, updated_at, deleted_at
+                     FROM indexes
+                     WHERE id",
+                );
+                Db::push_in_i64(&mut qb, ids);
+                qb.push(" AND deleted_at IS NULL");
+                qb.build_query_as::<Index>().fetch_all(conn).await
+            })
+        }
     }
 
-    pub async fn find(
-        meta: impl Executor<'_, Database = Postgres>,
+    pub fn find<'a, 'c, DB: MetadataDb>(
+        meta: impl Acquire<'c, Database = DB> + Send + 'a,
         shard_id: Uuid,
         kind: IndexKind,
-        name: &str,
-    ) -> sqlx::Result<Index> {
-        sqlx::query_as!(
-            Index,
-            r#"SELECT id, shard_id, kind as "kind: IndexKind", name, configuration, updated_at, deleted_at
-               FROM indexes
-               WHERE shard_id = $1 AND kind = $2 AND name = $3 AND deleted_at IS NULL"#,
-            shard_id,
-            kind as IndexKind,
-            name
-        )
-        .fetch_one(meta)
-        .await
+        name: &'a str,
+    ) -> impl Future<Output = sqlx::Result<Index>> + Send + 'a {
+        async move {
+            with_db!(DB, meta, |Db, conn| {
+                sqlx::query_as::<Db, Index>(
+                    "SELECT id, shard_id, kind, name, configuration, updated_at, deleted_at
+                     FROM indexes
+                     WHERE shard_id = $1 AND kind = $2 AND name = $3 AND deleted_at IS NULL",
+                )
+                .bind(shard_id)
+                .bind(kind)
+                .bind(name)
+                .fetch_one(conn)
+                .await
+            })
+        }
     }
 
-    pub async fn for_shard(meta: impl Executor<'_, Database = Postgres>, shard_id: Uuid) -> sqlx::Result<Vec<Index>> {
-        sqlx::query_as!(
-            Index,
-            r#"SELECT id, shard_id, kind as "kind: IndexKind", name, configuration, updated_at, deleted_at
-               FROM indexes
-               WHERE shard_id = $1 AND deleted_at IS NULL"#,
-            shard_id
-        )
-        .fetch_all(meta)
-        .await
+    pub fn for_shard<'a, 'c, DB: MetadataDb>(
+        meta: impl Acquire<'c, Database = DB> + Send + 'a,
+        shard_id: Uuid,
+    ) -> impl Future<Output = sqlx::Result<Vec<Index>>> + Send + 'a {
+        async move {
+            with_db!(DB, meta, |Db, conn| {
+                sqlx::query_as::<Db, Index>(
+                    "SELECT id, shard_id, kind, name, configuration, updated_at, deleted_at
+                     FROM indexes
+                     WHERE shard_id = $1 AND deleted_at IS NULL",
+                )
+                .bind(shard_id)
+                .fetch_all(conn)
+                .await
+            })
+        }
     }
 
-    pub async fn for_shards(
-        meta: impl Executor<'_, Database = Postgres>,
-        shard_ids: &[Uuid],
-    ) -> sqlx::Result<Vec<Index>> {
-        sqlx::query_as!(
-            Index,
-            r#"SELECT id, shard_id, kind as "kind: IndexKind", name, configuration, updated_at, deleted_at
-               FROM indexes
-               WHERE shard_id = ANY($1) AND deleted_at IS NULL"#,
-            shard_ids
-        )
-        .fetch_all(meta)
-        .await
+    pub fn for_shards<'a, 'c, DB: MetadataDb>(
+        meta: impl Acquire<'c, Database = DB> + Send + 'a,
+        shard_ids: &'a [Uuid],
+    ) -> impl Future<Output = sqlx::Result<Vec<Index>>> + Send + 'a {
+        async move {
+            if shard_ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let shard_ids = shard_ids.to_vec();
+            with_db!(DB, meta, |Db, conn| {
+                let mut qb = QueryBuilder::<Db>::new(
+                    "SELECT id, shard_id, kind, name, configuration, updated_at, deleted_at
+                     FROM indexes
+                     WHERE shard_id",
+                );
+                Db::push_in_uuids(&mut qb, shard_ids);
+                qb.push(" AND deleted_at IS NULL");
+                qb.build_query_as::<Index>().fetch_all(conn).await
+            })
+        }
     }
 
     /// Mark indexes as updated. If there is a transaction already updating the index (holding a lock), it will skip
     /// the update since it's already being updated by another transaction. This means this function should be called
     /// after the changes it made are committed, in another transaction.
-    pub async fn updated_many(meta: impl Executor<'_, Database = Postgres>, index_id: &[IndexId]) -> sqlx::Result<()> {
-        sqlx::query!(
-            "UPDATE indexes SET updated_at = NOW() WHERE id IN (
-                SELECT id FROM indexes WHERE id = ANY ($1) FOR NO KEY UPDATE SKIP LOCKED
-            )",
-            index_id as &[IndexId]
-        )
-        .execute(meta)
-        .await?;
-        Ok(())
+    pub fn updated_many<'a, 'c, DB: MetadataDb>(
+        meta: impl Acquire<'c, Database = DB> + Send + 'a,
+        index_id: &'a [IndexId],
+    ) -> impl Future<Output = sqlx::Result<()>> + Send + 'a {
+        async move {
+            let mut conn = meta.acquire().await?;
+            DB::index_updated_many(&mut *conn, index_id).await
+        }
     }
 
-    pub async fn update_config(
-        meta: impl Executor<'_, Database = Postgres>,
-        index_id: &IndexId,
+    pub fn update_config<'a, 'c, DB: MetadataDb>(
+        meta: impl Acquire<'c, Database = DB> + Send + 'a,
+        index_id: &'a IndexId,
         config: IndexConfig,
-    ) -> Result<(), anyhow::Error> {
-        let json_config = serde_json::to_value(&config)?;
-        sqlx::query!(
-            "UPDATE indexes SET configuration = $1, updated_at = NOW() WHERE id = $2",
-            json_config,
-            index_id as &IndexId,
-        )
-        .execute(meta)
-        .await?;
-        Ok(())
+    ) -> impl Future<Output = Result<(), anyhow::Error>> + Send + 'a {
+        async move {
+            let json_config = serde_json::to_value(&config)?;
+            let index_id = *index_id;
+            with_db!(DB, meta, |Db, conn| {
+                let mut qb = QueryBuilder::<Db>::new("UPDATE indexes SET configuration = ");
+                qb.push_bind(json_config).push(", updated_at = ");
+                Db::push_now(&mut qb);
+                qb.push(" WHERE id = ").push_bind(index_id);
+                qb.build().execute(conn).await?;
+            });
+            Ok(())
+        }
     }
 
-    pub async fn recently_updated(
-        meta: impl Executor<'_, Database = Postgres>,
-        shards: &Vec<Uuid>,
+    pub fn recently_updated<'a, 'c, DB: MetadataDb>(
+        meta: impl Acquire<'c, Database = DB> + Send + 'a,
+        shards: &'a [Uuid],
         newer_than: PrimitiveDateTime,
-    ) -> sqlx::Result<Vec<Index>> {
-        sqlx::query_as!(
-            Index,
-            r#"SELECT id, shard_id, kind as "kind: IndexKind", name, configuration, updated_at, deleted_at
-               FROM indexes
-               WHERE shard_id = ANY($1)
-               AND updated_at > $2
-               AND deleted_at IS NULL
-               ORDER BY updated_at"#,
-            shards,
-            newer_than
-        )
-        .fetch_all(meta)
-        .await
+    ) -> impl Future<Output = sqlx::Result<Vec<Index>>> + Send + 'a {
+        async move {
+            if shards.is_empty() {
+                return Ok(Vec::new());
+            }
+            let shards = shards.to_vec();
+            with_db!(DB, meta, |Db, conn| {
+                let mut qb = QueryBuilder::<Db>::new(
+                    "SELECT id, shard_id, kind, name, configuration, updated_at, deleted_at
+                     FROM indexes
+                     WHERE shard_id",
+                );
+                Db::push_in_uuids(&mut qb, shards);
+                qb.push(" AND updated_at > ")
+                    .push_bind(newer_than)
+                    .push(" AND deleted_at IS NULL ORDER BY updated_at");
+                qb.build_query_as::<Index>().fetch_all(conn).await
+            })
+        }
     }
 
-    pub async fn mark_delete(&self, meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<()> {
-        sqlx::query!(
-            "UPDATE indexes SET deleted_at = NOW(), name = name || '-deleted-' || gen_random_uuid() WHERE id = $1",
-            self.id as IndexId
-        )
-        .execute(meta)
-        .await?;
-        Ok(())
+    pub fn for_shards_by_kind_for_update<'a, 'c, DB: MetadataDb>(
+        meta: impl Acquire<'c, Database = DB> + Send + 'a,
+        shard_ids: &'a [Uuid],
+        kind: IndexKind,
+    ) -> impl Future<Output = sqlx::Result<Vec<Index>>> + Send + 'a {
+        async move {
+            let mut conn = meta.acquire().await?;
+            DB::indexes_for_shards_by_kind_for_update(&mut *conn, shard_ids, kind).await
+        }
     }
 
-    pub async fn delete(&self, meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<()> {
-        sqlx::query!("DELETE FROM indexes WHERE id = $1", self.id as IndexId)
-            .execute(meta)
-            .await?;
-        Ok(())
+    pub fn sync_delay<'a, 'c, DB: MetadataDb>(
+        meta: impl Acquire<'c, Database = DB> + Send + 'a,
+        selected_shards: &'a [Uuid],
+        last_updated_at: PrimitiveDateTime,
+        failed_index_ids: &'a [IndexId],
+    ) -> impl Future<Output = sqlx::Result<Duration>> + Send + 'a {
+        async move {
+            let mut conn = meta.acquire().await?;
+            DB::sync_delay(&mut *conn, selected_shards, last_updated_at, failed_index_ids).await
+        }
     }
 
-    pub async fn marked_to_delete(meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<Vec<Index>> {
-        sqlx::query_as!(
-            Index,
-            r#"SELECT id, shard_id, kind as "kind: IndexKind", name, configuration, updated_at, deleted_at
-               FROM indexes
-               WHERE deleted_at IS NOT NULL"#,
-        )
-        .fetch_all(meta)
-        .await
+    pub fn mark_delete<'a, 'c, DB: MetadataDb>(
+        &'a self,
+        meta: impl Acquire<'c, Database = DB> + Send + 'a,
+    ) -> impl Future<Output = sqlx::Result<()>> + Send + 'a {
+        async move {
+            let suffix = format!("-deleted-{}", Uuid::new_v4());
+            let id = self.id;
+            with_db!(DB, meta, |Db, conn| {
+                let mut qb = QueryBuilder::<Db>::new("UPDATE indexes SET deleted_at = ");
+                Db::push_now(&mut qb);
+                qb.push(", name = name || ")
+                    .push_bind(suffix)
+                    .push(" WHERE id = ")
+                    .push_bind(id);
+                qb.build().execute(conn).await?;
+                Ok(())
+            })
+        }
     }
 
-    pub async fn segments(&self, meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<Vec<Segment>> {
-        Segment::in_index(meta, self.id).await
+    pub fn delete<'a, 'c, DB: MetadataDb>(
+        &'a self,
+        meta: impl Acquire<'c, Database = DB> + Send + 'a,
+    ) -> impl Future<Output = sqlx::Result<()>> + Send + 'a {
+        async move {
+            let id = self.id;
+            with_db!(DB, meta, |_Db, conn| {
+                sqlx::query("DELETE FROM indexes WHERE id = $1")
+                    .bind(id)
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        }
+    }
+
+    pub fn marked_to_delete<'a, 'c, DB: MetadataDb>(
+        meta: impl Acquire<'c, Database = DB> + Send + 'a,
+    ) -> impl Future<Output = sqlx::Result<Vec<Index>>> + Send + 'a {
+        async move {
+            with_db!(DB, meta, |Db, conn| {
+                sqlx::query_as::<Db, Index>(
+                    "SELECT id, shard_id, kind, name, configuration, updated_at, deleted_at
+                     FROM indexes
+                     WHERE deleted_at IS NOT NULL",
+                )
+                .fetch_all(conn)
+                .await
+            })
+        }
+    }
+
+    pub fn purge_deleted<'a, 'c, DB: MetadataDb>(
+        meta: impl Acquire<'c, Database = DB> + Send + 'a,
+    ) -> impl Future<Output = sqlx::Result<()>> + Send + 'a {
+        async move {
+            with_db!(DB, meta, |_Db, conn| {
+                sqlx::query(
+                    "DELETE FROM indexes
+                     WHERE (
+                         deleted_at IS NOT NULL
+                         AND NOT EXISTS(SELECT 1 FROM segments WHERE index_id = indexes.id)
+                         AND NOT EXISTS(SELECT 1 FROM deletions WHERE index_id = indexes.id)
+                     )",
+                )
+                .execute(conn)
+                .await?;
+                Ok(())
+            })
+        }
+    }
+
+    pub fn segments<'a, 'c, DB: MetadataDb>(
+        &'a self,
+        meta: impl Acquire<'c, Database = DB> + Send + 'a,
+    ) -> impl Future<Output = sqlx::Result<Vec<Segment>>> + Send + 'a {
+        Segment::in_index(meta, self.id)
     }
 
     pub fn config<T: for<'de> Deserialize<'de> + 'static>(&self) -> anyhow::Result<T> {

@@ -17,7 +17,9 @@ use clap::Parser;
 use nidx::{
     Settings, api,
     control::{ControlRequest, ControlServer, control_client},
-    indexer, metrics, scheduler, searcher,
+    indexer,
+    metadata::MetadataDb,
+    metrics, scheduler, searcher,
     settings::{EnvSettings, IndexerSettings},
     telemetry,
     tool::{ToolCommand, run_tool},
@@ -101,7 +103,20 @@ fn main() -> anyhow::Result<()> {
 async fn do_main(env_settings: EnvSettings, components: Vec<Component>) -> anyhow::Result<()> {
     telemetry::init(&env_settings.telemetry)?;
 
-    let settings = Settings::from_env_settings(env_settings).await?;
+    #[cfg(feature = "sqlite")]
+    if env_settings
+        .metadata
+        .as_ref()
+        .is_some_and(|m| nidx::metadata::is_sqlite_url(&m.database_url))
+    {
+        return run_components::<sqlx::Sqlite>(env_settings, components).await;
+    }
+
+    run_components::<sqlx::Postgres>(env_settings, components).await
+}
+
+async fn run_components<DB: MetadataDb>(env_settings: EnvSettings, components: Vec<Component>) -> anyhow::Result<()> {
+    let settings = Settings::<DB>::from_env_settings(env_settings).await?;
     let mut metrics = Registry::with_prefix("nidx");
     metrics::common::register(&mut metrics);
 

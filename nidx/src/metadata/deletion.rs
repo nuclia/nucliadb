@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
-use sqlx::{self, Executor, Postgres};
+use std::future::Future;
+
+use sqlx::{self, Acquire};
 
 use nidx_types::Seq;
 
-use super::IndexId;
+use super::{IndexId, MetadataDb, with_db};
 
 pub struct Deletion {
     pub index_id: IndexId,
@@ -25,35 +27,67 @@ pub struct Deletion {
 }
 
 impl Deletion {
-    pub async fn create(
-        meta: impl Executor<'_, Database = Postgres>,
+    pub fn create<'a, 'c, DB: MetadataDb>(
+        meta: impl Acquire<'c, Database = DB> + Send + 'a,
         index_id: IndexId,
         seq: Seq,
-        keys: &[String],
-    ) -> Result<Deletion, sqlx::Error> {
-        sqlx::query_as!(
-            Deletion,
-            "INSERT INTO deletions (index_id, seq, keys) VALUES ($1, $2, $3) RETURNING *",
-            index_id as IndexId,
-            i64::from(&seq),
-            keys
-        )
-        .fetch_one(meta)
-        .await
+        keys: &'a [String],
+    ) -> impl Future<Output = Result<Deletion, sqlx::Error>> + Send + 'a {
+        async move {
+            let mut conn = meta.acquire().await?;
+            DB::create_deletion(&mut *conn, index_id, seq, keys).await
+        }
     }
 
-    pub async fn for_index_and_seq(
-        meta: impl Executor<'_, Database = Postgres>,
+    pub fn for_index_and_seq<'a, 'c, DB: MetadataDb>(
+        meta: impl Acquire<'c, Database = DB> + Send + 'a,
         index_id: IndexId,
         seq: Seq,
-    ) -> Result<Vec<Deletion>, sqlx::Error> {
-        sqlx::query_as!(
-            Deletion,
-            "SELECT * FROM deletions WHERE index_id = $1 AND seq <= $2 ORDER BY seq ASC",
-            index_id as IndexId,
-            i64::from(&seq)
-        )
-        .fetch_all(meta)
-        .await
+    ) -> impl Future<Output = Result<Vec<Deletion>, sqlx::Error>> + Send + 'a {
+        async move {
+            let mut conn = meta.acquire().await?;
+            DB::deletions_for_index_and_seq(&mut *conn, index_id, seq).await
+        }
+    }
+
+    /// Purge deletions that don't apply to any active segment and won't apply to any
+    /// segment pending to process.
+    pub fn purge_obsolete<'a, 'c, DB: MetadataDb>(
+        meta: impl Acquire<'c, Database = DB> + Send + 'a,
+        oldest_pending_seq: i64,
+    ) -> impl Future<Output = sqlx::Result<()>> + Send + 'a {
+        async move {
+            with_db!(DB, meta, |_Db, conn| {
+                sqlx::query(
+                    "DELETE FROM deletions
+                     WHERE seq <= $1
+                     AND seq <= (
+                         SELECT MIN(seq) FROM segments
+                         WHERE segments.index_id = deletions.index_id
+                         AND segments.delete_at IS NULL
+                     )",
+                )
+                .bind(oldest_pending_seq)
+                .execute(conn)
+                .await?;
+                Ok(())
+            })
+        }
+    }
+
+    /// Purge deletions for indexes marked to delete.
+    pub fn purge_for_deleted_indexes<'a, 'c, DB: MetadataDb>(
+        meta: impl Acquire<'c, Database = DB> + Send + 'a,
+    ) -> impl Future<Output = sqlx::Result<()>> + Send + 'a {
+        async move {
+            with_db!(DB, meta, |_Db, conn| {
+                sqlx::query(
+                    "DELETE FROM deletions WHERE index_id IN (SELECT id FROM indexes WHERE deleted_at IS NOT NULL)",
+                )
+                .execute(conn)
+                .await?;
+                Ok(())
+            })
+        }
     }
 }

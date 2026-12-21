@@ -19,12 +19,18 @@ use futures::StreamExt;
 use object_store::DynObjectStore;
 use tracing::*;
 
-use crate::{NidxMetadata, metadata::Segment};
+use crate::{
+    NidxMetadata,
+    metadata::{Deletion, Index, MetadataDb, Segment, Shard},
+};
 
 /// Purge segments that have not been ready for a while:
 /// - Uploads that failed
 /// - Recent deletions
-pub async fn purge_segments(meta: &NidxMetadata, storage: &Arc<DynObjectStore>) -> anyhow::Result<()> {
+pub async fn purge_segments<DB: MetadataDb>(
+    meta: &NidxMetadata<DB>,
+    storage: &Arc<DynObjectStore>,
+) -> anyhow::Result<()> {
     let deleted_segments = Segment::marked_as_deleted(&meta.pool).await?;
     let paths: Vec<_> = deleted_segments.iter().map(|sid| Ok(sid.storage_key())).collect();
     let results = storage
@@ -44,63 +50,16 @@ pub async fn purge_segments(meta: &NidxMetadata, storage: &Arc<DynObjectStore>) 
     Ok(())
 }
 
-pub async fn purge_deletions(meta: &NidxMetadata, oldest_pending_seq: i64) -> anyhow::Result<()> {
-    // Purge deletions that don't apply to any segment and won't apply to any
-    // segment pending to process
-    sqlx::query!(
-        "WITH oldest_segments AS (
-            SELECT index_id, MIN(seq) AS seq FROM segments
-            WHERE delete_at IS NULL
-            GROUP BY index_id
-        )
-        DELETE FROM deletions USING oldest_segments
-        WHERE deletions.index_id = oldest_segments.index_id
-        AND deletions.seq <= oldest_segments.seq
-        AND deletions.seq <= $1",
-        oldest_pending_seq
-    )
-    .execute(&meta.pool)
-    .await?;
-
-    // Purge deletions for indexes marked to delete
-    sqlx::query!(
-        "WITH indexes_to_delete AS (
-             SELECT indexes.id
-             FROM indexes
-             WHERE indexes.deleted_at IS NOT NULL
-         )
-         DELETE FROM deletions USING indexes_to_delete
-         WHERE deletions.index_id = indexes_to_delete.id"
-    )
-    .execute(&meta.pool)
-    .await?;
-
+pub async fn purge_deletions<DB: MetadataDb>(meta: &NidxMetadata<DB>, oldest_pending_seq: i64) -> anyhow::Result<()> {
+    Deletion::purge_obsolete(&meta.pool, oldest_pending_seq).await?;
+    Deletion::purge_for_deleted_indexes(&meta.pool).await?;
     Ok(())
 }
 
 /// Purge shards and indexes marked to delete when it's safe to do so, i.e.,
 /// after all segments and deletions have been removed
-pub async fn purge_deleted_shards_and_indexes(meta: &NidxMetadata) -> anyhow::Result<()> {
-    sqlx::query!(
-        "DELETE FROM indexes
-         WHERE (
-             deleted_at IS NOT NULL
-             AND NOT EXISTS(SELECT 1 FROM segments WHERE index_id = indexes.id)
-             AND NOT EXISTS(SELECT 1 FROM deletions where index_id = indexes.id)
-         )"
-    )
-    .execute(&meta.pool)
-    .await?;
-
-    sqlx::query!(
-        "DELETE FROM shards
-         WHERE (
-             deleted_at IS NOT NULL
-             AND NOT EXISTS(SELECT 1 FROM indexes WHERE shard_id = shards.id)
-         )"
-    )
-    .execute(&meta.pool)
-    .await?;
-
+pub async fn purge_deleted_shards_and_indexes<DB: MetadataDb>(meta: &NidxMetadata<DB>) -> anyhow::Result<()> {
+    Index::purge_deleted(&meta.pool).await?;
+    Shard::purge_deleted(&meta.pool).await?;
     Ok(())
 }

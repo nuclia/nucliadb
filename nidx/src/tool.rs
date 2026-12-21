@@ -15,7 +15,7 @@
 
 use std::{fs::File, path::PathBuf};
 
-use crate::{Settings, import_export, settings::EnvSettings};
+use crate::{Settings, import_export, metadata::is_sqlite_url, settings::EnvSettings};
 
 #[derive(Debug, clap::Subcommand)]
 pub enum ToolCommand {
@@ -35,7 +35,12 @@ pub async fn run_tool(settings: &EnvSettings, cmd: ToolCommand) -> anyhow::Resul
 }
 
 async fn run_import(settings: &EnvSettings, file: PathBuf) -> anyhow::Result<()> {
-    let settings = Settings::from_env_settings(settings.clone()).await?;
+    if let Some(meta) = &settings.metadata
+        && is_sqlite_url(&meta.database_url)
+    {
+        anyhow::bail!("Shard import/export is only supported with the PostgreSQL metadata backend");
+    }
+    let settings = Settings::<sqlx::Postgres>::from_env_settings(settings.clone()).await?;
 
     if file.as_os_str() == "-" {
         import_export::import_shard(

@@ -49,7 +49,7 @@ use std::sync::Arc;
 use tempfile::tempdir;
 
 use crate::grpc_server::GrpcServer;
-use crate::metadata::IndexId;
+use crate::metadata::{IndexId, MetadataDb};
 use crate::metrics::searcher::REFRESH_QUEUE_LEN;
 use crate::settings::SearcherSettings;
 use crate::{NidxMetadata, Settings};
@@ -57,10 +57,10 @@ use crate::{NidxMetadata, Settings};
 pub use index_cache::IndexSearcher;
 pub use sync::SyncStatus;
 
-pub struct SyncedSearcher {
+pub struct SyncedSearcher<DB: MetadataDb = sqlx::Postgres> {
     index_cache: Arc<IndexCache>,
     sync_metadata: Arc<SyncMetadata>,
-    meta: NidxMetadata,
+    meta: NidxMetadata<DB>,
 }
 
 async fn refresher_task(mut rx: Receiver<(IndexId, bool)>, index_cache: Arc<IndexCache>) -> anyhow::Result<()> {
@@ -104,10 +104,10 @@ async fn refresher_task(mut rx: Receiver<(IndexId, bool)>, index_cache: Arc<Inde
     }
 }
 
-impl SyncedSearcher {
-    pub fn new(meta: NidxMetadata, work_dir: &Path) -> Self {
+impl<DB: MetadataDb> SyncedSearcher<DB> {
+    pub fn new(meta: NidxMetadata<DB>, work_dir: &Path) -> Self {
         let sync_metadata = Arc::new(SyncMetadata::new(work_dir.to_path_buf()));
-        let index_cache = Arc::new(IndexCache::new(sync_metadata.clone(), meta.clone()));
+        let index_cache = Arc::new(IndexCache::new(sync_metadata.clone()));
 
         Self {
             meta,
@@ -171,7 +171,7 @@ impl SyncedSearcher {
     }
 }
 
-pub async fn run(settings: Settings, shutdown: CancellationToken) -> anyhow::Result<()> {
+pub async fn run<DB: MetadataDb>(settings: Settings<DB>, shutdown: CancellationToken) -> anyhow::Result<()> {
     let searcher_settings = settings.searcher.clone().unwrap_or_default();
     let work_dir = tempdir()?;
     let work_path = match &settings.work_path {
