@@ -40,7 +40,7 @@ class Settings(DriverSettings):
     nidx_address: str | None = Field(default=None)
 
     predict_reranker_timeout: float = Field(
-        default=20.0,
+        default=60.0,
         title="Predict reranker timeout",
         description="The timeout in seconds for the Predict reranker",
     )
