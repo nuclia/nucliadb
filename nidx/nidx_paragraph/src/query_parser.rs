@@ -47,7 +47,7 @@ pub struct Parser<'a> {
 /// A parsed query containing an exact keyword query and a fallback fuzzy one.
 pub struct ParsedQuery {
     pub keyword: Box<dyn Query>,
-    pub fuzzy: Box<dyn Query>,
+    pub fuzzy: Option<Box<dyn Query>>,
     pub term_collector: SharedTermC,
 }
 
@@ -101,7 +101,7 @@ impl<'a> Parser<'a> {
                 for err in errors {
                     error!(?query, parser = "fuzzy", err);
                 }
-                q
+                Some(q)
             }
         };
 
