@@ -14,7 +14,6 @@
 //
 
 use tantivy::Term;
-use tantivy::query::AllQuery;
 use tantivy::query::BooleanQuery;
 use tantivy::query::Occur;
 use tantivy::query::Query;
@@ -53,7 +52,13 @@ pub fn parse_fuzzy_query(
     query: &[Token],
     term_collector: SharedTermC,
     last_literal_as_prefix: bool,
-) -> Result<Box<dyn Query>, FallbackQuery> {
+) -> Result<Option<Box<dyn Query>>, FallbackQuery> {
+    // A query with only quoted tokens can't provide fuzzy. Thus, we return no
+    // query
+    if query.iter().all(|q| matches!(q, Token::Quoted(_))) {
+        return Ok(None);
+    }
+
     let mut errors = vec![];
 
     let last_literal_index = if last_literal_as_prefix {
@@ -110,14 +115,18 @@ pub fn parse_fuzzy_query(
     }
 
     let q = if subqueries.is_empty() {
-        Box::new(AllQuery)
+        return Ok(None);
     } else if subqueries.len() == 1 {
         subqueries.pop().unwrap().1
     } else {
         Box::new(BooleanQuery::new(subqueries))
     };
 
-    if errors.is_empty() { Ok(q) } else { Err((q, errors)) }
+    if errors.is_empty() {
+        Ok(Some(q))
+    } else {
+        Err((q, errors))
+    }
 }
 
 #[cfg(test)]
@@ -135,6 +144,8 @@ mod tests {
         assert!(literal.len() < MIN_FUZZY_LEN);
         let query = [Token::Literal(literal.into())];
         let fuzzy = parse_fuzzy_query(&query, term_collector.clone(), false).unwrap();
+        assert!(fuzzy.is_some());
+        let fuzzy = fuzzy.unwrap();
         assert!(fuzzy.is::<TermQuery>());
         let q = fuzzy.downcast::<TermQuery>().unwrap();
         assert_eq!(q.term().value().as_str(), Some(literal));
@@ -148,6 +159,8 @@ mod tests {
         assert!(literal.len() >= MIN_FUZZY_LEN);
         let query = [Token::Literal(literal.into())];
         let fuzzy = parse_fuzzy_query(&query, term_collector.clone(), false).unwrap();
+        assert!(fuzzy.is_some());
+        let fuzzy = fuzzy.unwrap();
         assert!(fuzzy.is::<FuzzyTermQuery>());
         assert!(!fuzzy.downcast::<FuzzyTermQuery>().unwrap().is_prefix());
     }
@@ -164,10 +177,14 @@ mod tests {
         let query = [Token::Literal(literal.into())];
 
         let fuzzy = parse_fuzzy_query(&query, term_collector.clone(), false).unwrap();
+        assert!(fuzzy.is_some());
+        let fuzzy = fuzzy.unwrap();
         assert!(fuzzy.is::<FuzzyTermQuery>());
         assert!(!fuzzy.downcast::<FuzzyTermQuery>().unwrap().is_prefix());
 
         let fuzzy = parse_fuzzy_query(&query, term_collector.clone(), true).unwrap();
+        assert!(fuzzy.is_some());
+        let fuzzy = fuzzy.unwrap();
         assert!(fuzzy.is::<FuzzyTermQuery>());
         assert!(fuzzy.downcast::<FuzzyTermQuery>().unwrap().is_prefix());
 
@@ -175,6 +192,8 @@ mod tests {
 
         let query = [Token::Literal(literal.into()), Token::Literal(literal.into())];
         let fuzzy = parse_fuzzy_query(&query, term_collector.clone(), true).unwrap();
+        assert!(fuzzy.is_some());
+        let fuzzy = fuzzy.unwrap();
         assert!(fuzzy.is::<BooleanQuery>());
         let q = fuzzy.downcast::<BooleanQuery>().unwrap();
         let clauses = q.clauses();
@@ -191,11 +210,28 @@ mod tests {
         let query = [Token::Literal(literal.into())];
 
         let fuzzy = parse_fuzzy_query(&query, term_collector.clone(), false).unwrap();
+        assert!(fuzzy.is_some());
+        let fuzzy = fuzzy.unwrap();
         assert!(fuzzy.is::<FuzzyTermQuery>());
         assert!(!fuzzy.downcast::<FuzzyTermQuery>().unwrap().is_prefix());
 
         let fuzzy = parse_fuzzy_query(&query, term_collector.clone(), true).unwrap();
+        assert!(fuzzy.is_some());
+        let fuzzy = fuzzy.unwrap();
         assert!(fuzzy.is::<FuzzyTermQuery>());
         assert!(!fuzzy.downcast::<FuzzyTermQuery>().unwrap().is_prefix());
+    }
+
+    #[test]
+    fn test_fuzzy_all_quoted() {
+        let term_collector = SharedTermC::from(TermCollector::new());
+
+        let query = [Token::Quoted("my quote".into())];
+        let fuzzy = parse_fuzzy_query(&query, term_collector.clone(), false).unwrap();
+        assert!(fuzzy.is_none());
+
+        let query = [Token::Quoted("my quoted".into()), Token::Quoted("content".into())];
+        let fuzzy = parse_fuzzy_query(&query, term_collector.clone(), false).unwrap();
+        assert!(fuzzy.is_none());
     }
 }

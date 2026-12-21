@@ -30,6 +30,7 @@ pub fn parse_keyword_query<'a>(
 ) -> Result<Box<dyn Query>, FallbackQuery> {
     let mut errors = vec![];
     let mut subqueries = vec![];
+
     for item in query {
         match item {
             Token::Literal(literal) => {

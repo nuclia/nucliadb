@@ -149,7 +149,7 @@ pub fn suggest_query(
     request: &ParagraphSuggestRequest,
     prefilter: &PrefilterResult,
     schema: &ParagraphSchema,
-) -> (Box<dyn Query>, SharedTermC, Box<dyn Query>) {
+) -> (Box<dyn Query>, SharedTermC, Option<Box<dyn Query>>) {
     let query = &request.body;
     let parser = Parser::new_with_schema(schema).last_fuzzy_term_as_prefix();
     let ParsedQuery {
@@ -159,25 +159,37 @@ pub fn suggest_query(
     } = parser.parse(query);
 
     let mut originals = vec![(Occur::Must, keyword)];
-    let mut fuzzies = vec![(Occur::Must, fuzzy)];
+    let mut fuzzies = vec![];
+    let has_fuzzy = fuzzy.is_some();
+    if let Some(fuzzy) = fuzzy {
+        fuzzies.push((Occur::Must, fuzzy));
+    }
+
     let term = Term::from_field_u64(schema.repeated_in_field, 0);
     let term_query = TermQuery::new(term, IndexRecordOption::Basic);
-    fuzzies.push((Occur::Must, Box::new(term_query.clone())));
+    if has_fuzzy {
+        fuzzies.push((Occur::Must, Box::new(term_query.clone())));
+    }
     originals.push((Occur::Must, Box::new(term_query)));
 
     let filter_query = filter_query(schema, prefilter, &request.filtering_formula, request.filter_operator);
     if let Some(query) = filter_query {
         originals.push((Occur::Must, query.box_clone()));
-        fuzzies.push((Occur::Must, query));
+        if has_fuzzy {
+            fuzzies.push((Occur::Must, query));
+        }
     }
 
     if originals.len() == 1 && originals[0].1.is::<AllQuery>() {
         let original = originals.pop().unwrap().1;
-        let fuzzy = Box::new(BooleanQuery::new(vec![]));
-        (original, term_collector, fuzzy)
+        (original, term_collector, None)
     } else {
         let original = Box::new(BooleanQuery::new(originals));
-        let fuzzied = Box::new(BoostQuery::new(Box::new(BooleanQuery::new(fuzzies)), 0.5));
+        let fuzzied: Option<Box<dyn Query>> = if has_fuzzy {
+            Some(Box::new(BoostQuery::new(Box::new(BooleanQuery::new(fuzzies)), 0.5)))
+        } else {
+            None
+        };
         (original, term_collector, fuzzied)
     }
 }
@@ -187,7 +199,7 @@ pub fn search_query(
     prefilter: &PrefilterResult,
     index: &Index,
     schema: &ParagraphSchema,
-) -> (Box<dyn Query>, SharedTermC, Box<dyn Query>) {
+) -> (Box<dyn Query>, SharedTermC, Option<Box<dyn Query>>) {
     let query = &request.body;
     let parser = Parser::new_with_schema(schema).last_fuzzy_term_as_prefix();
     let ParsedQuery {
@@ -197,7 +209,11 @@ pub fn search_query(
     } = parser.parse(query);
 
     let mut keyword_subqueries = vec![(Occur::Must, keyword)];
-    let mut fuzzy_subqueries = vec![(Occur::Must, fuzzy)];
+    let has_fuzzy = fuzzy.is_some();
+    let mut fuzzy_subqueries = vec![];
+    if let Some(fuzzy) = fuzzy {
+        fuzzy_subqueries.push((Occur::Must, fuzzy));
+    }
 
     if let Some(advanced_query) = &request.advanced_query {
         // The advanced query allow users to leverage tantivy grammar in our system. We are not
@@ -205,20 +221,26 @@ pub fn search_query(
         let parser = QueryParser::for_index(index, vec![schema.text]);
         let (advanced_query, _errors) = parser.parse_query_lenient(advanced_query);
 
-        keyword_subqueries.push((Occur::Must, advanced_query.box_clone()));
-        fuzzy_subqueries.push((Occur::Must, advanced_query));
+        if has_fuzzy {
+            fuzzy_subqueries.push((Occur::Must, advanced_query.box_clone()));
+        }
+        keyword_subqueries.push((Occur::Must, advanced_query));
     }
 
     let filter_query = filter_query(schema, prefilter, &request.filtering_formula, request.filter_operator);
     if let Some(query) = filter_query {
         keyword_subqueries.push((Occur::Must, query.box_clone()));
-        fuzzy_subqueries.push((Occur::Must, query));
+        if has_fuzzy {
+            fuzzy_subqueries.push((Occur::Must, query));
+        }
     }
 
     if request.skip_duplicates {
         let term = Term::from_field_u64(schema.repeated_in_field, 0);
         let term_query = TermQuery::new(term, IndexRecordOption::Basic);
-        fuzzy_subqueries.push((Occur::Must, Box::new(term_query.clone())));
+        if has_fuzzy {
+            fuzzy_subqueries.push((Occur::Must, Box::new(term_query.clone())));
+        }
         keyword_subqueries.push((Occur::Must, Box::new(term_query)))
     }
 
@@ -228,15 +250,19 @@ pub fn search_query(
         // we don't check empty as there's always 1 element
         Box::new(BooleanQuery::new(keyword_subqueries))
     };
-    let fuzzy = if fuzzy_subqueries.len() == 1 {
-        fuzzy_subqueries.pop().unwrap().1
+    let fuzzy: Option<Box<dyn Query>> = if has_fuzzy {
+        if fuzzy_subqueries.len() == 1 {
+            Some(fuzzy_subqueries.pop().unwrap().1)
+        } else {
+            // we don't check empty as there's always 1 element
+            Some(Box::new(BoostQuery::new(
+                Box::new(BooleanQuery::new(fuzzy_subqueries)),
+                // REVIEW: arbitrary fuzzy boost, why do we have this value?
+                0.5,
+            )))
+        }
     } else {
-        // we don't check empty as there's always 1 element
-        Box::new(BoostQuery::new(
-            Box::new(BooleanQuery::new(fuzzy_subqueries)),
-            // REVIEW: arbitrary fuzzy boost, why do we have this value?
-            0.5,
-        ))
+        None
     };
 
     (keyword, term_collector, fuzzy)

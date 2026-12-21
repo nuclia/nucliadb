@@ -67,7 +67,9 @@ impl ParagraphReaderService {
         let topdocs = TopDocs::with_limit(request.top_k as usize).order_by_score();
         let mut results = searcher.search(&keyword, &topdocs)?;
 
-        if results.is_empty() {
+        if results.is_empty()
+            && let Some(fuzzy) = fuzzy
+        {
             let topdocs = TopDocs::with_limit(request.top_k as usize).order_by_score();
             match searcher.search(&fuzzy, &topdocs) {
                 Ok(mut fuzzy) => results.append(&mut fuzzy),
@@ -123,7 +125,11 @@ impl ParagraphReaderService {
         let mut response = searcher.do_search(termc.clone(), keyword_query, self, request.min_score)?;
         debug!("Keyword search took {:?}", time_tracker.checkpoint());
 
-        if response.results.is_empty() && request.top_k > 0 && request.min_score == 0 as f32 {
+        if response.results.is_empty()
+            && request.top_k > 0
+            && request.min_score == 0 as f32
+            && let Some(fuzzy_query) = fuzzy_query
+        {
             let fuzzied = searcher.do_search(termc, fuzzy_query, self, request.min_score)?;
             response = fuzzied;
             debug!("Fallback fuzzy query took {:?}", time_tracker.checkpoint());
