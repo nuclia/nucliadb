@@ -31,6 +31,24 @@ from nucliadb.train.types import T
 from nucliadb_utils.utilities import get_storage
 
 
+def label_in_labelset(label: str, labelset_facet: str) -> bool:
+    """Whether a `/l/<labelset>/<label>` facet belongs to the `/l/<labelset>` facet.
+
+    The match is on whole path segments: `/l/news/sports` is in `/l/news`,
+    `/l/newsletter/weekly` is not.
+    """
+    return label.startswith(f"{labelset_facet}/")
+
+
+def split_label(label: str) -> tuple[str, str]:
+    """Split a `/l/<labelset>/<label>` facet into its labelset and label.
+
+    Only the first two separators are structural, a label may contain slashes.
+    """
+    _, _, labelset, label_title = label.split("/", 3)
+    return labelset, label_title
+
+
 async def get_resource_from_cache_or_db(kbid: str, uuid: str) -> ResourceORM | None:
     resource_cache = get_resource_cache()
     if resource_cache is None:
