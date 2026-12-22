@@ -150,6 +150,7 @@ predict_observer = metrics.Observer(
     error_mappings={
         "over_limits": LimitsExceededError,
         "predict_api_error": SendToPredictError,
+        "timeout": PredictTimeoutError,
     },
 )
 

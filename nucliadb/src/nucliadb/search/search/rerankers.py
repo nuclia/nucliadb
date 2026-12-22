@@ -25,7 +25,6 @@ from typing import assert_never
 
 from nucliadb.search.predict import (
     PREDICT_METRIC_BUCKETS,
-    PredictTimeoutError,
     ProxiedPredictAPIError,
     SendToPredictError,
 )
@@ -44,11 +43,6 @@ logger = logging.getLogger(__name__)
 reranker_observer = Observer(
     "reranker",
     labels={"type": ""},
-    error_mappings={
-        "proxied_predict_api": ProxiedPredictAPIError,
-        "send_to_predict_error": SendToPredictError,
-        "predict_timeout": PredictTimeoutError,
-    },
     buckets=PREDICT_METRIC_BUCKETS,
 )
 
