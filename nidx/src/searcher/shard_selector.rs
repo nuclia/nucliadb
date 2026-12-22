@@ -224,8 +224,7 @@ impl StsKubernetesCluster {
                             .state()
                             .iter()
                             .filter(|pod| Self::pod_ready(pod))
-                            .filter_map(|pod| pod.status.as_ref().map(|s| s.pod_ip.as_ref().map(Self::pod_address)))
-                            .flatten()
+                            .filter_map(|pod| pod.metadata.name.as_ref().map(Self::pod_address))
                             .collect();
                         if new_pods != prev_pods {
                             info!(?prev_pods, ?new_pods, "Kubernetes detected cluster topology change");

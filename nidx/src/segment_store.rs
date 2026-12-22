@@ -87,6 +87,7 @@ pub async fn download_segment(
     segment_id: SegmentId,
     output_dir: PathBuf,
 ) -> anyhow::Result<()> {
+    debug!(?segment_id, "Downloading segment");
     // Create a temp directory to download this segment
     let temp_dir = PathBuf::from(&format!("{}.tmp", output_dir.to_str().unwrap()));
     if tokio::fs::try_exists(&temp_dir).await? {
