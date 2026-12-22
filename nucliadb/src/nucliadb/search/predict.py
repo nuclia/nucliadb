@@ -120,34 +120,37 @@ NUCLIA_LEARNING_MODEL_HEADER = "NUCLIA-LEARNING-MODEL"
 NUCLIA_GUARDRAIL_AUDIT_HEADER = "NUCLIA-GUARDRAIL-AUDIT"
 NUCLIA_LEARNING_CHAT_HISTORY_HEADER = "NUCLIA-LEARNING-CHAT-HISTORY"
 
+PREDICT_METRIC_BUCKETS = [
+    0.005,
+    0.01,
+    0.025,
+    0.05,
+    0.075,
+    0.1,
+    0.25,
+    0.5,
+    0.75,
+    1.0,
+    2.5,
+    5.0,
+    7.5,
+    10.0,
+    15.0,
+    20.0,
+    30.0,
+    45.0,
+    60.0,
+    metrics.INF,
+]
+
 predict_observer = metrics.Observer(
     "predict_engine",
     labels={"type": ""},
-    buckets=[
-        0.005,
-        0.01,
-        0.025,
-        0.05,
-        0.075,
-        0.1,
-        0.25,
-        0.5,
-        0.75,
-        1.0,
-        2.5,
-        5.0,
-        7.5,
-        10.0,
-        15.0,
-        20.0,
-        30.0,
-        45.0,
-        60.0,
-        metrics.INF,
-    ],
+    buckets=PREDICT_METRIC_BUCKETS,
     error_mappings={
         "over_limits": LimitsExceededError,
         "predict_api_error": SendToPredictError,
+        "timeout": PredictTimeoutError,
     },
 )
 

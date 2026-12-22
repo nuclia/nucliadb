@@ -22,6 +22,7 @@ from time import time
 
 from fastapi import Header, HTTPException, Request
 from fastapi_versioning import version
+from starlette.status import HTTP_503_SERVICE_UNAVAILABLE
 
 from nucliadb.common.exceptions import InvalidQueryError
 from nucliadb.common.external_index_providers.base import TextBlockMatch
@@ -30,6 +31,7 @@ from nucliadb.models.internal.augment import Paragraph, ParagraphText
 from nucliadb.search.api.v1.router import KB_PREFIX, api
 from nucliadb.search.api.v1.utils import get_injected_security_groups
 from nucliadb.search.augmentor import augment_paragraphs
+from nucliadb.search.predict import PredictTimeoutError, ProxiedPredictAPIError
 from nucliadb.search.search import cache, rerankers
 from nucliadb.search.search.query_parser.parsers.retrieve import parse_retrieve
 from nucliadb.search.search.query_parser.parsers.unit_retrieval import get_rephrased_query
@@ -47,6 +49,7 @@ from nucliadb_models.retrieval import (
 from nucliadb_models.search import NucliaDBClientType
 from nucliadb_models.security import RequestSecurity
 from nucliadb_utils.authentication import requires
+from nucliadb_utils.exceptions import LimitsExceededError
 from nucliadb_utils.utilities import get_audit
 
 
@@ -72,13 +75,23 @@ async def _retrieve_endpoint(
     injected_groups = get_injected_security_groups(request)
     if injected_groups is not None:
         item.filters.security = RequestSecurity(groups=injected_groups)
-    return await retrieve_endpoint(
-        kbid,
-        item,
-        x_ndb_client=x_ndb_client,
-        x_nucliadb_user=x_nucliadb_user,
-        x_forwarded_for=x_forwarded_for,
-    )
+    try:
+        return await retrieve_endpoint(
+            kbid,
+            item,
+            x_ndb_client=x_ndb_client,
+            x_nucliadb_user=x_nucliadb_user,
+            x_forwarded_for=x_forwarded_for,
+        )
+    except LimitsExceededError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+    except ProxiedPredictAPIError as err:
+        raise HTTPException(status_code=err.status, detail=err.detail)
+    except PredictTimeoutError:
+        raise HTTPException(
+            status_code=HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Predict service is currently unavailable, please try later or try disabling reranking",
+        )
 
 
 async def retrieve_endpoint(

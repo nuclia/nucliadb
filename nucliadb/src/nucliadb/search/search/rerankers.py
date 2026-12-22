@@ -23,7 +23,11 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import assert_never
 
-from nucliadb.search.predict import ProxiedPredictAPIError, SendToPredictError
+from nucliadb.search.predict import (
+    PREDICT_METRIC_BUCKETS,
+    ProxiedPredictAPIError,
+    SendToPredictError,
+)
 from nucliadb.search.search.query_parser import models as parser_models
 from nucliadb.search.settings import settings
 from nucliadb.search.utilities import get_predict
@@ -36,7 +40,11 @@ from nucliadb_telemetry.metrics import Observer
 
 logger = logging.getLogger(__name__)
 
-reranker_observer = Observer("reranker", labels={"type": ""})
+reranker_observer = Observer(
+    "reranker",
+    labels={"type": ""},
+    buckets=PREDICT_METRIC_BUCKETS,
+)
 
 
 @dataclass
