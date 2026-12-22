@@ -100,6 +100,14 @@ spec:
             value: "/data"
           - name: CONTROL_SOCKET
             value: "/run/nidx.sock"
+          - name: POD_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+          - name: POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
         ports:
         - name: metrics
           containerPort: 10010
