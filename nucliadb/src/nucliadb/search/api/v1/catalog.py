@@ -31,9 +31,9 @@ from nucliadb.models.responses import HTTPClientError
 from nucliadb.search import logger
 from nucliadb.search.api.v1.router import KB_PREFIX, api
 from nucliadb.search.api.v1.utils import fastapi_query
+from nucliadb.search.augmentor.models import ResourceHydrationOptions
 from nucliadb.search.augmentor.resources import augment_resources_deep
 from nucliadb.search.search import cache
-from nucliadb.search.search.hydrator import ResourceHydrationOptions
 from nucliadb.search.search.query_parser.parsers import parse_catalog
 from nucliadb.search.search.utils import (
     maybe_log_request_payload,
