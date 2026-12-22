@@ -14,15 +14,17 @@
 //
 
 use crate::common::services::NidxFixture;
+use macro_rules_attribute::apply;
+use nidx::db_test;
+use nidx::metadata::Pool;
 use nidx_protos::{
     NewShardRequest, NewVectorSetRequest, ShardId, VectorIndexConfig, VectorSetId, VectorSimilarity, op_status::Status,
 };
-use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
 use tonic::{Code, Request};
 
-#[sqlx::test]
-async fn test_new_shard_with_single_vectorset(pool: PgPool) -> anyhow::Result<()> {
+#[apply(db_test!)]
+async fn test_new_shard_with_single_vectorset(pool: Pool) -> anyhow::Result<()> {
     let mut fixture = NidxFixture::new(pool).await?;
 
     let response = fixture
@@ -53,8 +55,8 @@ async fn test_new_shard_with_single_vectorset(pool: PgPool) -> anyhow::Result<()
     Ok(())
 }
 
-#[sqlx::test]
-async fn test_new_shard_with_multiple_vectorset(pool: PgPool) -> anyhow::Result<()> {
+#[apply(db_test!)]
+async fn test_new_shard_with_multiple_vectorset(pool: Pool) -> anyhow::Result<()> {
     let mut fixture = NidxFixture::new(pool).await?;
 
     let response = fixture
@@ -103,8 +105,8 @@ async fn test_new_shard_with_multiple_vectorset(pool: PgPool) -> anyhow::Result<
     Ok(())
 }
 
-#[sqlx::test]
-async fn test_add_vectorset_to_shard(pool: PgPool) -> anyhow::Result<()> {
+#[apply(db_test!)]
+async fn test_add_vectorset_to_shard(pool: Pool) -> anyhow::Result<()> {
     let mut fixture = NidxFixture::new(pool).await?;
 
     let new_shard_response = fixture
@@ -144,8 +146,8 @@ async fn test_add_vectorset_to_shard(pool: PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[sqlx::test]
-async fn test_new_shard_without_vectorset_not_allowed(pool: PgPool) -> anyhow::Result<()> {
+#[apply(db_test!)]
+async fn test_new_shard_without_vectorset_not_allowed(pool: Pool) -> anyhow::Result<()> {
     let mut fixture = NidxFixture::new(pool).await?;
 
     let response = fixture
@@ -164,8 +166,8 @@ async fn test_new_shard_without_vectorset_not_allowed(pool: PgPool) -> anyhow::R
     Ok(())
 }
 
-#[sqlx::test]
-async fn test_remove_vectorset(pool: PgPool) -> anyhow::Result<()> {
+#[apply(db_test!)]
+async fn test_remove_vectorset(pool: Pool) -> anyhow::Result<()> {
     let mut fixture = NidxFixture::new(pool).await?;
 
     let response = fixture
@@ -223,8 +225,8 @@ async fn test_remove_vectorset(pool: PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[sqlx::test]
-async fn test_cant_remove_all_vectorsets(pool: PgPool) -> anyhow::Result<()> {
+#[apply(db_test!)]
+async fn test_cant_remove_all_vectorsets(pool: Pool) -> anyhow::Result<()> {
     let mut fixture = NidxFixture::new(pool).await?;
 
     let response = fixture

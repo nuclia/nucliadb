@@ -35,6 +35,14 @@ class NidxBinding:
                 ``INDEXER__NATS_SERVER`` is always overridden to an empty
                 string so that the in-process indexer is used instead of NATS.
 
+                ``METADATA__DATABASE_URL`` may also be a SQLite URL (e.g.
+                ``"sqlite:///path/to/nidx.db"``) to run nidx without a
+                PostgreSQL server; the database file is created if missing.
+                Combined with a ``file`` object store, all index data is
+                persisted on local disk and survives restarts. A SQLite
+                database must only be used by a single ``NidxBinding`` at a
+                time.
+
         Raises:
             Exception: If nidx fails to start (database unreachable, bad
                 configuration, etc.).

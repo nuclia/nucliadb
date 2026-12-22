@@ -14,7 +14,9 @@
 //
 
 use crate::common::services::NidxFixture;
-use sqlx::PgPool;
+use macro_rules_attribute::apply;
+use nidx::db_test;
+use nidx::metadata::Pool;
 use std::collections::HashMap;
 use std::time::SystemTime;
 use uuid::Uuid;
@@ -28,8 +30,8 @@ use tonic::Request;
 
 const VECTOR_DIMENSION: usize = 10;
 
-#[sqlx::test]
-async fn test_vector_normalization_shard(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
+#[apply(db_test!)]
+async fn test_vector_normalization_shard(pool: Pool) -> Result<(), Box<dyn std::error::Error>> {
     let mut fixture = NidxFixture::new(pool).await?;
 
     // Create a shard with vector normalization

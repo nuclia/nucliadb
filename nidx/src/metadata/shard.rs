@@ -15,12 +15,17 @@
 
 use std::collections::HashMap;
 
-use futures::StreamExt;
-use sqlx::{Executor, Postgres, types::time::PrimitiveDateTime};
+use sqlx::types::time::PrimitiveDateTime;
 use uuid::Uuid;
 
+use super::db::{Exec, IntoExec};
+#[cfg(feature = "sqlite")]
+use super::db::{json_uuids, now};
 use super::index::*;
+#[cfg(feature = "sqlite")]
+use super::sqlite;
 
+#[derive(sqlx::FromRow)]
 pub struct Shard {
     pub id: Uuid,
     pub kbid: Uuid,
@@ -33,49 +38,98 @@ pub struct IndexStats {
 }
 
 impl Shard {
-    pub async fn create(meta: impl Executor<'_, Database = Postgres>, kbid: Uuid) -> sqlx::Result<Shard> {
-        sqlx::query_as!(Shard, "INSERT INTO shards (kbid) VALUES ($1) RETURNING *", kbid)
-            .fetch_one(meta)
-            .await
+    pub async fn create(meta: impl IntoExec<'_>, kbid: Uuid) -> sqlx::Result<Shard> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_as!(Shard, "INSERT INTO shards (kbid) VALUES ($1) RETURNING *", kbid)
+                    .fetch_one(e)
+                    .await
+            }
+            #[cfg(feature = "sqlite")]
+            Exec::Sqlite(e) => {
+                sqlx::query_as(sqlite::shard::CREATE)
+                    .bind(Uuid::new_v4())
+                    .bind(kbid)
+                    .fetch_one(e)
+                    .await
+            }
+        }
     }
 
-    pub async fn get(meta: impl Executor<'_, Database = Postgres>, id: Uuid) -> sqlx::Result<Shard> {
-        sqlx::query_as!(Shard, "SELECT * FROM shards WHERE id = $1 AND deleted_at IS NULL", id)
-            .fetch_one(meta)
-            .await
+    pub async fn get(meta: impl IntoExec<'_>, id: Uuid) -> sqlx::Result<Shard> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_as!(Shard, "SELECT * FROM shards WHERE id = $1 AND deleted_at IS NULL", id)
+                    .fetch_one(e)
+                    .await
+            }
+            #[cfg(feature = "sqlite")]
+            Exec::Sqlite(e) => sqlx::query_as(sqlite::shard::GET).bind(id).fetch_one(e).await,
+        }
     }
 
-    pub async fn exist_many(meta: impl Executor<'_, Database = Postgres>, ids: &[Uuid]) -> sqlx::Result<Vec<Uuid>> {
-        sqlx::query_scalar!("SELECT id FROM shards WHERE id = ANY($1) AND deleted_at IS NULL", ids)
-            .fetch_all(meta)
-            .await
+    pub async fn exist_many(meta: impl IntoExec<'_>, ids: &[Uuid]) -> sqlx::Result<Vec<Uuid>> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_scalar!("SELECT id FROM shards WHERE id = ANY($1) AND deleted_at IS NULL", ids)
+                    .fetch_all(e)
+                    .await
+            }
+            #[cfg(feature = "sqlite")]
+            Exec::Sqlite(e) => {
+                sqlx::query_scalar(sqlite::shard::EXIST_MANY)
+                    .bind(json_uuids(ids))
+                    .fetch_all(e)
+                    .await
+            }
+        }
     }
 
-    pub async fn mark_delete(&self, meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<()> {
-        sqlx::query!("UPDATE shards SET deleted_at = NOW() WHERE id = $1", self.id)
-            .execute(meta)
-            .await?;
+    pub async fn mark_delete(&self, meta: impl IntoExec<'_>) -> sqlx::Result<()> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query!("UPDATE shards SET deleted_at = NOW() WHERE id = $1", self.id)
+                    .execute(e)
+                    .await?;
+            }
+            #[cfg(feature = "sqlite")]
+            Exec::Sqlite(e) => {
+                sqlx::query(sqlite::shard::MARK_DELETE)
+                    .bind(now())
+                    .bind(self.id)
+                    .execute(e)
+                    .await?;
+            }
+        };
         Ok(())
     }
 
-    pub async fn indexes(&self, meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<Vec<Index>> {
-        sqlx::query_as!(
-            Index,
-            r#"SELECT id, shard_id, kind as "kind: IndexKind", name, configuration, updated_at, deleted_at
+    pub async fn indexes(&self, meta: impl IntoExec<'_>) -> sqlx::Result<Vec<Index>> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_as!(
+                    Index,
+                    r#"SELECT id, shard_id, kind as "kind: IndexKind", name, configuration, updated_at, deleted_at
                FROM indexes where shard_id = $1"#,
-            self.id
-        )
-        .fetch_all(meta)
-        .await
+                    self.id
+                )
+                .fetch_all(e)
+                .await
+            }
+            #[cfg(feature = "sqlite")]
+            Exec::Sqlite(e) => {
+                sqlx::query_as(&sqlite::shard::INDEXES.replace("{INDEX_COLUMNS}", super::SQLITE_INDEX_COLUMNS))
+                    .bind(self.id)
+                    .fetch_all(e)
+                    .await
+            }
+        }
     }
 
-    pub async fn stats(
-        &self,
-        meta: impl Executor<'_, Database = Postgres>,
-    ) -> sqlx::Result<HashMap<IndexKind, IndexStats>> {
-        let mut stats = HashMap::new();
-        let mut results = sqlx::query!(
-            r#"SELECT
+    pub async fn stats(&self, meta: impl IntoExec<'_>) -> sqlx::Result<HashMap<IndexKind, IndexStats>> {
+        let results: Vec<(IndexKind, i64, i64)> = match meta.into_exec() {
+            Exec::Pg(e) => sqlx::query!(
+                r#"SELECT
                    kind as "kind: IndexKind",
                    SUM(records)::bigint as "records!",
                    SUM(size_bytes)::bigint as "size_bytes!"
@@ -85,26 +139,32 @@ impl Shard {
                AND indexes.deleted_at IS NULL
                AND segments.delete_at IS NULL
                GROUP BY kind"#,
-            self.id
-        )
-        .fetch(meta);
-        while let Some(record) = results.next().await {
-            let record = record?;
-            stats.insert(
-                record.kind,
-                IndexStats {
-                    records: record.records,
-                    size_bytes: record.size_bytes,
-                },
-            );
-        }
+                self.id
+            )
+            .fetch_all(e)
+            .await?
+            .into_iter()
+            .map(|r| (r.kind, r.records, r.size_bytes))
+            .collect(),
+            #[cfg(feature = "sqlite")]
+            Exec::Sqlite(e) => sqlx::query_as(sqlite::shard::STATS).bind(self.id).fetch_all(e).await?,
+        };
 
-        Ok(stats)
+        Ok(results
+            .into_iter()
+            .map(|(kind, records, size_bytes)| (kind, IndexStats { records, size_bytes }))
+            .collect())
     }
 
-    pub async fn list_ids(meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<Vec<Uuid>> {
-        sqlx::query_scalar("SELECT id FROM shards WHERE deleted_at IS NULL")
-            .fetch_all(meta)
-            .await
+    pub async fn list_ids(meta: impl IntoExec<'_>) -> sqlx::Result<Vec<Uuid>> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_scalar("SELECT id FROM shards WHERE deleted_at IS NULL")
+                    .fetch_all(e)
+                    .await
+            }
+            #[cfg(feature = "sqlite")]
+            Exec::Sqlite(e) => sqlx::query_scalar(sqlite::shard::LIST_IDS).fetch_all(e).await,
+        }
     }
 }

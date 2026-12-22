@@ -16,7 +16,9 @@
 use nidx_protos::SearchRequest;
 use nidx_protos::nidx::nidx_searcher_client::NidxSearcherClient;
 
-use sqlx::PgPool;
+use macro_rules_attribute::apply;
+use nidx::db_test;
+use nidx::metadata::Pool;
 use std::collections::HashMap;
 use std::time::Duration;
 use tonic::Request;
@@ -26,8 +28,8 @@ use crate::common::cluster::{NetworkAvailability, SearcherCluster, Topology};
 use crate::common::services::NidxFixture;
 use crate::common::utils::create_shards;
 
-#[sqlx::test]
-async fn test_search_cluster_all_shards_accessible(pool: PgPool) -> anyhow::Result<()> {
+#[apply(db_test!)]
+async fn test_search_cluster_all_shards_accessible(pool: Pool) -> anyhow::Result<()> {
     let mut fixture = NidxFixture::new(pool).await?;
     let shards = create_shards(&mut fixture.api_client, 10).await?;
 
@@ -82,8 +84,8 @@ async fn test_search_cluster_all_shards_accessible(pool: PgPool) -> anyhow::Resu
     Ok(())
 }
 
-#[sqlx::test]
-async fn test_search_cluster_shard_distribution(pool: PgPool) -> anyhow::Result<()> {
+#[apply(db_test!)]
+async fn test_search_cluster_shard_distribution(pool: Pool) -> anyhow::Result<()> {
     let mut fixture = NidxFixture::new(pool).await?;
     let shards = create_shards(&mut fixture.api_client, 30).await?;
 
@@ -223,8 +225,8 @@ async fn test_search_cluster_shard_distribution(pool: PgPool) -> anyhow::Result<
     Ok(())
 }
 
-#[sqlx::test]
-async fn test_search_cluster_shards_not_accessible(pool: PgPool) -> anyhow::Result<()> {
+#[apply(db_test!)]
+async fn test_search_cluster_shards_not_accessible(pool: Pool) -> anyhow::Result<()> {
     // Request a shard that does not exist, we should get a NotFound error
     // This test makes sure we don't get the searchers stuck in a loop asking each other
     // for the shard.

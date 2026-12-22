@@ -12,16 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
+use super::db::{Exec, IntoExec};
+#[cfg(feature = "sqlite")]
+use super::db::{json_ids, now};
+#[cfg(feature = "sqlite")]
+use super::sqlite;
 use super::{IndexId, NidxMetadata, Segment, SegmentId};
 use nidx_types::Seq;
-use sqlx::{Executor, Postgres, types::time::PrimitiveDateTime};
+use sqlx::types::time::PrimitiveDateTime;
 use tracing::*;
 
-#[derive(Clone)]
+#[derive(Clone, sqlx::FromRow)]
 pub struct MergeJob {
     pub id: i64,
     pub index_id: IndexId,
     pub retries: i16,
+    #[sqlx(try_from = "i64")]
     pub seq: Seq,
     pub enqueued_at: PrimitiveDateTime,
     pub started_at: Option<PrimitiveDateTime>,
@@ -38,23 +44,45 @@ impl MergeJob {
         priority: i32,
     ) -> sqlx::Result<MergeJob> {
         let mut tx = meta.transaction().await?;
-        let job = sqlx::query_as!(
-            MergeJob,
-            "INSERT INTO merge_jobs (seq, index_id, priority) VALUES ($1, $2, $3) RETURNING *",
-            i64::from(seq),
-            index_id as IndexId,
-            priority
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        let affected = sqlx::query!(
-            "UPDATE segments SET merge_job_id = $1 WHERE id = ANY($2) AND merge_job_id IS NULL",
-            job.id,
-            segment_ids as &[SegmentId]
-        )
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        let (job, affected) = match (&mut tx).into_exec() {
+            Exec::Pg(mut e) => {
+                let job = sqlx::query_as!(
+                    MergeJob,
+                    "INSERT INTO merge_jobs (seq, index_id, priority) VALUES ($1, $2, $3) RETURNING *",
+                    i64::from(seq),
+                    index_id as IndexId,
+                    priority
+                )
+                .fetch_one(e.reborrow())
+                .await?;
+                let affected = sqlx::query!(
+                    "UPDATE segments SET merge_job_id = $1 WHERE id = ANY($2) AND merge_job_id IS NULL",
+                    job.id,
+                    segment_ids as &[SegmentId]
+                )
+                .execute(e.reborrow())
+                .await?
+                .rows_affected();
+                (job, affected)
+            }
+            #[cfg(feature = "sqlite")]
+            Exec::Sqlite(mut e) => {
+                let job: MergeJob = sqlx::query_as(sqlite::merge_job::CREATE)
+                    .bind(i64::from(seq))
+                    .bind(index_id)
+                    .bind(priority)
+                    .bind(now())
+                    .fetch_one(e.reborrow())
+                    .await?;
+                let affected = sqlx::query(sqlite::merge_job::ADD_SEGMENTS)
+                    .bind(job.id)
+                    .bind(json_ids(segment_ids.iter().map(SegmentId::sql)))
+                    .execute(e.reborrow())
+                    .await?
+                    .rows_affected();
+                (job, affected)
+            }
+        };
         if affected != segment_ids.len() as u64 {
             warn!("Not all segments added to the merge job");
             tx.rollback().await?;
@@ -65,14 +93,16 @@ impl MergeJob {
         }
     }
 
-    pub async fn segments(&self, meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<Vec<Segment>> {
+    pub async fn segments(&self, meta: impl IntoExec<'_>) -> sqlx::Result<Vec<Segment>> {
         Segment::in_merge_job(meta, self.id).await
     }
 
-    pub async fn take(meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<Option<MergeJob>> {
-        sqlx::query_as!(
-            MergeJob,
-            "WITH job AS (
+    pub async fn take(meta: impl IntoExec<'_>) -> sqlx::Result<Option<MergeJob>> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query_as!(
+                    MergeJob,
+                    "WITH job AS (
                  SELECT id FROM merge_jobs
                  WHERE started_at IS NULL ORDER BY priority DESC, id LIMIT 1
                  FOR UPDATE SKIP LOCKED
@@ -82,51 +112,92 @@ impl MergeJob {
              FROM job
              WHERE merge_jobs.id = job.id
              RETURNING merge_jobs.*"
-        )
-        .fetch_optional(meta)
-        .await
+                )
+                .fetch_optional(e)
+                .await
+            }
+            #[cfg(feature = "sqlite")]
+            Exec::Sqlite(e) => {
+                // SQLite serializes writes, so a single UPDATE statement takes the job atomically
+                let now = now();
+                sqlx::query_as(sqlite::merge_job::TAKE)
+                    .bind(now)
+                    .bind(now)
+                    .fetch_optional(e)
+                    .await
+            }
+        }
     }
 
-    pub async fn keep_alive(&self, meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<()> {
-        sqlx::query!("UPDATE merge_jobs SET running_at = NOW() WHERE id = $1", self.id,)
-            .execute(meta)
-            .await?;
+    pub async fn keep_alive(&self, meta: impl IntoExec<'_>) -> sqlx::Result<()> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query!("UPDATE merge_jobs SET running_at = NOW() WHERE id = $1", self.id,)
+                    .execute(e)
+                    .await?;
+            }
+            #[cfg(feature = "sqlite")]
+            Exec::Sqlite(e) => {
+                sqlx::query(sqlite::merge_job::KEEP_ALIVE)
+                    .bind(now())
+                    .bind(self.id)
+                    .execute(e)
+                    .await?;
+            }
+        };
         Ok(())
     }
 
-    pub async fn finish(&self, meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<()> {
-        sqlx::query!("DELETE FROM merge_jobs WHERE id = $1", self.id,)
-            .execute(meta)
-            .await?;
+    pub async fn finish(&self, meta: impl IntoExec<'_>) -> sqlx::Result<()> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query!("DELETE FROM merge_jobs WHERE id = $1", self.id,)
+                    .execute(e)
+                    .await?;
+            }
+            #[cfg(feature = "sqlite")]
+            Exec::Sqlite(e) => {
+                sqlx::query(sqlite::merge_job::FINISH).bind(self.id).execute(e).await?;
+            }
+        };
         Ok(())
     }
 
-    pub async fn delete_many_by_index(
-        meta: impl Executor<'_, Database = Postgres>,
-        index_id: IndexId,
-    ) -> sqlx::Result<()> {
-        sqlx::query!("DELETE FROM merge_jobs WHERE index_id = $1", index_id as IndexId)
-            .execute(meta)
-            .await?;
+    pub async fn delete_many_by_index(meta: impl IntoExec<'_>, index_id: IndexId) -> sqlx::Result<()> {
+        match meta.into_exec() {
+            Exec::Pg(e) => {
+                sqlx::query!("DELETE FROM merge_jobs WHERE index_id = $1", index_id as IndexId)
+                    .execute(e)
+                    .await?;
+            }
+            #[cfg(feature = "sqlite")]
+            Exec::Sqlite(e) => {
+                sqlx::query(sqlite::merge_job::DELETE_MANY_BY_INDEX)
+                    .bind(index_id)
+                    .execute(e)
+                    .await?;
+            }
+        };
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use macro_rules_attribute::apply;
     use nidx_vector::config::{VectorConfig, VectorType};
     use tokio::task::JoinSet;
     use uuid::Uuid;
 
     use crate::{
-        NidxMetadata,
-        metadata::{Index, MergeJob, Shard},
+        NidxMetadata, db_test,
+        metadata::{Index, MergeJob, Pool, Shard},
     };
 
     const VECTOR_CONFIG: VectorConfig = VectorConfig::for_paragraphs(VectorType::DenseF32 { dimension: 3 });
 
-    #[sqlx::test]
-    async fn test_merge_job_priority(pool: sqlx::PgPool) -> anyhow::Result<()> {
+    #[apply(db_test!)]
+    async fn test_merge_job_priority(pool: Pool) -> anyhow::Result<()> {
         let meta = NidxMetadata::new_with_pool(pool).await?;
         let kbid = Uuid::new_v4();
         let shard = Shard::create(&meta.pool, kbid).await?;
@@ -144,8 +215,8 @@ mod tests {
         Ok(())
     }
 
-    #[sqlx::test]
-    async fn test_merge_job_take(pool: sqlx::PgPool) -> anyhow::Result<()> {
+    #[apply(db_test!)]
+    async fn test_merge_job_take(pool: Pool) -> anyhow::Result<()> {
         let meta = NidxMetadata::new_with_pool(pool).await?;
         let kbid = Uuid::new_v4();
         let shard = Shard::create(&meta.pool, kbid).await?;

@@ -17,6 +17,9 @@ use std::collections::HashMap;
 use std::time::SystemTime;
 
 use crate::common::services::NidxFixture;
+use macro_rules_attribute::apply;
+use nidx::db_test;
+use nidx::metadata::Pool;
 use nidx_protos::VectorIndexConfig;
 use nidx_protos::filter_expression::{Expr, ResourceFilter};
 use nidx_protos::graph_query::node::{FuzzyMatch, MatchKind, MatchLocation};
@@ -31,7 +34,6 @@ use nidx_protos::{
 };
 use nidx_tests::graph::friendly_parse;
 use nidx_tests::people_and_places;
-use sqlx::PgPool;
 use tonic::Request;
 use uuid::Uuid;
 
@@ -86,8 +88,8 @@ async fn setup_knowledge_graph(fixture: &mut NidxFixture) -> anyhow::Result<Stri
     Ok(shard_id)
 }
 
-#[sqlx::test]
-async fn test_graph_search_nodes(pool: PgPool) -> anyhow::Result<()> {
+#[apply(db_test!)]
+async fn test_graph_search_nodes(pool: Pool) -> anyhow::Result<()> {
     let mut fixture = NidxFixture::new(pool).await?;
     let shard_id = setup_knowledge_graph(&mut fixture).await?;
 
@@ -185,9 +187,9 @@ async fn test_graph_search_nodes(pool: PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[sqlx::test]
+#[apply(db_test!)]
 #[allow(non_snake_case)]
-async fn test_graph_search__node_query(pool: PgPool) -> anyhow::Result<()> {
+async fn test_graph_search__node_query(pool: Pool) -> anyhow::Result<()> {
     let mut fixture = NidxFixture::new(pool).await?;
     let shard_id = setup_knowledge_graph(&mut fixture).await?;
 
@@ -326,9 +328,9 @@ async fn test_graph_search__node_query(pool: PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[sqlx::test]
+#[apply(db_test!)]
 #[allow(non_snake_case)]
-async fn test_graph_search__fuzzy_node_query(pool: PgPool) -> anyhow::Result<()> {
+async fn test_graph_search__fuzzy_node_query(pool: Pool) -> anyhow::Result<()> {
     let mut fixture = NidxFixture::new(pool).await?;
     let shard_id = setup_knowledge_graph(&mut fixture).await?;
 
@@ -421,8 +423,8 @@ async fn test_graph_search__fuzzy_node_query(pool: PgPool) -> anyhow::Result<()>
     Ok(())
 }
 
-#[sqlx::test]
-async fn test_graph_search_relations(pool: PgPool) -> anyhow::Result<()> {
+#[apply(db_test!)]
+async fn test_graph_search_relations(pool: Pool) -> anyhow::Result<()> {
     let mut fixture = NidxFixture::new(pool).await?;
     let shard_id = setup_knowledge_graph(&mut fixture).await?;
 
@@ -512,9 +514,9 @@ async fn test_graph_search_relations(pool: PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[sqlx::test]
+#[apply(db_test!)]
 #[allow(non_snake_case)]
-async fn test_graph_search__relation_query(pool: PgPool) -> anyhow::Result<()> {
+async fn test_graph_search__relation_query(pool: Pool) -> anyhow::Result<()> {
     let mut fixture = NidxFixture::new(pool).await?;
     let shard_id = setup_knowledge_graph(&mut fixture).await?;
 
@@ -576,9 +578,9 @@ async fn test_graph_search__relation_query(pool: PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[sqlx::test]
+#[apply(db_test!)]
 #[allow(non_snake_case)]
-async fn test_graph_search__directed_path_query(pool: PgPool) -> anyhow::Result<()> {
+async fn test_graph_search__directed_path_query(pool: Pool) -> anyhow::Result<()> {
     let mut fixture = NidxFixture::new(pool).await?;
     let shard_id = setup_knowledge_graph(&mut fixture).await?;
 
@@ -690,9 +692,9 @@ async fn test_graph_search__directed_path_query(pool: PgPool) -> anyhow::Result<
     Ok(())
 }
 
-#[sqlx::test]
+#[apply(db_test!)]
 #[allow(non_snake_case)]
-async fn test_graph_search__undirected_path_query(pool: PgPool) -> anyhow::Result<()> {
+async fn test_graph_search__undirected_path_query(pool: Pool) -> anyhow::Result<()> {
     let mut fixture = NidxFixture::new(pool).await?;
     let shard_id = setup_knowledge_graph(&mut fixture).await?;
 
@@ -731,8 +733,8 @@ async fn test_graph_search__undirected_path_query(pool: PgPool) -> anyhow::Resul
     Ok(())
 }
 
-#[sqlx::test]
-async fn test_graph_search_prefilter(pool: PgPool) -> anyhow::Result<()> {
+#[apply(db_test!)]
+async fn test_graph_search_prefilter(pool: Pool) -> anyhow::Result<()> {
     let mut fixture = NidxFixture::new(pool).await?;
     let shard_id = setup_knowledge_graph(&mut fixture).await?;
     let other_relations = people_and_places(shard_id.clone());

@@ -16,7 +16,9 @@
 use std::collections::HashMap;
 use std::time::SystemTime;
 
-use sqlx::PgPool;
+use macro_rules_attribute::apply;
+use nidx::db_test;
+use nidx::metadata::Pool;
 use tonic::Request;
 
 use nidx_protos::NewShardRequest;
@@ -25,8 +27,8 @@ use nidx_protos::{IndexParagraph, IndexParagraphs, PercolateRequest, Resource, R
 
 use crate::common::services::NidxFixture;
 
-#[sqlx::test]
-async fn test_percolate_queries(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
+#[apply(db_test!)]
+async fn test_percolate_queries(pool: Pool) -> Result<(), Box<dyn std::error::Error>> {
     let mut fixture = NidxFixture::new(pool).await?;
 
     let new_shard_response = fixture

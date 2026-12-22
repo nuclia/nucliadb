@@ -13,6 +13,9 @@
 // limitations under the License.
 //
 
+use macro_rules_attribute::apply;
+use nidx::db_test;
+use nidx::metadata::Pool;
 use std::collections::HashSet;
 
 use nidx_protos::graph_query::{Node, Path};
@@ -123,7 +126,7 @@ fn resource() -> Resource {
     }
 }
 
-async fn shard_with_resource(pool: sqlx::PgPool) -> anyhow::Result<(NidxFixture, String)> {
+async fn shard_with_resource(pool: Pool) -> anyhow::Result<(NidxFixture, String)> {
     let meta = NidxMetadata::new_with_pool(pool.clone()).await?;
 
     let kbid = Uuid::new_v4();
@@ -151,8 +154,8 @@ async fn shard_with_resource(pool: sqlx::PgPool) -> anyhow::Result<(NidxFixture,
     Ok((fixture, shard.id.to_string()))
 }
 
-#[sqlx::test]
-async fn test_relation_node_search(pool: sqlx::PgPool) -> anyhow::Result<()> {
+#[apply(db_test!)]
+async fn test_relation_node_search(pool: Pool) -> anyhow::Result<()> {
     let (mut fixture, shard_id) = shard_with_resource(pool).await?;
 
     let graph_query = nidx_protos::GraphQuery {
@@ -200,8 +203,8 @@ async fn test_relation_node_search(pool: sqlx::PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[sqlx::test]
-async fn test_relation_path_search(pool: sqlx::PgPool) -> anyhow::Result<()> {
+#[apply(db_test!)]
+async fn test_relation_path_search(pool: Pool) -> anyhow::Result<()> {
     let (mut fixture, shard_id) = shard_with_resource(pool).await?;
 
     let graph_query = nidx_protos::GraphQuery {
@@ -313,8 +316,8 @@ async fn test_relation_path_search(pool: sqlx::PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[sqlx::test]
-async fn test_relation_edge_search(pool: sqlx::PgPool) -> anyhow::Result<()> {
+#[apply(db_test!)]
+async fn test_relation_edge_search(pool: Pool) -> anyhow::Result<()> {
     let (mut fixture, shard_id) = shard_with_resource(pool).await?;
 
     let graph_query = nidx_protos::GraphQuery {
