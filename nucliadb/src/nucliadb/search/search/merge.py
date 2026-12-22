@@ -43,10 +43,10 @@ from nucliadb.models.internal.augment import AugmentedParagraph, Metadata, Parag
 from nucliadb.models.internal.augment import Paragraph as AugmentorParagraph
 from nucliadb.search import logger
 from nucliadb.search.augmentor.augmentor import augment_paragraphs
+from nucliadb.search.augmentor.models import ResourceHydrationOptions
 from nucliadb.search.augmentor.resources import augment_resources_deep
 from nucliadb.search.search.cut import cut_page
 from nucliadb.search.search.fetch import get_labels_resource
-from nucliadb.search.search.hydrator import ResourceHydrationOptions
 from nucliadb.search.search.paragraphs import highlight_paragraph
 from nucliadb.search.search.query_parser.models import FulltextQuery, UnitRetrieval
 from nucliadb_models.labels import translate_system_to_alias_label

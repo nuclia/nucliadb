@@ -26,12 +26,12 @@ from nucliadb.common.external_index_providers.base import TextBlockMatch
 from nucliadb.common.ids import ParagraphId
 from nucliadb.models.internal.augment import AugmentedParagraph, Paragraph, ParagraphText
 from nucliadb.search.augmentor import augment_paragraphs
-from nucliadb.search.augmentor.resources import augment_resources_deep
-from nucliadb.search.search.cut import cut_page
-from nucliadb.search.search.hydrator import (
+from nucliadb.search.augmentor.models import (
     ResourceHydrationOptions,
     TextBlockHydrationOptions,
 )
+from nucliadb.search.augmentor.resources import augment_resources_deep
+from nucliadb.search.search.cut import cut_page
 from nucliadb.search.search.merge import merge_relations_results
 from nucliadb.search.search.metrics import merge_observer
 from nucliadb.search.search.paragraphs import highlight_paragraph

@@ -23,14 +23,14 @@ from time import time
 from nucliadb.common.external_index_providers.base import ExternalIndexManager
 from nucliadb.common.external_index_providers.manager import get_external_index_manager
 from nucliadb.common.models_utils import to_proto
+from nucliadb.search.augmentor.models import (
+    ResourceHydrationOptions,
+    TextBlockHydrationOptions,
+)
 from nucliadb.search.search.find_merge import (
     build_find_response,
     compose_find_resources,
     hydrate_and_rerank,
-)
-from nucliadb.search.search.hydrator import (
-    ResourceHydrationOptions,
-    TextBlockHydrationOptions,
 )
 from nucliadb.search.search.metrics import (
     Metrics,

@@ -38,9 +38,9 @@ from nucliadb.models.internal.augment import (
     ResourceTitle,
 )
 from nucliadb.search.augmentor.metrics import augmentor_observer
+from nucliadb.search.augmentor.models import ResourceHydrationOptions
 from nucliadb.search.augmentor.utils import limited_concurrency
 from nucliadb.search.search import cache
-from nucliadb.search.search.hydrator import ResourceHydrationOptions
 from nucliadb_models.search import ResourceProperties
 from nucliadb_protos import resources_pb2
 from nucliadb_utils import const

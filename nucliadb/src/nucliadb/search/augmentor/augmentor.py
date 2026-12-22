@@ -47,8 +47,8 @@ from nucliadb.models.internal.augment import (
     ResourceProp,
 )
 from nucliadb.search.augmentor.metrics import augmentor_observer
+from nucliadb.search.augmentor.models import ResourceHydrationOptions
 from nucliadb.search.augmentor.utils import limited_concurrency
-from nucliadb.search.search.hydrator import ResourceHydrationOptions
 from nucliadb_models.common import FieldTypeName
 from nucliadb_models.resource import Resource
 
