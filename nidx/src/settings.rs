@@ -359,14 +359,23 @@ fn default_kubernetes_namespace() -> String {
     "nucliadb".to_string()
 }
 
+#[derive(Clone, Deserialize, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum KubernetesDeployMode {
+    Deployment,
+    StatefulSet,
+}
+
 #[derive(Deserialize, Clone, Debug)]
 pub struct KubernetesSettings {
+    pub mode: KubernetesDeployMode,
     pub namespace: String,
 }
 
 impl Default for KubernetesSettings {
     fn default() -> Self {
         Self {
+            mode: KubernetesDeployMode::Deployment,
             namespace: default_kubernetes_namespace(),
         }
     }
