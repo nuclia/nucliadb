@@ -24,7 +24,12 @@ from fastapi import HTTPException
 from nidx_protos.nodereader_pb2 import StreamRequest
 
 from nucliadb.common.nidx import get_nidx_searcher_client
-from nucliadb.train.generators.utils import batchify, get_paragraph
+from nucliadb.train.generators.utils import (
+    batchify,
+    get_paragraph,
+    label_in_labelset,
+    split_label,
+)
 from nucliadb_models.filters import FilterExpression
 from nucliadb_protos.dataset_pb2 import (
     Label,
@@ -66,7 +71,7 @@ async def generate_paragraph_classification_payloads(
     async for paragraph_item in get_nidx_searcher_client().Paragraphs(request):
         text_labels = []
         for label in paragraph_item.labels:
-            if label.startswith(labelset):
+            if label_in_labelset(label, labelset):
                 text_labels.append(label)
 
         tl = TextLabel()
@@ -74,7 +79,7 @@ async def generate_paragraph_classification_payloads(
 
         tl.text = paragraph_text
         for label in text_labels:
-            _, _, label_labelset, label_title = label.split("/")
+            label_labelset, label_title = split_label(label)
             tl.labels.append(Label(labelset=label_labelset, label=label_title))
 
         yield tl

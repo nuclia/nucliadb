@@ -26,7 +26,12 @@ from nidx_protos.nodereader_pb2 import StreamRequest
 from nucliadb.common.ids import FIELD_TYPE_STR_TO_PB
 from nucliadb.common.nidx import get_nidx_searcher_client
 from nucliadb.train import logger
-from nucliadb.train.generators.utils import batchify, get_resource_from_cache_or_db
+from nucliadb.train.generators.utils import (
+    batchify,
+    get_resource_from_cache_or_db,
+    label_in_labelset,
+    split_label,
+)
 from nucliadb_models.filters import FilterExpression
 from nucliadb_protos.dataset_pb2 import (
     Label,
@@ -63,7 +68,7 @@ async def generate_sentence_classification_payloads(
     request = StreamRequest()
     request.shard_id.id = shard_replica_id
     for label in trainset.filter.labels:
-        labelset = f"/l/{trainset.filter.labels[0]}"
+        labelset = f"/l/{label}"
         labelsets.append(labelset)
         request.filter.labels.append(labelset)
 
@@ -71,7 +76,7 @@ async def generate_sentence_classification_payloads(
         text_labels: list[str] = []
         for label in paragraph_item.labels:
             for labelset in labelsets:
-                if label.startswith(labelset):
+                if label_in_labelset(label, labelset):
                     text_labels.append(label)
 
         tl = MultipleTextSameLabels()
@@ -83,7 +88,7 @@ async def generate_sentence_classification_payloads(
             tl.text.append(sentence_text)
         if len(tl.text):
             for label in text_labels:
-                _, _, labelset, label_title = label.split("/")
+                labelset, label_title = split_label(label)
                 tl.labels.append(Label(labelset=labelset, label=label_title))
 
         yield tl

@@ -25,7 +25,12 @@ from nidx_protos.nodereader_pb2 import StreamRequest
 from nucliadb.common.ids import FIELD_TYPE_STR_TO_PB
 from nucliadb.common.nidx import get_nidx_searcher_client
 from nucliadb.train import logger
-from nucliadb.train.generators.utils import batchify, get_resource_from_cache_or_db
+from nucliadb.train.generators.utils import (
+    batchify,
+    get_resource_from_cache_or_db,
+    label_in_labelset,
+    split_label,
+)
 from nucliadb_models.filters import FilterExpression
 from nucliadb_protos.dataset_pb2 import (
     FieldClassificationBatch,
@@ -62,7 +67,7 @@ async def generate_field_classification_payloads(
     async for document_item in get_nidx_searcher_client().Documents(request):
         text_labels = []
         for label in document_item.labels:
-            if label.startswith(labelset):
+            if label_in_labelset(label, labelset):
                 text_labels.append(label)
 
         field_id = f"{document_item.uuid}{document_item.field}"
@@ -73,7 +78,7 @@ async def generate_field_classification_payloads(
         tl.text = await get_field_text(kbid, rid, field, field_type)
 
         for label in text_labels:
-            _, _, labelset_title, label_title = label.split("/")
+            labelset_title, label_title = split_label(label)
             tl.labels.append(Label(labelset=labelset_title, label=label_title))
 
         yield tl
