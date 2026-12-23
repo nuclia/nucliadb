@@ -76,7 +76,9 @@ spec:
       serviceAccountName: {{ if kindIs "string" .Values.searcher.serviceAccount }}{{ .Values.searcher.serviceAccount }}{{ else }}{{ .Values.searcher.serviceAccount.name | default "default" }}{{ end }}
       volumes:
       - name: data-dir
-        emptyDir:
+        hostPath:
+          path: /var/lib/kubelet/nidx-searcher/{{ .Release.Namespace }}
+          type: DirectoryOrCreate
       containers:
       - name: nidx-searcher
         securityContext:
