@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::NidxMetadata;
 use crate::errors::{NidxError, NidxResult};
-use crate::metadata::{Index, IndexConfig, IndexKind, MergeJob, Segment, Shard};
+use crate::metadata::{Deletion, Index, IndexConfig, IndexKind, MergeJob, Segment, Shard};
 
 pub async fn create_shard(
     meta: &NidxMetadata,
@@ -44,6 +44,27 @@ pub async fn create_shard(
     tx.commit().await?;
 
     Ok(shard)
+}
+
+/// Atomically clone a shard by duplicating its metadata (indexes, active segments, and deletions)
+/// while sharing immutable segment blobs via `segment_clones`.
+pub async fn clone_shard(meta: &NidxMetadata, source_shard_id: Uuid) -> NidxResult<Shard> {
+    let mut tx = meta.transaction().await?;
+    // Lock the source shard and active indexes FOR SHARE so concurrent deletes cannot mark
+    // them deleted and allow `purge_segments` to remove shared blobs before this tx commits.
+    let source_shard = Shard::get_for_share(&mut *tx, source_shard_id).await?;
+    let source_indexes = Index::for_shard_for_share(&mut *tx, source_shard.id).await?;
+
+    let cloned_shard = Shard::create(&mut *tx, source_shard.kbid).await?;
+    for source_index in source_indexes {
+        let cloned_index = source_index.clone_to_shard(&mut *tx, cloned_shard.id).await?;
+        Segment::clone_for_index(&mut tx, source_index.id, cloned_index.id).await?;
+        Deletion::clone_for_index(&mut *tx, source_index.id, cloned_index.id).await?;
+    }
+
+    tx.commit().await?;
+
+    Ok(cloned_shard)
 }
 
 /// Mark a shard, its indexes and segments for eventual deletion. Delete merge

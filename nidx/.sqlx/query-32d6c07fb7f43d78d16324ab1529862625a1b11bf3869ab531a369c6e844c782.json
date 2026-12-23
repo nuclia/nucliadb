@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH inserted AS (\n                     INSERT INTO segments (index_id, seq, records, size_bytes, merge_job_id, index_metadata, delete_at)\n                     VALUES ($1, $2, $3, $4, NULL, $5, NULL)\n                     RETURNING id\n                 )\n                 INSERT INTO segment_clones (segment_id, storage_id)\n                 SELECT id, $6 FROM inserted",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Json",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "32d6c07fb7f43d78d16324ab1529862625a1b11bf3869ab531a369c6e844c782"
+}

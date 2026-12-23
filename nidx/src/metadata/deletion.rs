@@ -56,4 +56,22 @@ impl Deletion {
         .fetch_all(meta)
         .await
     }
+
+    pub async fn clone_for_index(
+        meta: impl Executor<'_, Database = Postgres>,
+        source_index_id: IndexId,
+        target_index_id: IndexId,
+    ) -> sqlx::Result<()> {
+        sqlx::query!(
+            "INSERT INTO deletions (index_id, seq, keys)
+             SELECT $2, seq, keys
+             FROM deletions
+             WHERE index_id = $1",
+            source_index_id as IndexId,
+            target_index_id as IndexId,
+        )
+        .execute(meta)
+        .await?;
+        Ok(())
+    }
 }

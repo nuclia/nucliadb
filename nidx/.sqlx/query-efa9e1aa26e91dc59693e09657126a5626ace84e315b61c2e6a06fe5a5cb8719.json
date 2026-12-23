@@ -1,0 +1,46 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT\n                   s.seq,\n                   s.records,\n                   s.size_bytes,\n                   s.index_metadata,\n                   COALESCE(sc.storage_id, s.id) AS \"storage_id!: SegmentId\"\n               FROM segments s\n               LEFT JOIN segment_clones sc ON sc.segment_id = s.id\n               WHERE s.index_id = $1 AND s.delete_at IS NULL\n               ORDER BY s.id\n               FOR SHARE OF s",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "seq",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "records",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "size_bytes",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "index_metadata",
+        "type_info": "Json"
+      },
+      {
+        "ordinal": 4,
+        "name": "storage_id!: SegmentId",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      null
+    ]
+  },
+  "hash": "efa9e1aa26e91dc59693e09657126a5626ace84e315b61c2e6a06fe5a5cb8719"
+}

@@ -13,6 +13,7 @@
 // limitations under the License.
 //
 
+mod clone_shard;
 mod date_range_search;
 mod distributed_search;
 mod initial_sync;

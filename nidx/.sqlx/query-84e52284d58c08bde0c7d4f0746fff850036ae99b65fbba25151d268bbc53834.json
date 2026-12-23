@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT * FROM segments WHERE index_id = ANY($1) AND delete_at IS NULL",
+  "query": "INSERT INTO segments (index_id, seq, records, index_metadata)\n               VALUES ($1, $2, $3, $4)\n               RETURNING id, index_id, seq, records, size_bytes, merge_job_id, index_metadata, delete_at, NULL::bigint AS storage_id",
   "describe": {
     "columns": [
       {
@@ -42,11 +42,19 @@
         "ordinal": 7,
         "name": "delete_at",
         "type_info": "Timestamp"
+      },
+      {
+        "ordinal": 8,
+        "name": "storage_id",
+        "type_info": "Int8"
       }
     ],
     "parameters": {
       "Left": [
-        "Int8Array"
+        "Int8",
+        "Int8",
+        "Int8",
+        "Json"
       ]
     },
     "nullable": [
@@ -57,8 +65,9 @@
       true,
       true,
       false,
-      true
+      true,
+      null
     ]
   },
-  "hash": "917732a56ee04bf3a6e127319dda8225210869c82f9828d878162394dba4e078"
+  "hash": "84e52284d58c08bde0c7d4f0746fff850036ae99b65fbba25151d268bbc53834"
 }

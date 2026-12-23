@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO deletions (index_id, seq, keys)\n             SELECT $2, seq, keys\n             FROM deletions\n             WHERE index_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7cc281eb8d832507a515a516bfc996e7d9b55e174f9f7d521644f73534c1ed63"
+}

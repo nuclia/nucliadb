@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO segments (index_id, seq, records, index_metadata) VALUES ($1, $2, $3, $4) RETURNING *",
+  "query": "SELECT s.id, s.index_id, s.seq, s.records, s.size_bytes, s.merge_job_id, s.index_metadata, s.delete_at, sc.storage_id AS \"storage_id?\"\n               FROM segments s\n               LEFT JOIN segment_clones sc ON sc.segment_id = s.id\n               WHERE s.index_id = ANY($1) AND s.delete_at IS NULL",
   "describe": {
     "columns": [
       {
@@ -42,14 +42,16 @@
         "ordinal": 7,
         "name": "delete_at",
         "type_info": "Timestamp"
+      },
+      {
+        "ordinal": 8,
+        "name": "storage_id?",
+        "type_info": "Int8"
       }
     ],
     "parameters": {
       "Left": [
-        "Int8",
-        "Int8",
-        "Int8",
-        "Json"
+        "Int8Array"
       ]
     },
     "nullable": [
@@ -60,8 +62,9 @@
       true,
       true,
       false,
+      true,
       true
     ]
   },
-  "hash": "733c3ebacc86f444bf5e2dd79ade660c291e88a00fc09b722f6e2e191545874c"
+  "hash": "e83db21f0b269601c21fb96b71dcf90ea106fe99f5f55c2eeef199573627dea9"
 }

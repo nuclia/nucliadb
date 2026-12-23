@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT * FROM segments WHERE index_id = $1 AND delete_at IS NULL",
+  "query": "SELECT s.id, s.index_id, s.seq, s.records, s.size_bytes, s.merge_job_id, s.index_metadata, s.delete_at, sc.storage_id AS \"storage_id?\"\n               FROM segments s\n               LEFT JOIN segment_clones sc ON sc.segment_id = s.id\n               WHERE s.id = ANY($1)",
   "describe": {
     "columns": [
       {
@@ -42,11 +42,16 @@
         "ordinal": 7,
         "name": "delete_at",
         "type_info": "Timestamp"
+      },
+      {
+        "ordinal": 8,
+        "name": "storage_id?",
+        "type_info": "Int8"
       }
     ],
     "parameters": {
       "Left": [
-        "Int8"
+        "Int8Array"
       ]
     },
     "nullable": [
@@ -57,8 +62,9 @@
       true,
       true,
       false,
+      true,
       true
     ]
   },
-  "hash": "87996b3d6c7a2195438d7038015b06949102bce8c7b8cd8db1f83aaf23cbe489"
+  "hash": "2c6cbdb06b62a36e18d952227fe24189505b189f9f10fa884c4dae2bb156ac8c"
 }

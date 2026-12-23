@@ -22,8 +22,6 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tokio_util::io::SyncIoBridge;
 use tracing::*;
 
-use crate::metadata::SegmentId;
-
 /// Adapter that implements a sync Writer trait and writes to an AsyncWrite while counting bytes
 struct WriteCounter<T> {
     writer: SyncIoBridge<T>,
@@ -84,7 +82,7 @@ const BUF_SIZE: usize = 1_000_000;
 
 pub async fn download_segment(
     storage: Arc<DynObjectStore>,
-    segment_id: SegmentId,
+    store_path: object_store::path::Path,
     output_dir: PathBuf,
 ) -> anyhow::Result<()> {
     // Create a temp directory to download this segment
@@ -93,7 +91,7 @@ pub async fn download_segment(
         tokio::fs::remove_dir_all(&temp_dir).await?;
     }
 
-    let response = storage.get(&segment_id.storage_key()).await?.into_stream();
+    let response = storage.get(&store_path).await?.into_stream();
     let reader = response.map_err(std::io::Error::from).into_async_read().compat();
 
     // Setting a buffer in the async and sync sides of the bridge, since it can be costly to switch contexts
