@@ -22,7 +22,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 import backoff
@@ -35,11 +35,19 @@ from nucliadb.ingest.settings import settings
 from nucliadb_telemetry import metrics
 
 RETRIABLE_EXCEPTIONS = (
-    psycopg_pool.PoolTimeout,
     psycopg.OperationalError,
     OSError,
     ConnectionResetError,
 )
+
+
+def is_pool_timeout(exc: Exception) -> bool:
+    # Use as `giveup` in retries that may catch PoolTimeout (which subclasses
+    # psycopg.OperationalError): getting a connection from the pool is
+    # already retried (see PGDriver._get_connection), and retrying again
+    # would multiply that wait.
+    return isinstance(exc, psycopg_pool.PoolTimeout)
+
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +75,13 @@ POOL_METRICS_GAUGES = {
     "pool_available": metrics.Gauge("pg_client_pool_connections_available"),
     "requests_waiting": metrics.Gauge("pg_client_pool_requests_waiting"),
 }
+
+# Times an attempt to get a connection from the pool timed out and was retried
+pool_acquire_retries = metrics.Counter("pg_client_pool_acquire_retries")
+# Times getting a connection from the pool timed out after all attempts
+pool_acquire_timeouts = metrics.Counter("pg_client_pool_acquire_timeouts")
+
+POOL_ACQUIRE_ATTEMPTS = 3
 
 
 class DataLayer:
@@ -207,7 +222,13 @@ class PGTransaction(Transaction):
     async def delete_by_prefix(self, prefix: str) -> None:
         await self.data_layer.delete_by_prefix(prefix)
 
-    @backoff.on_exception(backoff.expo, RETRIABLE_EXCEPTIONS, jitter=backoff.random_jitter, max_tries=2)
+    @backoff.on_exception(
+        backoff.expo,
+        RETRIABLE_EXCEPTIONS,
+        giveup=is_pool_timeout,
+        jitter=backoff.random_jitter,
+        max_tries=2,
+    )
     async def keys(
         self,
         match: str,
@@ -239,12 +260,24 @@ class ReadOnlyPGTransaction(Transaction):
     async def commit(self):
         raise Exception("Cannot commit transaction in read only mode")
 
-    @backoff.on_exception(backoff.expo, RETRIABLE_EXCEPTIONS, jitter=backoff.random_jitter, max_tries=3)
+    @backoff.on_exception(
+        backoff.expo,
+        RETRIABLE_EXCEPTIONS,
+        giveup=is_pool_timeout,
+        jitter=backoff.random_jitter,
+        max_tries=3,
+    )
     async def batch_get(self, keys: list[str], for_update: bool = False):
         async with self.driver._get_connection() as conn:
             return await DataLayer(conn).batch_get(keys, select_for_update=False)
 
-    @backoff.on_exception(backoff.expo, RETRIABLE_EXCEPTIONS, jitter=backoff.random_jitter, max_tries=3)
+    @backoff.on_exception(
+        backoff.expo,
+        RETRIABLE_EXCEPTIONS,
+        giveup=is_pool_timeout,
+        jitter=backoff.random_jitter,
+        max_tries=3,
+    )
     async def get(self, key: str, for_update: bool = False) -> bytes | None:
         async with self.driver._get_connection() as conn:
             return await DataLayer(conn).get(key, select_for_update=False)
@@ -255,7 +288,13 @@ class ReadOnlyPGTransaction(Transaction):
     async def delete(self, key: str):
         raise Exception("Cannot delete in read only transaction")
 
-    @backoff.on_exception(backoff.expo, RETRIABLE_EXCEPTIONS, jitter=backoff.random_jitter, max_tries=3)
+    @backoff.on_exception(
+        backoff.expo,
+        RETRIABLE_EXCEPTIONS,
+        giveup=is_pool_timeout,
+        jitter=backoff.random_jitter,
+        max_tries=3,
+    )
     async def keys(
         self,
         match: str,
@@ -267,7 +306,13 @@ class ReadOnlyPGTransaction(Transaction):
             async for key in dl.scan_keys(match, count, include_start=include_start):
                 yield key
 
-    @backoff.on_exception(backoff.expo, RETRIABLE_EXCEPTIONS, jitter=backoff.random_jitter, max_tries=3)
+    @backoff.on_exception(
+        backoff.expo,
+        RETRIABLE_EXCEPTIONS,
+        giveup=is_pool_timeout,
+        jitter=backoff.random_jitter,
+        max_tries=3,
+    )
     async def count(self, match: str) -> int:
         async with self.driver._get_connection() as conn:
             return await DataLayer(conn).count(match)
@@ -356,23 +401,47 @@ class PGDriver(Driver):
 
     @asynccontextmanager
     async def _get_connection(self) -> AsyncGenerator[psycopg.AsyncConnection]:
-        timeout = self.acquire_timeout_ms / 1000
-        # Manual retry loop since backoff.on_exception does not play well with async context managers
-        retries = 0
-        while True:
+        """Get a connection from the pool for the duration of the context.
+
+        Each attempt waits in the pool queue for up to `acquire_timeout_ms`.
+        On timeout, it retries right away, without sleeping, up to
+        POOL_ACQUIRE_ATTEMPTS attempts in total, and then raises PoolTimeout:
+        - The psycopg pool queue is FIFO and hands a returned connection to
+          the next waiter right away, so waiting in it is the fastest and
+          fairest way to get a connection.
+        - Sleeping before retrying (e.g. with a backoff) would only add
+          latency, as connections returned while sleeping go to other
+          waiters. There's no remote resource to protect from retry storms,
+          as waiting in the pool queue doesn't hit PG.
+        - Each retry goes back to the end of the queue. The total wait is
+          bounded by POOL_ACQUIRE_ATTEMPTS * `acquire_timeout_ms`, and slow
+          acquires are visible through the retries metric.
+        """
+        acquire_timeout = self.acquire_timeout_ms / 1000
+        async with AsyncExitStack() as stack:
+            # Only the time to get the connection from the pool is observed,
+            # not the time the caller uses it
             with pg_observer({"type": "acquire"}):
-                try:
-                    async with self.pool.connection(timeout=timeout) as conn:
-                        yield conn
-                        return
-                except psycopg_pool.PoolTimeout as e:
+                conn = await self._acquire_connection(stack, acquire_timeout)
+            yield conn
+
+    async def _acquire_connection(
+        self, stack: AsyncExitStack, timeout: float
+    ) -> psycopg.AsyncConnection:
+        for attempt in range(1, POOL_ACQUIRE_ATTEMPTS + 1):
+            try:
+                return await stack.enter_async_context(self.pool.connection(timeout=timeout))
+            except psycopg_pool.PoolTimeout:
+                if attempt == POOL_ACQUIRE_ATTEMPTS:
+                    pool_acquire_timeouts.inc()
                     logger.warning(
-                        f"Timeout getting connection from the pool, backing off. Retries = {retries}"
+                        "Timeout getting connection from the pool, giving up",
+                        extra={"attempts": attempt, "acquire_timeout_ms": self.acquire_timeout_ms},
                     )
-                    if retries < 3:
-                        await asyncio.sleep(1)
-                        retries += 1
-                    else:
-                        raise e
-                except Exception as e:
-                    raise e
+                    raise
+                pool_acquire_retries.inc()
+                logger.info(
+                    "Timeout getting connection from the pool, retrying",
+                    extra={"attempt": attempt, "acquire_timeout_ms": self.acquire_timeout_ms},
+                )
+        raise AssertionError("unreachable")
