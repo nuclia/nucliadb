@@ -26,6 +26,7 @@ from nucliadb.common import datamanagers
 from nucliadb.common.maindb.driver import Transaction
 from nucliadb.common.maindb.utils import get_driver
 from nucliadb.common.models_utils import from_proto
+from nucliadb.common.settings import resource_read_settings
 from nucliadb.ingest.fields.base import Field
 from nucliadb.ingest.fields.conversation import Conversation
 from nucliadb.ingest.fields.file import File
@@ -77,7 +78,7 @@ async def serialize(
     vectorset: str | None = None,
     service_name: str | None = None,
     slug: str | None = None,
-    max_parallel_field_serializations: int = 16,
+    max_parallel_field_serializations: int | None = None,
 ) -> Resource | None:
     driver = get_driver()
     async with driver.ro_transaction() as txn:
@@ -105,7 +106,7 @@ async def managed_serialize(
     vectorset: str | None = None,
     service_name: str | None = None,
     slug: str | None = None,
-    max_parallel_field_serializations: int = 16,
+    max_parallel_field_serializations: int | None = None,
 ) -> Resource | None:
     orm_resource = await get_orm_resource(txn, kbid, rid=rid, slug=slug, service_name=service_name)
     if orm_resource is None:
@@ -154,7 +155,7 @@ async def serialize_resource(
     field_type_filter: list[FieldTypeName],
     extracted: list[ExtractedDataTypeName],
     vectorset: str | None = None,
-    max_parallel_field_serializations: int = 16,
+    max_parallel_field_serializations: int | None = None,
 ) -> Resource:
     resource = Resource(id=orm_resource.uuid)
 
@@ -177,6 +178,8 @@ async def serialize_resource(
 
     if should_serialize_fields:
         resource.data = ResourceData()
+        if max_parallel_field_serializations is None:
+            max_parallel_field_serializations = resource_read_settings.max_parallel_field_serializations
         concurrency_control = asyncio.Semaphore(max(max_parallel_field_serializations, 1))
 
         selected_fields: list[
