@@ -19,6 +19,7 @@ use nidx_protos::IndexMessage;
 use nidx_protos::OpStatus;
 use nidx_protos::Resource;
 use nidx_protos::TypeMessage;
+use nidx_protos::lpg;
 use nidx_protos::nidx::nidx_indexer_server::NidxIndexer;
 use nidx_protos::nidx::nidx_indexer_server::NidxIndexerServer;
 use nidx_protos::prost::*;
@@ -115,6 +116,13 @@ impl NidxIndexer for IndexerServer {
             status: nidx_protos::op_status::Status::Ok.into(),
             ..Default::default()
         }))
+    }
+
+    async fn index_subgraph(
+        &self,
+        _request: tonic::Request<lpg::IndexSubgraphRequest>,
+    ) -> tonic::Result<tonic::Response<lpg::IndexSubgraphResponse>> {
+        todo!() // TODO(lpg): implement index_subgraph
     }
 }
 

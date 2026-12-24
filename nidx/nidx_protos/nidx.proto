@@ -4,6 +4,7 @@ package nidx;
 
 import "nidx_protos/nodereader.proto";
 import "nidx_protos/nodewriter.proto";
+import "nidx_protos/lpg.proto";
 
 service NidxApi {
   rpc GetShard(nodereader.GetShardRequest) returns (noderesources.Shard) {}
@@ -11,6 +12,8 @@ service NidxApi {
   rpc DeleteShard(noderesources.ShardId) returns (noderesources.ShardId) {}
   rpc ListShards(noderesources.EmptyQuery) returns (noderesources.ShardIds) {}
   rpc ConfigureShards(ShardsConfig) returns (noderesources.EmptyQuery) {}
+
+  rpc NewGraphShard(lpg.NewGraphShardRequest) returns (lpg.NewGraphShardResponse) {}
 
   rpc AddVectorSet(nodewriter.NewVectorSetRequest) returns (nodewriter.OpStatus) {}
   rpc RemoveVectorSet(noderesources.VectorSetID) returns (nodewriter.OpStatus) {}
@@ -30,8 +33,16 @@ service NidxSearcher {
   rpc Documents(nodereader.StreamRequest) returns (stream nodereader.DocumentItem) {}
 }
 
+// Labeled Property Graph (LPG) searcher API
+service NidxGraphSearcher {
+    rpc ScanNodes(lpg.ScanNodesRequest) returns (lpg.ScanNodesResponse) {}
+    rpc ScanEdges(lpg.ScanEdgesRequest) returns (lpg.ScanEdgesResponse) {}
+    rpc Expand(lpg.ExpandRequest) returns (lpg.ExpandResponse) {}
+}
+
 service NidxIndexer {
   rpc Index(nodewriter.IndexMessage) returns (nodewriter.OpStatus) {}
+  rpc IndexSubgraph(lpg.IndexSubgraphRequest) returns (lpg.IndexSubgraphResponse) {}
 }
 
 // This is a subset from writer.proto, with the things we need for notifications

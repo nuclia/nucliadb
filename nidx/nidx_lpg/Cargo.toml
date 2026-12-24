@@ -1,0 +1,17 @@
+[package]
+name = "nidx_lpg"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+anyhow = "1.0.92"
+nidx_protos = { version = "0.1.0", path = "../nidx_protos" }
+nidx_tantivy = { version = "0.1.0", path = "../nidx_tantivy" }
+nidx_types = { version = "0.1.0", path = "../nidx_types" }
+serde_json = "1.0.132"
+tantivy = "0.26"
+tracing = "0.1.40"
+
+[dev-dependencies]
+tempfile = "3.13.0"

@@ -1,0 +1,134 @@
+// nidx labeled property graph (LPG) protos
+//
+
+syntax = "proto3";
+
+package lpg;
+
+//
+// Graph shards API
+//
+
+message NewGraphShardRequest {
+    bytes tenant_id = 1;        // tenant UUID (equivalent to kbid)
+
+    // TODO(lpg): vectorset (nodes and/or edges or by property?)
+}
+
+message NewGraphShardResponse {
+    bytes shard_id = 1;
+}
+
+//
+// Graph indexing API
+//
+
+message IndexSubgraphRequest {
+    bytes shard_id = 1;
+
+    string storage_key = 3;
+}
+
+message IndexSubgraphResponse {}
+
+message IndexSubgraphPayload {
+    repeated uint64 delete_nodes = 2;
+    repeated uint64 delete_edges = 3;
+
+    Subgraph create = 1;
+}
+
+message Subgraph {
+    repeated Node nodes = 1;
+    repeated Edge edges = 2;
+}
+
+message Node {
+    // Unique internal id
+    uint64 id = 1;
+    repeated string labels = 2;
+    repeated Property properties = 5;
+    repeated string taxonomies = 4;
+}
+
+message Edge {
+    // Unique internal id
+    uint64 id = 1;
+    // source node id
+    uint64 source = 2;
+    // destination node id
+    uint64 destination = 3;
+
+    string label = 4;
+    repeated Property properties = 5;
+}
+
+// A property is defined as a key-value pair. A custom proto for it allows us to
+// better define our type system
+message Property {
+    string name = 1;
+
+    oneof value {
+        bool boolean = 2;
+        int64 int = 3;
+        double float = 4;
+        string str = 5;
+        string text = 6;
+        Embedding embedding = 7;
+        // TODO(lpg): date...
+        // TODO(lpg): list[..]
+    }
+
+    message Embedding {
+        repeated float embedding = 1;
+    }
+}
+
+
+//
+// Graph search API
+//
+
+message ScanNodesRequest {
+    NodeFilter filter = 1;
+    optional uint32 limit = 2;
+}
+
+message ScanNodesResponse {
+    repeated Node nodes = 1;
+}
+
+message ScanEdgesRequest {
+    EdgeFilter filter = 1;
+    optional uint32 limit = 2;
+}
+
+message ScanEdgesResponse {
+    repeated Edge edges = 1;
+}
+
+message ExpandRequest {
+    // TODO(lpg)
+}
+
+message ExpandResponse {
+    // TODO(lpg)
+}
+
+
+message NodeFilter {
+    message NodeId {
+        uint64 id = 1;
+    }
+    // TODO(lpg): add more filters
+
+    oneof expr {
+        // TODO(lpg): implement AND/OR/NOT filters
+        NodeId id = 1;
+    }
+
+}
+
+message EdgeFilter {
+    optional uint64 id = 1;
+}

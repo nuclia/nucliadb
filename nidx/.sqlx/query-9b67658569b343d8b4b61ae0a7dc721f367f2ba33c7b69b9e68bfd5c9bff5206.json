@@ -26,7 +26,8 @@
                 "vector",
                 "relation",
                 "vector_relation_node",
-                "vector_relation_edge"
+                "vector_relation_edge",
+                "json"
               ]
             }
           }
