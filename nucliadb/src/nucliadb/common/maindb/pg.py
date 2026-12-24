@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
+import time
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 import backoff
@@ -67,6 +69,20 @@ POOL_METRICS_GAUGES = {
     "pool_available": metrics.Gauge("pg_client_pool_connections_available"),
     "requests_waiting": metrics.Gauge("pg_client_pool_requests_waiting"),
 }
+
+# Acquiring a connection from the pool is retried with a short exponential
+# backoff with jitter (50ms, 100ms, 200ms... capped at 500ms) until a total
+# deadline of `acquire_timeout_ms * ACQUIRE_DEADLINE_FACTOR`
+ACQUIRE_DEADLINE_FACTOR = 5
+ACQUIRE_BACKOFF_BASE_SECONDS = 0.05
+ACQUIRE_BACKOFF_MAX_SECONDS = 0.5
+
+
+def _acquire_backoff_seconds(attempt: int) -> float:
+    cap = min(ACQUIRE_BACKOFF_BASE_SECONDS * (2**attempt), ACQUIRE_BACKOFF_MAX_SECONDS)
+    # Equal jitter (between cap/2 and cap) so callers that timed out together
+    # don't retry at the same time
+    return cap / 2 + random.uniform(0, cap / 2)
 
 
 class DataLayer:
@@ -301,11 +317,13 @@ class PGDriver(Driver):
                     optional_args["max_idle"] = self.max_idle_seconds
                 if self.max_lifetime_seconds is not None:
                     optional_args["max_lifetime"] = self.max_lifetime_seconds
+                # No `check` on checkout: it costs an extra round trip per
+                # query. Broken connections are discarded when returned to the
+                # pool, and max_idle/max_lifetime recycle old ones.
                 self.pool = psycopg_pool.AsyncConnectionPool(
                     self.url,
                     min_size=self.connection_pool_min_size,
                     max_size=self.connection_pool_max_size,
-                    check=psycopg_pool.AsyncConnectionPool.check_connection,
                     open=False,
                     **optional_args,
                 )
@@ -356,23 +374,37 @@ class PGDriver(Driver):
 
     @asynccontextmanager
     async def _get_connection(self) -> AsyncGenerator[psycopg.AsyncConnection]:
-        timeout = self.acquire_timeout_ms / 1000
-        # Manual retry loop since backoff.on_exception does not play well with async context managers
-        retries = 0
+        with pg_observer({"type": "acquire"}):
+            async with AsyncExitStack() as stack:
+                conn = await self._acquire_connection(stack)
+                yield conn
+
+    async def _acquire_connection(self, stack: AsyncExitStack) -> psycopg.AsyncConnection:
+        """Get a connection from the pool, registering its release in `stack`.
+
+        Waiting in the pool queue is preferred over sleeping, so each attempt
+        waits up to `acquire_timeout_ms` and, on timeout, retries after a short
+        jittered backoff until the total deadline is reached.
+        """
+        acquire_timeout = self.acquire_timeout_ms / 1000
+        deadline = time.monotonic() + acquire_timeout * ACQUIRE_DEADLINE_FACTOR
+        attempt = 0
         while True:
-            with pg_observer({"type": "acquire"}):
-                try:
-                    async with self.pool.connection(timeout=timeout) as conn:
-                        yield conn
-                        return
-                except psycopg_pool.PoolTimeout as e:
+            remaining = deadline - time.monotonic()
+            attempt_timeout = max(min(acquire_timeout, remaining), 0.001)
+            try:
+                return await stack.enter_async_context(self.pool.connection(timeout=attempt_timeout))
+            except psycopg_pool.PoolTimeout:
+                backoff_seconds = _acquire_backoff_seconds(attempt)
+                if time.monotonic() + backoff_seconds >= deadline:
                     logger.warning(
-                        f"Timeout getting connection from the pool, backing off. Retries = {retries}"
+                        "Timeout getting connection from the pool, giving up",
+                        extra={"attempts": attempt + 1},
                     )
-                    if retries < 3:
-                        await asyncio.sleep(1)
-                        retries += 1
-                    else:
-                        raise e
-                except Exception as e:
-                    raise e
+                    raise
+                logger.info(
+                    "Timeout getting connection from the pool, backing off",
+                    extra={"attempt": attempt, "backoff_seconds": backoff_seconds},
+                )
+                await asyncio.sleep(backoff_seconds)
+                attempt += 1
