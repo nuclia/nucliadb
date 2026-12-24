@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT * FROM segments WHERE id = ANY($1)",
+  "query": "SELECT s.id, s.index_id, s.seq, s.records, s.size_bytes, s.merge_job_id, s.index_metadata, s.delete_at, sc.storage_id AS \"storage_id?\"\n               FROM segments s\n               LEFT JOIN segment_clones sc ON sc.segment_id = s.id\n               WHERE s.merge_job_id = $1\n               ORDER BY s.seq ASC",
   "describe": {
     "columns": [
       {
@@ -42,11 +42,16 @@
         "ordinal": 7,
         "name": "delete_at",
         "type_info": "Timestamp"
+      },
+      {
+        "ordinal": 8,
+        "name": "storage_id?",
+        "type_info": "Int8"
       }
     ],
     "parameters": {
       "Left": [
-        "Int8Array"
+        "Int8"
       ]
     },
     "nullable": [
@@ -57,8 +62,9 @@
       true,
       true,
       false,
-      true
+      true,
+      false
     ]
   },
-  "hash": "dbba7b3d3289425bae711aedbf73fbc3699f857f86f84d95c3b556d05c5658b0"
+  "hash": "613712bac01e5b603c5653eeeb22eab71b18e0afdaaed9a3c5561611ee0bfba5"
 }

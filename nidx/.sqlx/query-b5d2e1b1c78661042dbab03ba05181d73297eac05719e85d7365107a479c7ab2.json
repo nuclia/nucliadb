@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH to_purge AS (\n                   SELECT segments.id, COALESCE(sc.storage_id, segments.id) AS blob_id\n                   FROM segments\n                   LEFT JOIN indexes ON segments.index_id = indexes.id\n                   LEFT JOIN segment_clones sc ON sc.segment_id = segments.id\n                   WHERE segments.delete_at < NOW() OR indexes.deleted_at IS NOT NULL\n               )\n               SELECT\n                   tp.id AS \"id: SegmentId\",\n                   tp.blob_id AS \"storage_id!: SegmentId\",\n                   (\n                       NOT EXISTS (\n                           SELECT 1 FROM segments s\n                           WHERE s.id = tp.blob_id\n                             AND NOT EXISTS (SELECT 1 FROM segment_clones sc WHERE sc.segment_id = s.id)\n                             AND s.id NOT IN (SELECT id FROM to_purge)\n                       )\n                       AND NOT EXISTS (\n                           SELECT 1 FROM segment_clones sc\n                           WHERE sc.storage_id = tp.blob_id\n                             AND sc.segment_id NOT IN (SELECT id FROM to_purge)\n                       )\n                   ) AS \"can_delete_blob!\"\n               FROM to_purge tp",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: SegmentId",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "storage_id!: SegmentId",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "can_delete_blob!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "b5d2e1b1c78661042dbab03ba05181d73297eac05719e85d7365107a479c7ab2"
+}

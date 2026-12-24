@@ -166,6 +166,50 @@ impl Index {
         .await
     }
 
+    pub async fn for_shard_for_share(
+        meta: impl Executor<'_, Database = Postgres>,
+        shard_id: Uuid,
+    ) -> sqlx::Result<Vec<Index>> {
+        sqlx::query_as!(
+            Index,
+            r#"SELECT id, shard_id, kind as "kind: IndexKind", name, configuration, updated_at, deleted_at
+               FROM indexes
+               WHERE shard_id = $1 AND deleted_at IS NULL
+               ORDER BY id
+               FOR SHARE"#,
+            shard_id
+        )
+        .fetch_all(meta)
+        .await
+    }
+
+    pub async fn clone_to_shard(
+        &self,
+        meta: impl Executor<'_, Database = Postgres>,
+        target_shard_id: Uuid,
+    ) -> sqlx::Result<Index> {
+        let inserted = sqlx::query!(
+            r#"INSERT INTO indexes (shard_id, kind, name, configuration)
+               VALUES ($1, $2, $3, $4)
+               RETURNING id AS "id: IndexId", updated_at"#,
+            target_shard_id,
+            self.kind as IndexKind,
+            &self.name,
+            &self.configuration,
+        )
+        .fetch_one(meta)
+        .await?;
+        Ok(Index {
+            id: inserted.id,
+            shard_id: target_shard_id,
+            kind: self.kind,
+            name: self.name.clone(),
+            configuration: self.configuration.clone(),
+            updated_at: inserted.updated_at,
+            deleted_at: None,
+        })
+    }
+
     pub async fn for_shards(
         meta: impl Executor<'_, Database = Postgres>,
         shard_ids: &[Uuid],

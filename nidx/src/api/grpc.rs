@@ -125,6 +125,17 @@ impl NidxApi for ApiServer {
         }))
     }
 
+    async fn clone_shard(&self, request: Request<ShardId>) -> Result<Response<ShardCreated>> {
+        let request = request.into_inner();
+        let shard_id = Uuid::from_str(&request.id).map_err(NidxError::from)?;
+
+        let shard = shards::clone_shard(&self.meta, shard_id).await?;
+
+        Ok(Response::new(ShardCreated {
+            id: shard.id.to_string(),
+        }))
+    }
+
     async fn delete_shard(&self, request: Request<ShardId>) -> Result<Response<ShardId>> {
         // TODO? analytics event
         let request = request.into_inner();

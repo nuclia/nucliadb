@@ -107,7 +107,8 @@ pub async fn export_shard(
 
     // Export segments
     for segment in segments {
-        let download = storage.get(&segment.id.storage_key()).await?;
+        let storage_key = segment.storage_key();
+        let download = storage.get(&storage_key).await?;
         let reader = download
             .into_stream()
             .map_err(std::io::Error::from)

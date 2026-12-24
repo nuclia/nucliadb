@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT * FROM segments WHERE merge_job_id = $1 ORDER BY seq ASC",
+  "query": "SELECT s.id, s.index_id, s.seq, s.records, s.size_bytes, s.merge_job_id, s.index_metadata, s.delete_at, sc.storage_id AS \"storage_id?\"\n               FROM segments s\n               LEFT JOIN segment_clones sc ON sc.segment_id = s.id\n               WHERE s.index_id = $1 AND s.delete_at IS NULL",
   "describe": {
     "columns": [
       {
@@ -42,6 +42,11 @@
         "ordinal": 7,
         "name": "delete_at",
         "type_info": "Timestamp"
+      },
+      {
+        "ordinal": 8,
+        "name": "storage_id?",
+        "type_info": "Int8"
       }
     ],
     "parameters": {
@@ -57,8 +62,9 @@
       true,
       true,
       false,
-      true
+      true,
+      false
     ]
   },
-  "hash": "e66c16e5e6a36efad477c45001a18596c19bb929096c94523b46f63d43a91a2e"
+  "hash": "4635f2d3e4bd763ed46e142639b8aa681ac2d74f62edd97cec7ae69f1ce8cc4d"
 }

@@ -13,7 +13,7 @@
 // limitations under the License.
 //
 
-use crate::metadata::{Index, IndexId, IndexKind, SegmentId, Shard};
+use crate::metadata::{Index, IndexId, IndexKind, Segment, SegmentId, Shard};
 use crate::metrics;
 use crate::metrics::searcher::{ACTIVE_SHARDS, DESIRED_SHARDS, EVICTED_SHARDS};
 use crate::settings::SearcherSettings;
@@ -135,7 +135,13 @@ pub async fn run_sync(
 
             let sync_semaphore = Arc::new(Semaphore::new(settings.parallel_index_syncs));
             let mut tasks = JoinSet::new();
-            for index in indexes.into_iter().chain(retry_indexes).chain(indexes_to_sync) {
+            let mut seen_indexes = HashSet::new();
+            for index in indexes
+                .into_iter()
+                .chain(retry_indexes)
+                .chain(indexes_to_sync)
+                .filter(|index| seen_indexes.insert(index.id))
+            {
                 let index_id = index.id;
                 let meta2 = meta.clone();
                 let index_metadata2 = Arc::clone(&index_metadata);
@@ -227,10 +233,27 @@ async fn sync_index(
     let diff = sync_metadata.diff(&index.id, &operations).await;
 
     // Download new segments
+    let added_ids: Vec<SegmentId> = diff.added_segments.into_iter().collect();
+    let added_segments = if added_ids.is_empty() {
+        Vec::new()
+    } else {
+        let segments = Segment::select_many(&meta.pool, &added_ids).await?;
+        if segments.len() != added_ids.len() {
+            return Err(anyhow!(
+                "Missing {} segment metadata rows while syncing index {:?}",
+                added_ids.len() - segments.len(),
+                index.id
+            ));
+        }
+        segments
+    };
+
     let mut tasks = JoinSet::new();
-    for segment_id in diff.added_segments {
+    for segment in added_segments {
         let storage2 = Arc::clone(&storage);
-        let location = sync_metadata.segment_location(&index.id, &segment_id);
+        let location = sync_metadata.segment_location(&index.id, &segment.id);
+        let storage_key = segment.storage_key();
+        let segment_id = segment.id;
 
         // Segment already downloaded (from a previous try)
         if let Ok(true) = tokio::fs::try_exists(&location).await {
@@ -242,13 +265,13 @@ async fn sync_index(
             // but failing here is expensive, so we do some extra retries
             let mut retries = 0;
             loop {
-                let result = download_segment(storage2.clone(), segment_id, location.clone()).await;
+                let result = download_segment(storage2.clone(), storage_key.clone(), location.clone()).await;
                 if let Err(e) = result {
                     let _ = tokio::fs::remove_dir_all(&location).await;
                     if retries > 3 {
                         return Err(e);
                     } else {
-                        warn!(?segment_id, "Failure to download a segment, will retry: {e:?}");
+                        warn!(?segment_id, %storage_key, "Failure to download a segment, will retry: {e:?}");
                     }
                     retries += 1;
                 } else {

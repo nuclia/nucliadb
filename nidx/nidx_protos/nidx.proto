@@ -8,6 +8,7 @@ import "nidx_protos/nodewriter.proto";
 service NidxApi {
   rpc GetShard(nodereader.GetShardRequest) returns (noderesources.Shard) {}
   rpc NewShard(nodewriter.NewShardRequest) returns (noderesources.ShardCreated) {}
+  rpc CloneShard(noderesources.ShardId) returns (noderesources.ShardCreated) {}
   rpc DeleteShard(noderesources.ShardId) returns (noderesources.ShardId) {}
   rpc ListShards(noderesources.EmptyQuery) returns (noderesources.ShardIds) {}
   rpc ConfigureShards(ShardsConfig) returns (noderesources.EmptyQuery) {}

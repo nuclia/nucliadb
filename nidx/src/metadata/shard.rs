@@ -45,6 +45,16 @@ impl Shard {
             .await
     }
 
+    pub async fn get_for_share(meta: impl Executor<'_, Database = Postgres>, id: Uuid) -> sqlx::Result<Shard> {
+        sqlx::query_as!(
+            Shard,
+            "SELECT * FROM shards WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
+            id
+        )
+        .fetch_one(meta)
+        .await
+    }
+
     pub async fn exist_many(meta: impl Executor<'_, Database = Postgres>, ids: &[Uuid]) -> sqlx::Result<Vec<Uuid>> {
         sqlx::query_scalar!("SELECT id FROM shards WHERE id = ANY($1) AND deleted_at IS NULL", ids)
             .fetch_all(meta)

@@ -13,33 +13,57 @@
 // limitations under the License.
 //
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures::StreamExt;
 use object_store::DynObjectStore;
 use tracing::*;
 
-use crate::{NidxMetadata, metadata::Segment};
+use crate::{
+    NidxMetadata,
+    metadata::{Segment, SegmentId},
+};
 
 /// Purge segments that have not been ready for a while:
 /// - Uploads that failed
 /// - Recent deletions
 pub async fn purge_segments(meta: &NidxMetadata, storage: &Arc<DynObjectStore>) -> anyhow::Result<()> {
-    let deleted_segments = Segment::marked_as_deleted(&meta.pool).await?;
-    let paths: Vec<_> = deleted_segments.iter().map(|sid| Ok(sid.storage_key())).collect();
-    let results = storage
-        .delete_stream(futures::stream::iter(paths).boxed())
-        .collect::<Vec<_>>()
-        .await;
+    let purgeable = Segment::purgeable(&meta.pool).await?;
 
-    let mut deleted = Vec::new();
-    for (segment_id, result) in deleted_segments.iter().zip(results.iter()) {
-        match result {
-            Ok(_) | Err(object_store::Error::NotFound { .. }) => deleted.push(*segment_id),
-            Err(e) => warn!("Error deleting segment from storage: {e:?}"),
+    let mut rows_to_delete = Vec::new();
+    let mut blobs_to_delete: HashMap<SegmentId, Vec<SegmentId>> = HashMap::new();
+    for segment in purgeable {
+        if segment.can_delete_blob {
+            blobs_to_delete.entry(segment.storage_id).or_default().push(segment.id);
+        } else {
+            // Another segment still references this blob; only drop the DB row.
+            rows_to_delete.push(segment.id);
         }
     }
-    Segment::delete_many(&meta.pool, &deleted).await?;
+
+    if !blobs_to_delete.is_empty() {
+        let blob_entries: Vec<(SegmentId, Vec<SegmentId>)> = blobs_to_delete.into_iter().collect();
+        let paths: Vec<_> = blob_entries
+            .iter()
+            .map(|(storage_id, _)| Ok(storage_id.storage_key()))
+            .collect();
+        let results = storage
+            .delete_stream(futures::stream::iter(paths).boxed())
+            .collect::<Vec<_>>()
+            .await;
+
+        for ((_, segment_ids), result) in blob_entries.into_iter().zip(results) {
+            match result {
+                Ok(_) | Err(object_store::Error::NotFound { .. }) => rows_to_delete.extend(segment_ids),
+                Err(e) => warn!("Error deleting segment from storage: {e:?}"),
+            }
+        }
+    }
+
+    if !rows_to_delete.is_empty() {
+        Segment::delete_many(&meta.pool, &rows_to_delete).await?;
+    }
 
     Ok(())
 }

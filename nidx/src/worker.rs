@@ -143,7 +143,7 @@ pub async fn run_job(
     segments.iter().enumerate().for_each(|(i, s)| {
         let storage = storage.clone();
         let work_dir = download_dir.path().join(i.to_string());
-        download_tasks.spawn(download_segment(storage, s.id, work_dir));
+        download_tasks.spawn(download_segment(storage, s.storage_key(), work_dir));
     });
     let span = info_span!("download_segments");
     match download_tasks
