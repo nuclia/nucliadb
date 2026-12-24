@@ -78,6 +78,12 @@ KB_FIELDS: dict[int, type] = {
 }
 
 
+def _is_basic_generic_field(field_type: FieldType.ValueType, field_id: str) -> bool:
+    """Generic title/summary have a kb_fields row (to store their status), but
+    whether they exist depends on the resource basic"""
+    return field_type == FieldType.GENERIC and field_id in VALID_GENERIC_FIELDS
+
+
 class Resource:
     def __init__(
         self,
@@ -252,18 +258,52 @@ class Resource:
 
     # Fields
     async def get_fields(
-        self, load_values: bool = False
+        self, load_values: bool = False, load_status: bool = False
     ) -> dict[tuple[FieldType.ValueType, str], Field]:
         """
         Get all fields of the resource.
         Params:
-            force: If True, forces a refresh of the fields from the database, ignoring any cached values.
-            load_values: If True, loads the values of the fields from the database. If False, only the field orm objects are created and cached.
+            load_values: If True, also loads (and caches) the values of the fields.
+            load_status: If True, also loads (and caches) the statuses of the fields.
+        Values and statuses are loaded in bulk with a single query.
         """
+        if load_values or load_status:
+            await self._load_fields_data(with_values=load_values, with_status=load_status)
+            return self.fields
+
         for type, field in await self.get_fields_ids():
             if (type, field) not in self.fields:
-                self.fields[(type, field)] = await self.get_field(field, type, load=load_values)
+                self.fields[(type, field)] = await self.get_field(field, type, load=False)
         return self.fields
+
+    async def _load_fields_data(self, *, with_values: bool, with_status: bool) -> None:
+        fields_data = await datamanagers.fields.get_fields_data(
+            self.txn,
+            kbid=self.kbid,
+            rid=self.uuid,
+            with_values=with_values,
+            with_status=with_status,
+        )
+        fields_data_by_id = {(data.field_type, data.field_id): data for data in fields_data}
+
+        field_ids = {
+            field_key for field_key in fields_data_by_id if not _is_basic_generic_field(*field_key)
+        }
+        field_ids.update(self._generic_field_ids(await self.get_basic()))
+
+        for field_type, field_id in field_ids:
+            field_key = (field_type, field_id)
+            if field_key not in self.fields:
+                self.fields[field_key] = KB_FIELDS[field_type](id=field_id, resource=self)
+            field_obj = self.fields[field_key]
+
+            data = fields_data_by_id.get(field_key)
+            # Generic values live in the resource basic, not in kb_fields
+            if with_values and data is not None and data.value is not None:
+                if field_type != FieldType.GENERIC:
+                    field_obj.cache_raw_value(data.value)
+            if with_status:
+                field_obj.cache_status(data.status if data is not None else None)
 
     async def get_fields_ids(self) -> list[tuple[FieldType.ValueType, str]]:
         # Use a set to make sure we don't have duplicate field ids
@@ -274,16 +314,21 @@ class Resource:
                 result.add((f.field_type, f.field))
         # We make sure that title and summary are set to be added
         basic = await self.get_basic()
-        if basic is not None:
-            for generic in VALID_GENERIC_FIELDS:
-                append = True
-                if generic == "title" and basic.title == "":
-                    append = False
-                elif generic == "summary" and basic.summary == "":
-                    append = False
-                if append:
-                    result.add((FieldType.GENERIC, generic))
+        result.update(self._generic_field_ids(basic))
         return list(result)
+
+    @staticmethod
+    def _generic_field_ids(basic: PBBasic | None) -> list[tuple[FieldType.ValueType, str]]:
+        if basic is None:
+            return []
+        generic_field_ids = []
+        for generic in VALID_GENERIC_FIELDS:
+            if generic == "title" and basic.title == "":
+                continue
+            if generic == "summary" and basic.summary == "":
+                continue
+            generic_field_ids.append((FieldType.GENERIC, generic))
+        return generic_field_ids
 
     async def get_field(self, key: str, type: FieldType.ValueType, load: bool = True):
         field = (type, key)

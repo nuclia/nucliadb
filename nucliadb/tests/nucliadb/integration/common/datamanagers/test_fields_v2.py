@@ -17,10 +17,14 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 #
+from unittest.mock import MagicMock, patch
+
+import psycopg
 import pytest
 
 from nucliadb.common.datamanagers import fields, kb, resources
 from nucliadb.common.maindb.driver import Driver
+from nucliadb.ingest.fields.conversation import Conversation
 from nucliadb.ingest.orm.knowledgebox import KnowledgeBox
 from nucliadb.ingest.orm.resource import Resource
 from nucliadb_protos import resources_pb2 as rpb2
@@ -290,3 +294,63 @@ async def test_delete_nonexistent_field_is_noop(maindb_driver: Driver, kbid: str
     async with maindb_driver.rw_transaction() as txn:
         await fields.delete(txn, kbid=kbid, rid=rid, field_type=TEXT, field_id="ghost")
         await txn.commit()  # must not raise
+
+
+# ---------------------------------------------------------------------------
+# bulk loading of field values and statuses
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_resource_get_fields_loads_values_and_statuses_in_one_query(
+    maindb_driver: Driver, kbid: str, rid: str
+) -> None:
+    body = rpb2.FieldText(body="hello", format=rpb2.FieldText.Format.PLAIN)
+    conversation_metadata = rpb2.FieldConversation(pages=2, size=10, total=15)
+    async with maindb_driver.rw_transaction() as txn:
+        await fields.set(txn, kbid=kbid, rid=rid, field_type=TEXT, field_id="body", value=body)
+        await fields.set_status(
+            txn, kbid=kbid, rid=rid, field_type=TEXT, field_id="body", status=make_status()
+        )
+        await fields.set(
+            txn, kbid=kbid, rid=rid, field_type="c", field_id="chat", value=conversation_metadata
+        )
+        # Generic title only has a status row, its value comes from the resource basic
+        await fields.set_status(
+            txn,
+            kbid=kbid,
+            rid=rid,
+            field_type="a",
+            field_id="title",
+            status=make_status(wpb2.FieldStatus.Status.ERROR),
+        )
+        await txn.commit()
+
+    async with maindb_driver.ro_transaction() as txn:
+        resource = Resource(txn, MagicMock(), kbid=kbid, uuid=rid, basic=rpb2.Basic(title="My title"))
+        with patch.object(
+            psycopg.AsyncCursor, "execute", autospec=True, side_effect=psycopg.AsyncCursor.execute
+        ) as execute:
+            loaded = await resource.get_fields(load_values=True, load_status=True)
+            assert execute.call_count == 1
+
+            assert set(loaded) == {
+                (rpb2.FieldType.TEXT, "body"),
+                (rpb2.FieldType.CONVERSATION, "chat"),
+                (rpb2.FieldType.GENERIC, "title"),
+            }
+            text_field = loaded[(rpb2.FieldType.TEXT, "body")]
+            assert await text_field.get_value() == body
+            assert await text_field.get_status() == make_status()
+
+            conversation_field = loaded[(rpb2.FieldType.CONVERSATION, "chat")]
+            assert isinstance(conversation_field, Conversation)
+            assert await conversation_field.get_metadata() == conversation_metadata
+            assert await conversation_field.get_status() is None
+
+            title_field = loaded[(rpb2.FieldType.GENERIC, "title")]
+            assert await title_field.get_value() == "My title"
+            assert await title_field.get_status() == make_status(wpb2.FieldStatus.Status.ERROR)
+
+            # Everything was served from the bulk-loaded cache
+            assert execute.call_count == 1

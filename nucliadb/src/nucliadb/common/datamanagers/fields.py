@@ -37,6 +37,7 @@ removes all related field rows via the ON DELETE CASCADE foreign key —
 there is no need for explicit bulk-delete helpers here.
 """
 
+import dataclasses
 from typing import Sequence
 
 from google.protobuf.message import Message
@@ -242,6 +243,65 @@ async def get_statuses(
 def _to_abbr(field_type: rpb2.FieldType.ValueType) -> str:
     """Convert a FieldType enum to its single-character abbreviation."""
     return from_proto.field_type_name(field_type).abbreviation()
+
+
+@dataclasses.dataclass
+class FieldData:
+    field_type: rpb2.FieldType.ValueType
+    field_id: str
+    # Raw serialized value. Always None when values were not requested
+    value: bytes | None
+    # Always None when statuses were not requested
+    status: wpb2.FieldStatus | None
+
+
+@observer.wrap({"type": "field", "op": "get_fields_data"})
+async def get_fields_data(
+    txn: Transaction,
+    *,
+    kbid: str,
+    rid: str,
+    with_values: bool,
+    with_status: bool,
+) -> list[FieldData]:
+    """Get all field rows of a resource in a single query, optionally including
+    their raw values and statuses. This is much cheaper than fetching values
+    and statuses field by field.
+
+    Unlike `get_all_field_ids`, generic title/summary rows are included, as
+    their status is stored here (their value lives in the resource basic).
+    """
+    columns = ["field_type", "field_id"]
+    if with_values:
+        columns.append("value")
+    if with_status:
+        columns.append("status")
+
+    async with _pg_cursor(txn) as cur:
+        await cur.execute(
+            f"SELECT {', '.join(columns)} FROM kb_fields WHERE kbid = %(kbid)s AND rid = %(rid)s",
+            {"kbid": kbid, "rid": rid},
+        )
+        rows = await cur.fetchall()
+
+    fields_data = []
+    for row in rows:
+        row_values = dict(zip(columns, row))
+        raw_value = row_values.get("value")
+        raw_status = row_values.get("status")
+        status = None
+        if raw_status is not None:
+            status = wpb2.FieldStatus()
+            status.ParseFromString(bytes(raw_status))
+        fields_data.append(
+            FieldData(
+                field_type=to_proto.field_type(row_values["field_type"]),
+                field_id=row_values["field_id"],
+                value=bytes(raw_value) if raw_value is not None else None,
+                status=status,
+            )
+        )
+    return fields_data
 
 
 @observer.wrap({"type": "field", "op": "get_all_field_ids"})

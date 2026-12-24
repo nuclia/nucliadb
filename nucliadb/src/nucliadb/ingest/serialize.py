@@ -168,7 +168,10 @@ async def serialize_resource(
 
     fields_task = None
     if should_serialize_fields:
-        fields_task = asyncio.create_task(orm_resource.get_fields())
+        # Values and statuses are loaded in bulk to avoid one query per field
+        fields_task = asyncio.create_task(
+            orm_resource.get_fields(load_values=include_values, load_status=include_errors)
+        )
 
     await serialize_resource_metadata(orm_resource, resource, show)
 
