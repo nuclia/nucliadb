@@ -17,6 +17,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 #
+import asyncio
+import time
 
 import psycopg_pool
 import pytest
@@ -43,6 +45,36 @@ async def test_pg_driver_pool_timeout(pg):
     # Should now work
     async with driver.rw_transaction():
         pass
+
+
+async def test_pg_driver_waiter_gets_connection_as_soon_as_released(pg):
+    url = f"postgresql://postgres:postgres@{pg[0]}:{pg[1]}/postgres"
+    driver = PGDriver(
+        url, connection_pool_min_size=1, connection_pool_max_size=1, acquire_timeout_ms=5000
+    )
+    await driver.initialize()
+    try:
+        hold_seconds = 0.3
+        holder_got_connection = asyncio.Event()
+
+        async def hold_connection():
+            async with driver._get_connection():
+                holder_got_connection.set()
+                await asyncio.sleep(hold_seconds)
+
+        holder = asyncio.create_task(hold_connection())
+        await holder_got_connection.wait()
+
+        start = time.monotonic()
+        async with driver._get_connection():
+            waited = time.monotonic() - start
+        await holder
+
+        # The waiter is unblocked when the connection is released, not when
+        # the acquire timeout expires
+        assert hold_seconds * 0.8 < waited < hold_seconds + 0.5
+    finally:
+        await driver.finalize()
 
 
 async def _clear_db(driver: Driver):

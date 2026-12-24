@@ -328,6 +328,7 @@ class PredictEngine:
         try:
             return await func(**request_args)
         except TimeoutError as exc:
+            logger.warning("Predict request timed out")
             raise PredictTimeoutError() from exc
 
     @predict_observer.wrap({"type": "rephrase"})
