@@ -26,6 +26,7 @@ from fastapi_versioning import version
 
 from nucliadb.common.ids import FieldId, ParagraphId
 from nucliadb.common.models_utils import to_proto
+from nucliadb.common.settings import resource_read_settings
 from nucliadb.models.internal import augment as internal_augment
 from nucliadb.models.internal.augment import (
     Augment,
@@ -131,7 +132,7 @@ async def augment_endpoint(
         return AugmentResponse(resources={}, fields={}, paragraphs={})
 
     with request_caches():
-        max_ops = asyncio.Semaphore(50)
+        max_ops = asyncio.Semaphore(resource_read_settings.augment_max_concurrent_operations)
 
         first_augmented = await augmentor.augment(kbid, augmentations, concurrency_control=max_ops)
         response = build_augment_response(item, first_augmented)

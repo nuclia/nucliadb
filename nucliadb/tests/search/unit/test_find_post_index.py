@@ -25,6 +25,7 @@ import pytest
 from nidx_protos import nodereader_pb2, noderesources_pb2
 
 from nucliadb.common.ids import ParagraphId
+from nucliadb.common.settings import ResourceReadSettings
 from nucliadb.models.internal.augment import AugmentedParagraph
 from nucliadb.search.augmentor.models import ResourceHydrationOptions, TextBlockHydrationOptions
 from nucliadb.search.search.find_merge import build_find_response
@@ -42,7 +43,19 @@ from nucliadb_models.resource import Resource
 from nucliadb_models.search import SCORE_TYPE, ResourceProperties
 
 
-async def test_find_post_index_search(expected_find_response: dict[str, Any], predict_mock):
+@pytest.mark.parametrize(("configured_limit", "expected_limit"), [(None, 30), ("2", 2)])
+async def test_find_post_index_search(
+    expected_find_response: dict[str, Any],
+    predict_mock: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    configured_limit: str | None,
+    expected_limit: int,
+) -> None:
+    if configured_limit is None:
+        monkeypatch.delenv("FIND_MAX_CONCURRENT_HYDRATION_OPERATIONS", raising=False)
+    else:
+        monkeypatch.setenv("FIND_MAX_CONCURRENT_HYDRATION_OPERATIONS", configured_limit)
+
     query = "How should I validate this?"
     search_response = nodereader_pb2.SearchResponse(
         shard_ids=["my-queried-shard"],
@@ -174,11 +187,12 @@ async def test_find_post_index_search(expected_find_response: dict[str, Any], pr
         text_blocks, _, _, _ = await text_block_search("kbid", retrieval)
 
     with (
+        patch("nucliadb.search.search.find_merge.resource_read_settings", ResourceReadSettings()),
         patch("nucliadb.search.search.find.get_external_index_manager", return_value=None),
         patch(
             "nucliadb.search.search.find_merge.augment_resources_deep",
             side_effect=mock_augment_resources,
-        ),
+        ) as resource_hydration,
         patch(
             "nucliadb.search.augmentor.augmentor.augment_paragraph",
             side_effect=mock_augment_paragraph,
@@ -204,6 +218,14 @@ async def test_find_post_index_search(expected_find_response: dict[str, Any], pr
         )
         resp = find_response.model_dump()
         assert expected_find_response == resp
+
+    before_rerank, after_rerank = resource_hydration.await_args_list
+    semaphore = before_rerank.kwargs["concurrency_control"]
+    assert after_rerank.kwargs["concurrency_control"] is semaphore
+    for _ in range(expected_limit):
+        assert not semaphore.locked()
+        await semaphore.acquire()
+    assert semaphore.locked()
 
 
 @pytest.fixture

@@ -27,6 +27,7 @@ from starlette.status import HTTP_503_SERVICE_UNAVAILABLE
 from nucliadb.common.exceptions import InvalidQueryError
 from nucliadb.common.external_index_providers.base import TextBlockMatch
 from nucliadb.common.models_utils import to_proto
+from nucliadb.common.settings import resource_read_settings
 from nucliadb.models.internal.augment import Paragraph, ParagraphText
 from nucliadb.search.api.v1.router import KB_PREFIX, api
 from nucliadb.search.api.v1.utils import get_injected_security_groups
@@ -168,7 +169,12 @@ async def rerank(
         to_augment.append(Paragraph.from_text_block_match(text_block))
 
     augmented_paragraphs = await augment_paragraphs(
-        kbid, given=to_augment, select=[ParagraphText()], concurrency_control=asyncio.Semaphore(50)
+        kbid,
+        given=to_augment,
+        select=[ParagraphText()],
+        concurrency_control=asyncio.Semaphore(
+            resource_read_settings.retrieve_max_concurrent_hydration_operations
+        ),
     )
 
     to_rerank = []

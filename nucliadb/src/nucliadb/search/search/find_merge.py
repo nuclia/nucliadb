@@ -24,6 +24,7 @@ from nidx_protos.nodereader_pb2 import GraphSearchResponse, SearchResponse
 
 from nucliadb.common.external_index_providers.base import TextBlockMatch
 from nucliadb.common.ids import ParagraphId
+from nucliadb.common.settings import resource_read_settings
 from nucliadb.models.internal.augment import AugmentedParagraph, Paragraph, ParagraphText
 from nucliadb.search.augmentor import augment_paragraphs
 from nucliadb.search.augmentor.models import (
@@ -169,7 +170,7 @@ async def hydrate_and_rerank(
     metadata. It also returns an ordered list of best matches.
 
     """
-    max_operations = asyncio.Semaphore(50)
+    max_operations = asyncio.Semaphore(resource_read_settings.find_max_concurrent_hydration_operations)
 
     # Iterate text blocks to create an "index" for faster access by id and get a
     # list of text block ids and resource ids to hydrate
