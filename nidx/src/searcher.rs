@@ -51,6 +51,7 @@ use tempfile::tempdir;
 use crate::grpc_server::GrpcServer;
 use crate::metadata::IndexId;
 use crate::metrics::searcher::REFRESH_QUEUE_LEN;
+use crate::searcher::shard_selector::StsKubernetesCluster;
 use crate::settings::SearcherSettings;
 use crate::{NidxMetadata, Settings};
 
@@ -191,18 +192,36 @@ pub async fn run(settings: Settings, shutdown: CancellationToken) -> anyhow::Res
         match searcher_settings.shard_partitioning.method {
             crate::settings::ShardPartitioningMethod::Single => (Arc::new(SingleNodeCluster), None),
             crate::settings::ShardPartitioningMethod::Kubernetes => {
-                let (node_lister, task) = KubernetesCluster::new_cluster_and_task(
-                    searcher_settings.shard_partitioning.kubernetes.namespace.clone(),
-                    shutdown.clone(),
-                )
-                .await?;
-                let task_id = tasks.spawn(task).id();
-                // Now that the reader task is started, we can wait until we are ready
-                info!("Initializing kubernetes API");
-                node_lister.wait_until_ready().await?;
-                let available_nodes = node_lister.list_nodes();
-                info!(?available_nodes, "Kubernetes API initialized");
-                (Arc::new(node_lister), Some(task_id))
+                match searcher_settings.shard_partitioning.kubernetes.mode {
+                    crate::settings::KubernetesDeployMode::Deployment => {
+                        let (node_lister, task) = KubernetesCluster::new_cluster_and_task(
+                            searcher_settings.shard_partitioning.kubernetes.namespace.clone(),
+                            shutdown.clone(),
+                        )
+                        .await?;
+                        let task_id = tasks.spawn(task).id();
+                        // Now that the reader task is started, we can wait until we are ready
+                        info!("Initializing kubernetes API (deploy mode)");
+                        node_lister.wait_until_ready().await?;
+                        let available_nodes = node_lister.list_nodes();
+                        info!(?available_nodes, "Kubernetes API initialized");
+                        (Arc::new(node_lister), Some(task_id))
+                    }
+                    crate::settings::KubernetesDeployMode::StatefulSet => {
+                        let (node_lister, task) = StsKubernetesCluster::new_cluster_and_task(
+                            searcher_settings.shard_partitioning.kubernetes.namespace.clone(),
+                            shutdown.clone(),
+                        )
+                        .await?;
+                        let task_id = tasks.spawn(task).id();
+                        // Now that the reader task is started, we can wait until we are ready
+                        info!("Initializing kubernetes API (sts mode)");
+                        node_lister.wait_until_ready().await?;
+                        let available_nodes = node_lister.list_nodes();
+                        info!(?available_nodes, "Kubernetes API initialized");
+                        (Arc::new(node_lister), Some(task_id))
+                    }
+                }
             }
         };
 

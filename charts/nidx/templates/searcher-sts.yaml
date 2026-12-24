@@ -1,20 +1,29 @@
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: nidx-searcher
   labels:
     app: nidx-searcher
+    app.kubernetes.io/name: nidx-searcher
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
     version: "{{ .Chart.Version | replace "+" "_" }}"
     chart: "{{ .Chart.Name }}"
     release: "{{ .Release.Name }}"
     heritage: "{{ .Release.Service }}"
 spec:
   replicas: {{ .Values.searcher.replicas | default 2 }}
+  revisionHistoryLimit: {{ .Values.revisionHistoryLimit }}
+  podManagementPolicy: OrderedReady
+  updateStrategy:
+    type: RollingUpdate
+  serviceName: nidx-searcher-headless
   selector:
     matchLabels:
       app: nidx-searcher
-      release: "{{ .Release.Name }}"
-      heritage: "{{ .Release.Service }}"
+      app.kubernetes.io/name: nidx-searcher
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/managed-by: {{ .Release.Service }}
   template:
     metadata:
       name: nidx-searcher
@@ -31,6 +40,9 @@ spec:
         {{- end }}
       labels:
         app: nidx-searcher
+        app.kubernetes.io/name: nidx-searcher
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/managed-by: {{ .Release.Service }}
         version: "{{ .Chart.Version | replace "+" "_" }}"
         chart: "{{ .Chart.Name }}"
         release: "{{ .Release.Name }}"
@@ -64,9 +76,13 @@ spec:
       serviceAccountName: {{ if kindIs "string" .Values.searcher.serviceAccount }}{{ .Values.searcher.serviceAccount }}{{ else }}{{ .Values.searcher.serviceAccount.name | default "default" }}{{ end }}
       volumes:
       - name: data-dir
-        emptyDir:
+        hostPath:
+          path: /var/lib/kubelet/nidx-searcher/{{ .Release.Namespace }}
+          type: DirectoryOrCreate
       containers:
       - name: nidx-searcher
+        securityContext:
+          privileged: false
         image: "{{ .Values.containerRegistry }}/{{ .Values.image }}"
         imagePullPolicy: {{ .Values.imagePullPolicy }}
         command: ["nidx", "searcher"]
@@ -90,6 +106,10 @@ spec:
             valueFrom:
               fieldRef:
                 fieldPath: status.podIP
+          - name: POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
         ports:
         - name: metrics
           containerPort: 10010

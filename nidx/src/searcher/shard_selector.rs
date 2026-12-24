@@ -46,7 +46,7 @@ impl ListNodes for SingleNodeCluster {
     }
 }
 
-/// Implementation of `ListNodes` for kubernetes clusters
+/// Implementation of `ListNodes` for kubernetes clusters using a Deployment
 #[derive(Clone)]
 pub struct KubernetesCluster {
     pods: kube::runtime::reflector::store::Store<Pod>,
@@ -153,7 +153,139 @@ impl KubernetesCluster {
         Ok(self.pods.wait_until_ready().await?)
     }
 }
+
 impl ListNodes for KubernetesCluster {
+    fn list_nodes(&self) -> Vec<String> {
+        let mut ready_pods: Vec<_> = self
+            .pods
+            .state()
+            .iter()
+            .filter(|pod| Self::pod_ready(pod))
+            .filter_map(|pod| pod.status.as_ref().map(|s| s.pod_ip.as_ref().map(Self::pod_address)))
+            .flatten()
+            .collect();
+
+        // Always include ourselves, even if we are not ready
+        if !ready_pods.contains(&self.my_address) {
+            ready_pods.push(self.my_address.clone());
+        }
+
+        ready_pods
+    }
+
+    fn this_node(&self) -> String {
+        self.my_address.clone()
+    }
+}
+
+/// Implementation of `ListNodes` for kubernetes clusters using a StatefulSet
+#[derive(Clone)]
+pub struct StsKubernetesCluster {
+    pods: kube::runtime::reflector::store::Store<Pod>,
+    my_address: String,
+}
+
+impl StsKubernetesCluster {
+    pub async fn new_cluster_and_task(
+        namespace: String,
+        shutdown: CancellationToken,
+    ) -> anyhow::Result<(Self, impl Future<Output = anyhow::Result<()>>)> {
+        let my_address = Self::pod_address(&std::env::var("HOSTNAME")?);
+
+        // Create a store that keeps an updated view of `nidx-searcher` pods
+        let client = kube::Client::try_default().await?;
+        let pods: kube::Api<Pod> = kube::Api::namespaced(client, &namespace);
+        let watcher_config = kube::runtime::watcher::Config::default().labels("app=nidx-searcher");
+        let (store_reader, store_writer) = kube::runtime::reflector::store();
+        let stream = kube::runtime::reflector::reflector(store_writer, kube::runtime::watcher(pods, watcher_config));
+
+        let task_reader = store_reader.clone();
+        let task = async move {
+            // Read the stream continuously in order to keep the store updated
+            let mut stream = pin!(stream);
+            let mut prev_pods = HashSet::new();
+            let mut retries = 0;
+            loop {
+                tokio::select! {
+                    result = stream.try_next() => {
+                        if let Err(e) = result {
+                            warn!(?e, "Error updating kubernetes cluster");
+                            if retries > 5 {
+                                return Err(e.into())
+                            } else {
+                                retries += 1;
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                continue;
+                            }
+                        } else if retries > 0 {
+                            retries -= 1;
+                        }
+                        let new_pods = task_reader
+                            .state()
+                            .iter()
+                            .filter(|pod| Self::pod_ready(pod))
+                            .filter_map(|pod| pod.metadata.name.as_ref().map(Self::pod_address))
+                            .collect();
+                        if new_pods != prev_pods {
+                            info!(?prev_pods, ?new_pods, "Kubernetes detected cluster topology change");
+                            prev_pods = new_pods;
+                        }
+                    }
+                    _ = shutdown.cancelled() => { return Ok(()) }
+                }
+            }
+        };
+
+        Ok((
+            Self {
+                pods: store_reader,
+                my_address,
+            },
+            task,
+        ))
+    }
+
+    fn pod_ready(p: &Pod) -> bool {
+        if p.metadata.deletion_timestamp.is_some() {
+            // Pod is terminating
+            return false;
+        }
+        let Some(status) = p.status.as_ref() else {
+            // Pod doesn't have status
+            return false;
+        };
+        if status.phase.as_deref() != Some("Running") {
+            // Pod is not running
+            return false;
+        }
+        let Some(container_statuses) = status.container_statuses.as_ref() else {
+            // Pod doesn't have container status
+            return false;
+        };
+        if container_statuses.iter().any(|cs| !cs.ready) {
+            // Any container is not ready
+            return false;
+        }
+        // Any condition exists and says it's not ready
+        if let Some(conds) = &p.status.as_ref().unwrap().conditions
+            && conds.iter().any(|c| c.type_ == "Ready" && c.status == "False")
+        {
+            return false;
+        }
+
+        true
+    }
+
+    fn pod_address(ip: &String) -> String {
+        format!("{ip}:10001")
+    }
+
+    pub async fn wait_until_ready(&self) -> anyhow::Result<()> {
+        Ok(self.pods.wait_until_ready().await?)
+    }
+}
+
+impl ListNodes for StsKubernetesCluster {
     fn list_nodes(&self) -> Vec<String> {
         let mut ready_pods: Vec<_> = self
             .pods
