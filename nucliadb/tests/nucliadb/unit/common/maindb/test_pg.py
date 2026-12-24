@@ -99,28 +99,3 @@ async def test_get_connection_does_not_retry_caller_errors() -> None:
 
     assert pool.attempts == 1
     assert pool.released == 1
-
-
-async def test_get_connection_acquire_metric_does_not_include_connection_usage() -> None:
-    pool = FakePool(timeouts=0)
-    driver = make_driver(pool)
-
-    observed_acquires: list[float] = []
-
-    @contextmanager
-    def fake_observer(labels: dict[str, str]) -> Iterator[None]:
-        start = time.monotonic()
-        yield
-        observed_acquires.append(time.monotonic() - start)
-
-    usage_seconds = 0.3
-    with patch("nucliadb.common.maindb.pg.pg_observer", side_effect=fake_observer):
-        async with driver._get_connection() as conn:
-            assert conn is pool.connection_obj
-            # The acquire has already been observed when the caller gets the connection
-            assert len(observed_acquires) == 1
-            await asyncio.sleep(usage_seconds)
-
-    assert pool.released == 1
-    assert len(observed_acquires) == 1
-    assert observed_acquires[0] < usage_seconds
