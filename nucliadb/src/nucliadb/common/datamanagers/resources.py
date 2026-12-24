@@ -352,6 +352,26 @@ async def get_basic(
         return pb
 
 
+@observer.wrap({"type": "resources", "op": "get_basics"})
+async def get_basics(txn: Transaction, *, kbid: str, rids: list[str]) -> dict[str, resources_pb2.Basic]:
+    """Return the basic of a set of resources in a single query. Resources
+    that don't exist or have no basic are not in the result."""
+    if not rids:
+        return {}
+    async with _pg_cursor(txn) as cur:
+        await cur.execute(
+            "SELECT rid, basic FROM kb_resources "
+            "WHERE kbid = %(kbid)s AND rid = ANY(%(rids)s) AND basic IS NOT NULL",
+            {"kbid": kbid, "rids": rids},
+        )
+        basics = {}
+        async for rid, raw_basic in cur:
+            pb = resources_pb2.Basic()
+            pb.ParseFromString(bytes(raw_basic))
+            basics[_to_rid(rid)] = pb
+        return basics
+
+
 @observer.wrap({"type": "resources", "op": "iter"})
 async def iter(*, kbid: str) -> AsyncIterator[str]:
     async with with_ro_transaction() as txn:

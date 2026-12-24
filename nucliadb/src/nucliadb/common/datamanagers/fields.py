@@ -37,8 +37,11 @@ removes all related field rows via the ON DELETE CASCADE foreign key —
 there is no need for explicit bulk-delete helpers here.
 """
 
-from typing import Sequence
+import dataclasses
+from collections.abc import Collection
+from typing import Any, Sequence
 
+import psycopg.sql
 from google.protobuf.message import Message
 
 from nucliadb.common.datamanagers.utils import _pg_cursor, observer
@@ -242,6 +245,74 @@ async def get_statuses(
 def _to_abbr(field_type: rpb2.FieldType.ValueType) -> str:
     """Convert a FieldType enum to its single-character abbreviation."""
     return from_proto.field_type_name(field_type).abbreviation()
+
+
+@dataclasses.dataclass
+class FieldData:
+    field_type: rpb2.FieldType.ValueType
+    field_id: str
+    # Raw serialized value. None when not requested for this field type
+    value: bytes | None
+    # None when not requested for this field type
+    status: wpb2.FieldStatus | None
+
+
+@observer.wrap({"type": "field", "op": "get_fields_data"})
+async def get_fields_data(
+    txn: Transaction,
+    *,
+    kbid: str,
+    rids: list[str],
+    values_for: Collection[rpb2.FieldType.ValueType] = (),
+    statuses_for: Collection[rpb2.FieldType.ValueType] = (),
+) -> dict[str, list[FieldData]]:
+    """Get all field rows of a set of resources in a single query. Raw values
+    and statuses are only returned for the field types in `values_for` and
+    `statuses_for`, so we don't transfer data nobody asked for. This is much
+    cheaper than fetching values and statuses field by field.
+
+    Unlike `get_all_field_ids`, generic title/summary rows are included, as
+    their status is stored here (their value lives in the resource basic).
+
+    Every requested rid is in the result, with an empty list if it has no fields.
+    """
+    if not rids:
+        return {}
+
+    columns = [psycopg.sql.SQL("rid, field_type, field_id")]
+    params: dict[str, Any] = {"kbid": kbid, "rids": rids}
+    if values_for:
+        columns.append(psycopg.sql.SQL("CASE WHEN field_type = ANY(%(value_types)s) THEN value END"))
+        params["value_types"] = sorted({_to_abbr(field_type) for field_type in values_for})
+    if statuses_for:
+        columns.append(psycopg.sql.SQL("CASE WHEN field_type = ANY(%(status_types)s) THEN status END"))
+        params["status_types"] = sorted({_to_abbr(field_type) for field_type in statuses_for})
+
+    async with _pg_cursor(txn) as cur:
+        query = psycopg.sql.SQL(
+            "SELECT {columns} FROM kb_fields WHERE kbid = %(kbid)s AND rid = ANY(%(rids)s)"
+        ).format(columns=psycopg.sql.SQL(", ").join(columns))
+        await cur.execute(query, params)
+        rows = await cur.fetchall()
+
+    fields_data: dict[str, list[FieldData]] = {rid: [] for rid in rids}
+    for row in rows:
+        rid, field_type, field_id, *extra = row
+        raw_value = extra.pop(0) if values_for else None
+        raw_status = extra.pop(0) if statuses_for else None
+        status = None
+        if raw_status is not None:
+            status = wpb2.FieldStatus()
+            status.ParseFromString(bytes(raw_status))
+        fields_data.setdefault(rid.hex, []).append(
+            FieldData(
+                field_type=to_proto.field_type(field_type),
+                field_id=field_id,
+                value=bytes(raw_value) if raw_value is not None else None,
+                status=status,
+            )
+        )
+    return fields_data
 
 
 @observer.wrap({"type": "field", "op": "get_all_field_ids"})

@@ -17,10 +17,15 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 #
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import psycopg
 import pytest
 
+from nucliadb.common.cache import resource_cache
 from nucliadb.common.datamanagers import fields, kb, resources
 from nucliadb.common.maindb.driver import Driver
+from nucliadb.ingest.fields.conversation import Conversation
 from nucliadb.ingest.orm.knowledgebox import KnowledgeBox
 from nucliadb.ingest.orm.resource import Resource
 from nucliadb_protos import resources_pb2 as rpb2
@@ -290,3 +295,142 @@ async def test_delete_nonexistent_field_is_noop(maindb_driver: Driver, kbid: str
     async with maindb_driver.rw_transaction() as txn:
         await fields.delete(txn, kbid=kbid, rid=rid, field_type=TEXT, field_id="ghost")
         await txn.commit()  # must not raise
+
+
+# ---------------------------------------------------------------------------
+# bulk loading of field values and statuses
+# ---------------------------------------------------------------------------
+
+
+def _queries(execute: MagicMock) -> int:
+    # Ignore the empty queries the pool runs to check connections on checkout
+    return sum(1 for call in execute.call_args_list if str(call.args[1]).strip())
+
+
+@pytest.mark.asyncio
+async def test_resource_get_fields_loads_values_and_statuses_in_one_query(
+    maindb_driver: Driver, kbid: str, rid: str
+) -> None:
+    body = rpb2.FieldText(body="hello", format=rpb2.FieldText.Format.PLAIN)
+    conversation_metadata = rpb2.FieldConversation(pages=2, size=10, total=15)
+    async with maindb_driver.rw_transaction() as txn:
+        await fields.set(txn, kbid=kbid, rid=rid, field_type=TEXT, field_id="body", value=body)
+        await fields.set_status(
+            txn, kbid=kbid, rid=rid, field_type=TEXT, field_id="body", status=make_status()
+        )
+        await fields.set(
+            txn, kbid=kbid, rid=rid, field_type="c", field_id="chat", value=conversation_metadata
+        )
+        # Generic title only has a status row, its value comes from the resource basic
+        await fields.set_status(
+            txn,
+            kbid=kbid,
+            rid=rid,
+            field_type="a",
+            field_id="title",
+            status=make_status(wpb2.FieldStatus.Status.ERROR),
+        )
+        await txn.commit()
+
+    async with maindb_driver.ro_transaction() as txn:
+        resource = Resource(txn, MagicMock(), kbid=kbid, uuid=rid, basic=rpb2.Basic(title="My title"))
+        with patch.object(
+            psycopg.AsyncCursor, "execute", autospec=True, side_effect=psycopg.AsyncCursor.execute
+        ) as execute:
+            loaded = await resource.get_fields(load_values=True, load_status=True)
+            assert _queries(execute) == 1
+
+            assert set(loaded) == {
+                (rpb2.FieldType.TEXT, "body"),
+                (rpb2.FieldType.CONVERSATION, "chat"),
+                (rpb2.FieldType.GENERIC, "title"),
+            }
+            text_field = loaded[(rpb2.FieldType.TEXT, "body")]
+            assert await text_field.get_value() == body
+            assert await text_field.get_status() == make_status()
+
+            conversation_field = loaded[(rpb2.FieldType.CONVERSATION, "chat")]
+            assert isinstance(conversation_field, Conversation)
+            assert await conversation_field.get_metadata() == conversation_metadata
+            assert await conversation_field.get_status() is None
+
+            title_field = loaded[(rpb2.FieldType.GENERIC, "title")]
+            assert await title_field.get_value() == "My title"
+            assert await title_field.get_status() == make_status(wpb2.FieldStatus.Status.ERROR)
+
+            # Everything was served from the bulk-loaded cache
+            assert _queries(execute) == 1
+
+
+@pytest.mark.asyncio
+async def test_resource_cache_prefetch_loads_resources_and_fields_in_batches(
+    maindb_driver: Driver, kbid: str
+) -> None:
+    rids = [Resource.new_unique_rid() for _ in range(3)]
+    async with maindb_driver.rw_transaction() as txn:
+        for rid in rids:
+            await resources.set(txn, kbid=kbid, rid=rid, basic=rpb2.Basic(title=f"title {rid}"))
+            await fields.set(
+                txn, kbid=kbid, rid=rid, field_type=TEXT, field_id="body", value=rpb2.FieldText(body=rid)
+            )
+            await fields.set_status(
+                txn, kbid=kbid, rid=rid, field_type=TEXT, field_id="body", status=make_status()
+            )
+            await fields.set(
+                txn,
+                kbid=kbid,
+                rid=rid,
+                field_type="c",
+                field_id="chat",
+                value=rpb2.FieldConversation(pages=1),
+            )
+            await fields.set_status(
+                txn, kbid=kbid, rid=rid, field_type="c", field_id="chat", status=make_status()
+            )
+        await txn.commit()
+    missing_rid = Resource.new_unique_rid()
+    text_only = {rpb2.FieldType.TEXT}
+
+    with (
+        patch("nucliadb.common.cache.get_storage", AsyncMock(return_value=MagicMock())),
+        resource_cache(10) as rcache,
+        patch.object(
+            psycopg.AsyncCursor, "execute", autospec=True, side_effect=psycopg.AsyncCursor.execute
+        ) as execute,
+    ):
+        await rcache.prefetch(
+            kbid,
+            [*rids, missing_rid],
+            field_values_for=text_only,
+            field_statuses_for=text_only,
+            batch_size=2,
+        )
+        # 2 batches, with a basics and a fields query each
+        assert _queries(execute) == 4
+
+        assert await rcache.get(kbid, missing_rid) is None
+        for rid in rids:
+            resource = await rcache.get(kbid, rid)
+            assert resource is not None
+            assert (await resource.get_basic()).title == f"title {rid}"
+            loaded = await resource.get_fields(load_values=True, load_status=True, field_types=text_only)
+            # All fields are known, but only the requested types were loaded
+            assert set(loaded) == {
+                (rpb2.FieldType.TEXT, "body"),
+                (rpb2.FieldType.CONVERSATION, "chat"),
+                (rpb2.FieldType.GENERIC, "title"),
+            }
+            body = loaded[(rpb2.FieldType.TEXT, "body")]
+            assert await body.get_value() == rpb2.FieldText(body=rid)
+            assert await body.get_status() == make_status()
+            chat = loaded[(rpb2.FieldType.CONVERSATION, "chat")]
+            assert isinstance(chat, Conversation)
+            assert chat.metadata is None
+            assert not chat._status_loaded
+
+        # Everything was served from the prefetched resources
+        assert _queries(execute) == 4
+
+        # Prefetching again what's already loaded doesn't query
+        await rcache.prefetch(kbid, rids, field_values_for=text_only, batch_size=2)
+        assert _queries(execute) == 4
