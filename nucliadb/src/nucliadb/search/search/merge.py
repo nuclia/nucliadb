@@ -39,6 +39,7 @@ from nucliadb.common.models_utils.from_proto import (
     RelationNodeTypePbMap,
     RelationTypePbMap,
 )
+from nucliadb.common.settings import resource_read_settings
 from nucliadb.models.internal.augment import AugmentedParagraph, Metadata, ParagraphText
 from nucliadb.models.internal.augment import Paragraph as AugmentorParagraph
 from nucliadb.search import logger
@@ -474,7 +475,9 @@ async def merge_results(
     *,
     resource_hydration_options: ResourceHydrationOptions,
 ) -> KnowledgeboxSearchResults:
-    concurrency_control = asyncio.Semaphore(50)
+    concurrency_control = asyncio.Semaphore(
+        resource_read_settings.search_max_concurrent_hydration_operations
+    )
 
     api_results = KnowledgeboxSearchResults()
     resources = set()

@@ -22,6 +22,11 @@ from pydantic_settings import BaseSettings
 
 
 class ResourceReadSettings(BaseSettings):
+    search_max_concurrent_hydration_operations: int = Field(
+        default=50,
+        gt=0,
+        description="Maximum concurrent paragraph hydration operations per search request",
+    )
     find_max_concurrent_hydration_operations: int = Field(
         default=30,
         gt=0,
