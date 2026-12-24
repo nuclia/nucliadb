@@ -37,6 +37,8 @@ NOTE: deleting a kb_resources row (or its parent kbs row) automatically removes 
 related kb_conversations rows via the ON DELETE CASCADE foreign key.
 """
 
+from collections.abc import Collection
+
 from nucliadb.common.datamanagers.utils import _pg_cursor
 from nucliadb.common.maindb.driver import Transaction
 from nucliadb_protos.resources_pb2 import Conversation as PBConversation
@@ -188,6 +190,42 @@ async def get_splits_metadata(
         pb = SplitsMetadata()
         pb.ParseFromString(bytes(row[0]))
         return pb
+
+
+async def get_many_splits_metadata(
+    txn: Transaction,
+    *,
+    kbid: str,
+    field_ids: Collection[tuple[str, str]],
+) -> dict[tuple[str, str], SplitsMetadata]:
+    """Get the splits metadata of a set of conversation fields, identified by
+    (rid, field id), in a single query. Conversations without splits metadata
+    are not in the result."""
+    if not field_ids:
+        return {}
+
+    rids = [rid for rid, _ in field_ids]
+    keys = [key for _, key in field_ids]
+    async with _pg_cursor(txn) as cur:
+        await cur.execute(
+            """
+            SELECT c.rid, c.field_id, c.value
+            FROM kb_conversations c
+            JOIN unnest(%(rids)s::uuid[], %(keys)s::text[]) AS w(rid, field_id)
+              ON c.rid = w.rid AND c.field_id = w.field_id
+            WHERE c.kbid = %(kbid)s AND c.field_type = 'c' AND c.page = %(page)s
+              AND c.value IS NOT NULL
+            """,
+            {"kbid": kbid, "rids": rids, "keys": keys, "page": _SPLITS_METADATA_PAGE},
+        )
+        rows = await cur.fetchall()
+
+    result = {}
+    for rid, field_id, value in rows:
+        pb = SplitsMetadata()
+        pb.ParseFromString(bytes(value))
+        result[(rid.hex, field_id)] = pb
+    return result
 
 
 async def set_splits_metadata(

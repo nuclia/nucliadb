@@ -24,18 +24,25 @@ import nucliadb_models
 import nucliadb_models.filters
 import nucliadb_models.resource
 from nucliadb.common import datamanagers
+from nucliadb.common.datamanagers.resources import ResourceColumn
 from nucliadb.common.ids import FIELD_TYPE_NAME_TO_STR, FieldId, ParagraphId
+from nucliadb.ingest.fields.generic import VALID_GENERIC_FIELDS
+from nucliadb.ingest.serialize import get_fields_to_load
 from nucliadb.models.internal.augment import (
     Augment,
     Augmented,
     AugmentedField,
     AugmentedParagraph,
     AugmentedResource,
+    ConversationAnswerOrAfter,
+    ConversationAttachments,
     ConversationAugment,
     ConversationProp,
     DeepResourceAugment,
     FieldAugment,
     FieldProp,
+    FieldText,
+    FieldValue,
     FileAugment,
     FileProp,
     Metadata,
@@ -49,13 +56,16 @@ from nucliadb.models.internal.augment import (
 from nucliadb.search.augmentor.metrics import augmentor_observer
 from nucliadb.search.augmentor.models import ResourceHydrationOptions
 from nucliadb.search.augmentor.utils import limited_concurrency
+from nucliadb.search.search import cache
 from nucliadb_models.common import FieldTypeName
 from nucliadb_models.resource import Resource
+from nucliadb_protos.resources_pb2 import FieldType
 
 from .extracted_text import extracted_texts, nidx_et_cache
-from .fields import augment_field
-from .paragraphs import augment_paragraph
-from .resources import augment_resource, augment_resource_deep
+from .fields import augment_field, db_augment_field
+from .loader import AugmentLoader
+from .paragraphs import augment_paragraph, db_augment_paragraph
+from .resources import augment_resource, augment_resource_deep, db_augment_resource, resource_columns
 
 
 @augmentor_observer.wrap({"type": "augment"})
@@ -64,6 +74,7 @@ async def augment(
     augmentations: list[Augment],
     *,
     concurrency_control: asyncio.Semaphore | None = None,
+    loader: AugmentLoader | None = None,
 ) -> Augmented:
     """Process multiple augmentations concurrently and return the augmented content.
 
@@ -71,8 +82,12 @@ async def augment(
     maindb blob storage and/or nidx. For improved performance, make sure this is
     called inside the context of `nucliadb.search.search.cache` `request_caches`
 
+    With a `loader`, the maindb data needed is loaded in bulk before
+    augmenting. Reuse the loader across calls of the same request to avoid
+    loading the same data again.
+
     """
-    ops = AugmentorOps(kbid)
+    ops = AugmentorOps(kbid, loader=loader)
     await ops.parse(augmentations)
     return await ops.run(concurrency_control=concurrency_control)
 
@@ -95,8 +110,9 @@ async def augment_paragraphs(
 
 
 class AugmentorOps:
-    def __init__(self, kbid: str):
+    def __init__(self, kbid: str, *, loader: AugmentLoader | None = None):
         self.kbid = kbid
+        self.loader = loader
 
         # augments
         self.resource_augments: dict[str, list[ResourceProp]] = {}
@@ -152,21 +168,15 @@ class AugmentorOps:
             opts.field_type_filter.extend(augmentation.field_type_filter)
 
     async def _parse_field(self, augmentation: FieldAugment) -> None:
+        # augmenting resource fields, get all their field ids at once
+        resources_field_ids = await self._get_resources_field_ids(
+            [id for id in augmentation.given if isinstance(id, str)]
+        )
+
         unfiltered_field_ids: list[FieldId] = []
         for id in augmentation.given:
             if isinstance(id, str):
-                # augmenting resource fields
-                rid = id
-                all_field_ids = await datamanagers.atomic.resources.get_all_field_ids(
-                    kbid=self.kbid, rid=rid
-                )
-                if all_field_ids is None:
-                    continue
-
-                unfiltered_field_ids.extend(
-                    FieldId.from_pb(rid=rid, field_type=field_id_pb.field_type, key=field_id_pb.field)
-                    for field_id_pb in all_field_ids.fields
-                )
+                unfiltered_field_ids.extend(resources_field_ids.get(id, []))
 
             elif isinstance(id, FieldId):
                 unfiltered_field_ids.append(id)
@@ -202,6 +212,23 @@ class AugmentorOps:
         for field_id in field_ids:
             self.field_augments.setdefault(field_id, []).extend(augmentation.select)
             self.field_texts.add(field_id)
+
+    async def _get_resources_field_ids(self, rids: list[str]) -> dict[str, list[FieldId]]:
+        rids = list(dict.fromkeys(rids))
+        if not rids:
+            return {}
+        async with datamanagers.with_ro_transaction() as txn:
+            fields_data = await datamanagers.fields.get_fields_data(txn, kbid=self.kbid, rids=rids)
+
+        resources_field_ids: dict[str, list[FieldId]] = {}
+        for rid, resource_fields in fields_data.items():
+            resources_field_ids[rid] = [
+                FieldId.from_pb(rid=rid, field_type=field.field_type, key=field.field_id)
+                for field in resource_fields
+                # like get_all_field_ids, skip the rows storing generic title/summary status
+                if not (field.field_type == FieldType.GENERIC and field.field_id in VALID_GENERIC_FIELDS)
+            ]
+        return resources_field_ids
 
     def _parse_file_field(self, augmentation: FileAugment) -> None:
         for id in augmentation.given:
@@ -242,6 +269,9 @@ class AugmentorOps:
         *,
         concurrency_control: asyncio.Semaphore | None = None,
     ) -> Augmented:
+        if self.loader is not None:
+            await self._load(self.loader)
+
         nidx_extracted_texts = await extracted_texts(self.kbid, self.field_texts, self.paragraph_texts)
 
         # we don't care here if nidx has been available or not as the fallback
@@ -253,6 +283,82 @@ class AugmentorOps:
             nidx_et_cache.reset(token)
 
         return augmented
+
+    async def _load(self, loader: AugmentLoader) -> None:
+        resources: dict[str, set[ResourceColumn]] = {}
+        for rid, resource_select in self.resource_augments.items():
+            resources.setdefault(rid, set()).update(resource_columns(resource_select))
+        for field_id in self.field_augments:
+            resources.setdefault(field_id.rid, set())
+        for paragraph_id in self.paragraph_augments:
+            resources.setdefault(paragraph_id.rid, set())
+
+        field_values = []
+        conversation_splits_metadata = []
+        for field_id, field_select in self.field_augments.items():
+            if field_id.pb_type == FieldType.CONVERSATION:
+                # conversation values are their metadata, needed to iterate messages too
+                reads_messages = any(
+                    isinstance(prop, (FieldText, ConversationAttachments, ConversationAnswerOrAfter))
+                    for prop in field_select
+                )
+                if reads_messages or any(isinstance(prop, FieldValue) for prop in field_select):
+                    field_values.append(field_id)
+                if reads_messages:
+                    conversation_splits_metadata.append(field_id)
+            elif field_id.pb_type == FieldType.KEY_VALUE or any(
+                isinstance(prop, FieldValue) for prop in field_select
+            ):
+                field_values.append(field_id)
+
+        await loader.load(
+            resources=resources,
+            field_values=field_values,
+            conversation_splits_metadata=conversation_splits_metadata,
+        )
+
+        # Deep resources are serialized from the request resource cache, prefetch
+        # them grouped by hydration options
+        deep_resources_by_opts: dict[str, tuple[ResourceHydrationOptions, list[str]]] = {}
+        for rid, opts in self.deep_resource_augments.items():
+            deep_resources_by_opts.setdefault(opts.model_dump_json(), (opts, []))[1].append(rid)
+        for opts, rids in deep_resources_by_opts.values():
+            fields_to_load = get_fields_to_load(opts.show, opts.field_type_filter, opts.extracted)
+            await cache.prefetch_resources(
+                self.kbid,
+                rids,
+                load_fields=fields_to_load.fields,
+                field_values_for=fields_to_load.values_for,
+                field_statuses_for=fields_to_load.statuses_for,
+            )
+
+    async def _augment_resource(self, rid: str, select: list[ResourceProp]) -> AugmentedResource | None:
+        if self.loader is None:
+            return await augment_resource(self.kbid, rid, select)
+        resource = self.loader.get_resource(rid)
+        if resource is None:
+            return None
+        return await db_augment_resource(resource, select)
+
+    async def _augment_field(
+        self, field_id: FieldId, select: list[FieldProp | FileProp | ConversationProp]
+    ) -> AugmentedField | None:
+        if self.loader is None:
+            return await augment_field(self.kbid, field_id, select)
+        field = await self.loader.get_field(field_id)
+        if field is None:
+            return None
+        return await db_augment_field(field, field_id, select)
+
+    async def _augment_paragraph(
+        self, paragraph_id: ParagraphId, select: list[ParagraphProp], metadata: Metadata | None
+    ) -> AugmentedParagraph | None:
+        if self.loader is None:
+            return await augment_paragraph(self.kbid, paragraph_id, select, metadata)
+        field = await self.loader.get_field(paragraph_id.field_id)
+        if field is None:
+            return None
+        return await db_augment_paragraph(field.resource, field, paragraph_id, select, metadata)
 
     async def _run_augmentations(
         self,
@@ -267,7 +373,7 @@ class AugmentorOps:
         for rid, resource_select in self.resource_augments.items():
             task = asyncio.create_task(
                 limited_concurrency(  # type: ignore[arg-type]
-                    augment_resource(self.kbid, rid, resource_select),
+                    self._augment_resource(rid, resource_select),
                     max_ops=concurrency_control,
                 )
             )
@@ -287,9 +393,7 @@ class AugmentorOps:
         for field_id, field_select in self.field_augments.items():
             task = asyncio.create_task(
                 limited_concurrency(
-                    augment_field(  # type: ignore[arg-type]
-                        self.kbid, field_id, field_select
-                    ),
+                    self._augment_field(field_id, field_select),  # type: ignore[arg-type]
                     max_ops=concurrency_control,
                 )
             )
@@ -298,8 +402,8 @@ class AugmentorOps:
         for paragraph_id, (paragraph_select, metadata) in self.paragraph_augments.items():
             task = asyncio.create_task(
                 limited_concurrency(
-                    augment_paragraph(  # type: ignore[arg-type]
-                        self.kbid, paragraph_id, paragraph_select, metadata
+                    self._augment_paragraph(  # type: ignore[arg-type]
+                        paragraph_id, paragraph_select, metadata
                     ),
                     max_ops=concurrency_control,
                 )

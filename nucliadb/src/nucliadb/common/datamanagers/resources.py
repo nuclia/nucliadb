@@ -33,9 +33,9 @@ Each row represents one resource in a knowledge box and stores:
 
 import logging
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Collection, Mapping
 from dataclasses import dataclass
-from typing import Final, Literal, TypeAlias, assert_never, cast
+from typing import Any, Final, Literal, TypeAlias, assert_never, cast
 
 import psycopg.errors
 import psycopg.sql
@@ -431,6 +431,56 @@ async def get(
     Non-requested fields are left as UNSET. Requested SQL NULL values are returned as None.
     """
     return await _get(txn, kbid=kbid, rid=rid, columns=columns, for_update=for_update)
+
+
+@observer.wrap({"type": "resources", "op": "get_many"})
+async def get_many(
+    txn: Transaction,
+    *,
+    kbid: str,
+    columns_by_rid: Mapping[str, Collection[ResourceColumn]],
+) -> dict[str, ResourceData]:
+    """Bulk version of `get`: return the selected columns of a set of
+    resources in a single query. Each resource can select different columns,
+    and a column is only fetched for the resources that selected it.
+
+    Resources that don't exist are not in the result.
+    """
+    rids = list(columns_by_rid)
+    if not rids:
+        return {}
+
+    columns: list[ResourceColumn] = sorted(
+        {column for cols in columns_by_rid.values() for column in cols}
+    )
+    params: dict[str, Any] = {"kbid": kbid, "rids": rids}
+    selected = []
+    for column in columns:
+        params[f"{column}_rids"] = [rid for rid, cols in columns_by_rid.items() if column in cols]
+        selected.append(
+            psycopg.sql.SQL("CASE WHEN rid = ANY({rids}) THEN {column} END").format(
+                rids=psycopg.sql.Placeholder(f"{column}_rids"),
+                column=psycopg.sql.Identifier(column),
+            )
+        )
+
+    query = psycopg.sql.SQL(
+        "SELECT {columns} FROM kb_resources WHERE kbid = %(kbid)s AND rid = ANY(%(rids)s)"
+    ).format(columns=psycopg.sql.SQL(", ").join([psycopg.sql.SQL("rid"), *selected]))
+
+    async with _pg_cursor(txn) as cur:
+        await cur.execute(query, params)
+        rows = await cur.fetchall()
+
+    result = {}
+    for rid, *values in rows:
+        rid = _to_rid(rid)
+        resource = ResourceData()
+        for column, value in zip(columns, values):
+            if column in columns_by_rid[rid]:
+                setattr(resource, column, _deserialize_resource_column(column, value))
+        result[rid] = resource
+    return result
 
 
 async def _get(

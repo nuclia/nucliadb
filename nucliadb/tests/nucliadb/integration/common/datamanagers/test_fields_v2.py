@@ -298,6 +298,76 @@ async def test_delete_nonexistent_field_is_noop(maindb_driver: Driver, kbid: str
 
 
 # ---------------------------------------------------------------------------
+# get_values / resources.get_many
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_get_values_of_exact_fields(maindb_driver: Driver, kbid: str, rid: str) -> None:
+    async with maindb_driver.rw_transaction() as txn:
+        await fields.set(txn, kbid=kbid, rid=rid, field_type=TEXT, field_id="a", value=b"text-a")
+        await fields.set(txn, kbid=kbid, rid=rid, field_type=TEXT, field_id="b", value=b"text-b")
+        await fields.set(txn, kbid=kbid, rid=rid, field_type=FILE, field_id="a", value=b"file-a")
+        await txn.commit()
+
+    async with maindb_driver.ro_transaction() as txn:
+        values = await fields.get_values(
+            txn,
+            kbid=kbid,
+            field_ids=[
+                (rid, rpb2.FieldType.TEXT, "a"),
+                (rid, rpb2.FieldType.FILE, "a"),
+                (rid, rpb2.FieldType.TEXT, "missing"),
+            ],
+        )
+
+    # text "b" exists but wasn't requested
+    assert values == {
+        (rid, rpb2.FieldType.TEXT, "a"): b"text-a",
+        (rid, rpb2.FieldType.FILE, "a"): b"file-a",
+    }
+
+
+@pytest.mark.asyncio
+async def test_resources_get_many_selects_columns_per_resource(
+    maindb_driver: Driver, kbid: str, rid: str
+) -> None:
+    other_rid = Resource.new_unique_rid()
+    async with maindb_driver.rw_transaction() as txn:
+        await resources.set_slug(txn, kbid=kbid, rid=other_rid, slug=f"slug-{other_rid}")
+        for resource_id in (rid, other_rid):
+            await resources.set(
+                txn,
+                kbid=kbid,
+                rid=resource_id,
+                basic=rpb2.Basic(title=f"title-{resource_id}"),
+                origin=rpb2.Origin(url=f"url-{resource_id}"),
+            )
+        await txn.commit()
+
+    async with maindb_driver.ro_transaction() as txn:
+        result = await resources.get_many(
+            txn,
+            kbid=kbid,
+            columns_by_rid={
+                rid: {"basic", "origin"},
+                other_rid: {"basic"},
+                Resource.new_unique_rid(): {"basic"},
+            },
+        )
+
+    # missing resources are not returned
+    assert set(result) == {rid, other_rid}
+    assert result[rid].basic is not None and result[rid].basic.title == f"title-{rid}"
+    assert result[rid].origin is not None and result[rid].origin.url == f"url-{rid}"
+    assert result[rid].extra is resources.UNSET
+    assert result[other_rid].basic is not None
+    assert result[other_rid].basic.title == f"title-{other_rid}"
+    # origin is only fetched for the resources that requested it
+    assert result[other_rid].origin is resources.UNSET
+
+
+# ---------------------------------------------------------------------------
 # bulk loading of field values and statuses
 # ---------------------------------------------------------------------------
 
