@@ -30,7 +30,6 @@ use serde::Deserialize;
 use tokio::sync::{Mutex, Semaphore};
 use uuid::Uuid;
 
-use crate::NidxMetadata;
 use crate::errors::{NidxError, NidxResult};
 use crate::metadata::{IndexId, IndexKind, Segment, SegmentId};
 use crate::metrics::IndexKindLabels;
@@ -145,15 +144,13 @@ impl<T: for<'de> Deserialize<'de>> OpenIndexMetadata<T> for IndexOperations {
 pub struct IndexCache {
     cache: Mutex<ResourceCache<IndexId, IndexSearcher>>,
     sync_metadata: Arc<SyncMetadata>,
-    metadb: NidxMetadata,
 }
 
 impl IndexCache {
-    pub fn new(metadata: Arc<SyncMetadata>, metadb: NidxMetadata) -> Self {
+    pub fn new(metadata: Arc<SyncMetadata>) -> Self {
         IndexCache {
             cache: ResourceCache::new_unbounded().into(),
             sync_metadata: metadata,
-            metadb,
         }
     }
 
@@ -211,14 +208,8 @@ impl IndexCache {
             return Err(crate::errors::NidxError::NotFound);
         };
 
-        let segments = Segment::select_many(&self.metadb.pool, &meta.operations.segments().collect::<Vec<_>>())
-            .await?
-            .into_iter()
-            .map(|s| (s.id, s))
-            .collect::<HashMap<SegmentId, Segment>>();
-
         let open_index = IndexOperations {
-            segments,
+            segments: meta.segments.clone(),
             operations: meta.operations.clone(),
             sync_metadata: self.sync_metadata.clone(),
             index_id: *id,
@@ -663,14 +654,13 @@ mod tests {
     }
 
     mod index_cache {
-        use std::{path::PathBuf, sync::Arc};
+        use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
         use sqlx::types::JsonValue;
         use sqlx::types::time::PrimitiveDateTime;
         use uuid::Uuid;
 
         use crate::{
-            NidxMetadata,
             metadata::Index,
             searcher::{
                 index_cache::IndexCache,
@@ -678,11 +668,10 @@ mod tests {
             },
         };
 
-        #[sqlx::test]
-        async fn test_reload(pool: sqlx::PgPool) -> anyhow::Result<()> {
-            let metadb = NidxMetadata::new_with_pool(pool).await?;
+        #[tokio::test]
+        async fn test_reload() -> anyhow::Result<()> {
             let sync_meta = Arc::new(SyncMetadata::new(PathBuf::new()));
-            let cache = IndexCache::new(sync_meta.clone(), metadb);
+            let cache = IndexCache::new(sync_meta.clone());
 
             // Empty index
             let index = Index {
@@ -697,7 +686,7 @@ mod tests {
             let index_id = index.id;
             let shard_id = index.shard_id;
             let operations = Operations(Vec::new());
-            sync_meta.set(index, operations).await;
+            sync_meta.set(index, operations, HashMap::new()).await;
 
             // Cache is empty, reloading something that does not exists -> Ok (nothing happened)
             assert!(matches!(cache.reload(&2i64.into(), false).await, Ok(false)));

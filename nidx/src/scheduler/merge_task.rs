@@ -17,7 +17,7 @@ use std::collections::HashMap;
 
 use crate::{
     NidxMetadata,
-    metadata::{IndexId, IndexKind, MergeJob, SegmentId},
+    metadata::{IndexKind, MergeJob, MetadataDb},
     settings::MergeSettings,
 };
 use nidx_types::Seq;
@@ -47,58 +47,14 @@ impl MergeScheduler {
     /// merge 100 and 102 (generating a new 102 segment) and segment 101 included
     /// deletions for 100, we'll never apply them and we'll end in an inconsistent
     /// state.
-    pub async fn schedule_merges(&self, meta: &NidxMetadata, last_indexed_seq: Seq) -> anyhow::Result<()> {
-        // TODO: Remove vector index split by metadata when removing tags
-        let indexes = sqlx::query!(
-            r#"
-                -- For each index, gather the seq number before which we want to force deletion of segments
-                -- e.g: gather the seq of the 100th newest deletion, and force merge all segments older than that
-                WITH index_deletion_window AS (
-                    SELECT
-                        id,
-                        COALESCE(
-                            (
-                                -- Biggest seq excluding the N most recent
-                                SELECT MIN(seq) FROM (
-                                    SELECT seq FROM deletions WHERE index_id = indexes.id ORDER BY seq DESC LIMIT $2)
-                                    AS new_deletions
-                                ),
-                            0
-                        ) AS seq
-                    FROM indexes
-                    JOIN deletions ON index_id = indexes.id
-                    GROUP BY indexes.id
-                    HAVING COUNT(*) > $2
-                )
-                -- For each index, a list of mergeable segments with amount of records and deletions
-                SELECT
-                    indexes.id AS "id: IndexId",
-                    indexes.kind AS "kind: IndexKind",
-                    array_agg(
-                        -- segment_id, records, force_merge (has more than N deletions)
-                        (segments.id, records, segments.seq < COALESCE(index_deletion_window.seq, 0))
-                        ORDER BY records DESC
-                    ) AS "segments!: Vec<(SegmentId, i64, bool)>"
-                FROM segments
-                JOIN indexes ON segments.index_id = indexes.id
-                LEFT JOIN index_deletion_window ON segments.index_id = index_deletion_window.id
-                WHERE
-                    delete_at IS NULL AND merge_job_id IS NULL
-                    AND segments.seq <= $1
-                GROUP BY
-                    indexes.id,
-                    indexes.kind,
-                    -- Only merge vector segments with same tags
-                    CASE WHEN kind = 'vector' THEN index_metadata::text ELSE NULL END,
-                    index_deletion_window.id
-                -- Only return indexes with more than one segment or with many deletions
-                HAVING COUNT(segments) > 1 OR index_deletion_window.id IS NOT NULL
-            "#,
-            i64::from(last_indexed_seq),
-            self.merge_settings.max_deletions as i64
-        )
-        .fetch_all(&meta.pool)
-        .await?;
+    pub async fn schedule_merges<DB: MetadataDb>(
+        &self,
+        meta: &NidxMetadata<DB>,
+        last_indexed_seq: Seq,
+    ) -> anyhow::Result<()> {
+        let indexes =
+            MergeJob::mergeable_segments(&meta.pool, last_indexed_seq, self.merge_settings.max_deletions as i64)
+                .await?;
 
         for index in indexes {
             let segment_info: HashMap<_, _> = index.segments.iter().map(|(id, rec, f)| (*id, (*rec, *f))).collect();

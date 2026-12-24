@@ -32,7 +32,7 @@ use uuid::Uuid;
 
 use crate::{
     NidxMetadata,
-    metadata::{Index, IndexId, Segment},
+    metadata::{Index, IndexId, MetadataDb, Segment},
 };
 
 /// Some metadata summary that is useful during import
@@ -43,21 +43,22 @@ struct ExportMetadata {
     segment_sizes: Vec<i64>,
 }
 
-pub async fn export_shard(
-    meta: NidxMetadata,
+pub async fn export_shard<DB: MetadataDb>(
+    meta: NidxMetadata<DB>,
     storage: Arc<DynObjectStore>,
     shard_id: Uuid,
     index_id: Option<IndexId>,
     writer: impl Write + Send + 'static,
 ) -> anyhow::Result<()> {
+    let pg_pool = meta.pg_pool()?.clone();
     let indexes = if let Some(index_id) = index_id {
-        let index = Index::get(&meta.pool, index_id).await?;
+        let index = Index::get(&pg_pool, index_id).await?;
         if index.shard_id != shard_id {
             return Err(anyhow!("index_id does not match shard_id in download_shard()"));
         }
         vec![index]
     } else {
-        Index::for_shard(&meta.pool, shard_id).await?
+        Index::for_shard(&pg_pool, shard_id).await?
     };
 
     // Once the tar builder is created, we must be careful handling errors so that the
@@ -70,7 +71,7 @@ pub async fn export_shard(
 
     // Export metadata (in the order it needs to be imported)
     let index_ids: Vec<IndexId> = indexes.iter().map(|i| i.id).collect();
-    let segments = Segment::in_indexes(&meta.pool, &index_ids).await?;
+    let segments = Segment::in_indexes(&pg_pool, &index_ids).await?;
 
     let metadata = ExportMetadata {
         shard: shard_id,
@@ -94,16 +95,16 @@ pub async fn export_shard(
         .join(",");
 
     let query = &format!("SELECT * FROM shards WHERE id = '{shard_id}'");
-    tar = archive_query(tar, &meta, query, "shards").await?;
+    tar = archive_query(tar, &pg_pool, query, "shards").await?;
 
     let query = &format!("SELECT * FROM indexes WHERE id IN ({index_id_str})");
-    tar = archive_query(tar, &meta, query, "indexes").await?;
+    tar = archive_query(tar, &pg_pool, query, "indexes").await?;
 
     let query = &format!("SELECT * FROM segments WHERE index_id IN ({index_id_str})");
-    tar = archive_query(tar, &meta, query, "segments").await?;
+    tar = archive_query(tar, &pg_pool, query, "segments").await?;
 
     let query = &format!("SELECT * FROM deletions WHERE index_id IN ({index_id_str})");
-    tar = archive_query(tar, &meta, query, "deletions").await?;
+    tar = archive_query(tar, &pg_pool, query, "deletions").await?;
 
     // Export segments
     for segment in segments {
@@ -132,14 +133,14 @@ pub async fn export_shard(
 
 async fn archive_query<W>(
     mut tar: tar::Builder<W>,
-    meta: &NidxMetadata,
+    pool: &sqlx::PgPool,
     query: &str,
     filename: &str,
 ) -> anyhow::Result<tar::Builder<W>>
 where
     W: Write + Send + 'static,
 {
-    let mut query = meta.pool.copy_out_raw(&format!("COPY ({query}) TO STDOUT")).await?;
+    let mut query = pool.copy_out_raw(&format!("COPY ({query}) TO STDOUT")).await?;
 
     // Read all the data to a buffer since we need to know the length beforehand
     let mut data = Vec::new();
@@ -157,11 +158,12 @@ where
     .await?
 }
 
-pub async fn import_shard(
-    meta: NidxMetadata,
+pub async fn import_shard<DB: MetadataDb>(
+    meta: NidxMetadata<DB>,
     storage: Arc<DynObjectStore>,
     reader: impl Read + Send + 'static,
 ) -> anyhow::Result<()> {
+    let pg_pool = meta.pg_pool()?.clone();
     let mut metadata = None;
     let mut segment_count = 0;
     tokio::task::spawn_blocking(move || {
@@ -182,7 +184,7 @@ pub async fn import_shard(
                     );
                     metadata = Some(export_meta);
                 } else {
-                    Handle::current().block_on(import_sql(&meta, table.to_str().unwrap(), &mut entry))?;
+                    Handle::current().block_on(import_sql(&pg_pool, table.to_str().unwrap(), &mut entry))?;
                 }
             } else {
                 Handle::current().block_on(import_file(&storage, path, &mut entry))?;
@@ -215,8 +217,8 @@ pub async fn import_shard(
     .await?
 }
 
-async fn import_sql(meta: &NidxMetadata, table: &str, mut reader: impl Read) -> anyhow::Result<()> {
-    let mut copy = meta.pool.copy_in_raw(&format!("COPY {table:?} FROM STDIN")).await?;
+async fn import_sql(pool: &sqlx::PgPool, table: &str, mut reader: impl Read) -> anyhow::Result<()> {
+    let mut copy = pool.copy_in_raw(&format!("COPY {table:?} FROM STDIN")).await?;
     let mut buf = [0; 4096];
     while let Ok(read) = reader.read(&mut buf) {
         if read == 0 {

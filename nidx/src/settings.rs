@@ -32,6 +32,7 @@ use object_store::{DynObjectStore, gcp::GoogleCloudStorageBuilder};
 use serde::{Deserialize, Deserializer};
 
 use crate::NidxMetadata;
+use crate::metadata::MetadataDb;
 
 #[derive(Clone, Deserialize, Debug)]
 #[serde(tag = "object_store", rename_all = "lowercase")]
@@ -416,15 +417,19 @@ pub struct EnvSettings {
 
 impl EnvSettings {
     pub fn from_env() -> Self {
-        Self::from_config_environment(Environment::default())
+        Self::from_config_environment(Environment::default()).unwrap()
     }
 
-    fn from_config_environment(env: Environment) -> Self {
-        let config = Config::builder().add_source(env.separator("__")).build().unwrap();
-        config.try_deserialize().unwrap()
+    fn from_config_environment(env: Environment) -> anyhow::Result<Self> {
+        let config = Config::builder().add_source(env.separator("__")).build()?;
+        Ok(config.try_deserialize()?)
     }
 
     pub fn from_map(vars: HashMap<String, String>) -> Self {
+        Self::try_from_map(vars).unwrap()
+    }
+
+    pub fn try_from_map(vars: HashMap<String, String>) -> anyhow::Result<Self> {
         let env = Environment::default().source(Some(vars));
         Self::from_config_environment(env)
     }
@@ -432,13 +437,21 @@ impl EnvSettings {
 
 /// Settings wrapper that holds opens a connection to the database
 /// Mainly to avoid blocking on the database while parsing settings
-#[derive(Clone)]
-pub struct Settings {
-    pub metadata: NidxMetadata,
+pub struct Settings<DB: MetadataDb = sqlx::Postgres> {
+    pub metadata: NidxMetadata<DB>,
     pub settings: EnvSettings,
 }
 
-impl Deref for Settings {
+impl<DB: MetadataDb> Clone for Settings<DB> {
+    fn clone(&self) -> Self {
+        Self {
+            metadata: self.metadata.clone(),
+            settings: self.settings.clone(),
+        }
+    }
+}
+
+impl<DB: MetadataDb> Deref for Settings<DB> {
     type Target = EnvSettings;
 
     fn deref(&self) -> &Self::Target {
@@ -446,13 +459,17 @@ impl Deref for Settings {
     }
 }
 
-impl Settings {
+impl<DB: MetadataDb> Settings<DB> {
     pub async fn from_env() -> anyhow::Result<Self> {
         Self::from_env_settings(EnvSettings::from_env()).await
     }
 
     pub async fn from_env_settings(settings: EnvSettings) -> anyhow::Result<Self> {
-        let metadata = NidxMetadata::new(settings.metadata.as_ref().expect("DB config required")).await?;
+        let metadata_settings = settings
+            .metadata
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("DB config required"))?;
+        let metadata = NidxMetadata::<DB>::new(metadata_settings).await?;
         Ok(Self { metadata, settings })
     }
 }

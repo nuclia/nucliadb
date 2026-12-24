@@ -19,9 +19,9 @@ pub mod shards;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-use crate::{Settings, grpc_server::GrpcServer};
+use crate::{Settings, grpc_server::GrpcServer, metadata::MetadataDb};
 
-pub async fn run(settings: Settings, shutdown: CancellationToken) -> anyhow::Result<()> {
+pub async fn run<DB: MetadataDb>(settings: Settings<DB>, shutdown: CancellationToken) -> anyhow::Result<()> {
     let service = grpc::ApiServer::new(&settings).into_router();
     let server = GrpcServer::new("0.0.0.0:10000").await?;
     debug!("Running API at port {}", server.port()?);

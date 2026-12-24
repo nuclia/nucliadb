@@ -3,10 +3,24 @@
 This is the search index component of NucliaDB. It doesn't store the documents itself: it only manages
 the indexes needed in order to perform fast searches on them.
 
-Each index is divided into smaller segments that end up stored in object store (S3, GCS, etc.). This allows us to
+Each index is divided into smaller segments that end up stored in object store (S3, GCS, local files, etc.). This allows us to
 support fast indexing of documents (create and upload segments) while a background process merges multiple segments
 into bigger ones to allow searches to be faster (since they have to hit all segments). The metadata about these
-segments is stored in a PostgreSQL database.
+segments is stored in a PostgreSQL database (or SQLite for single-process embedded use).
+
+## Metadata Backends
+
+- **PostgreSQL (default):** Supported out of the box in both the `nidx` server binary and `nidx_binding`. Required for
+  distributed deployments and shard import/export.
+- **SQLite (optional `sqlite` Cargo feature, enabled by default in `nidx_binding`):** Intended for single-process,
+  embedded deployments without PostgreSQL or NATS. Select it at runtime by setting
+  `METADATA__DATABASE_URL=sqlite:///path/to/nidx.db` (or `sqlite::memory:`). Combined with `file` object stores for
+  segments and messages, all metadata and index data persist on local disk across restarts.
+  - Migrations live in `nidx/migrations_sqlite/`.
+  - Connections use WAL journal mode, `synchronous = NORMAL`, foreign keys enabled, `create_if_missing(true)`,
+    generous `busy_timeout` / `acquire_timeout`, and `BEGIN IMMEDIATE` write transactions.
+  - Limitations: single-process only; shard import/export (`import_export`) is PostgreSQL-only.
+  - See `nidx/nidx_binding/examples/sqlite_demo.py` for an end-to-end embedded Python example.
 
 ## Components
 

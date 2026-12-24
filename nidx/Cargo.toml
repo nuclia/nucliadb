@@ -75,6 +75,7 @@ zstd = "0.13.2"
 
 [features]
 default = ["telemetry"]
+sqlite = ["sqlx/sqlite"]
 telemetry = [
     "dep:sentry",
     "dep:sentry-tracing",

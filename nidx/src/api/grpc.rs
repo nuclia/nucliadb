@@ -35,17 +35,25 @@ use uuid::Uuid;
 
 use crate::api::shards;
 use crate::errors::NidxError;
-use crate::metadata::{Index, IndexId, IndexKind, Shard};
+use crate::metadata::{Index, IndexId, IndexKind, MetadataDb, Shard};
 use crate::{NidxMetadata, Settings, import_export};
 
-#[derive(Clone)]
-pub struct ApiServer {
-    meta: NidxMetadata,
+pub struct ApiServer<DB: MetadataDb = sqlx::Postgres> {
+    meta: NidxMetadata<DB>,
     storage: Arc<DynObjectStore>,
 }
 
-impl ApiServer {
-    pub fn new(settings: &Settings) -> Self {
+impl<DB: MetadataDb> Clone for ApiServer<DB> {
+    fn clone(&self) -> Self {
+        Self {
+            meta: self.meta.clone(),
+            storage: Arc::clone(&self.storage),
+        }
+    }
+}
+
+impl<DB: MetadataDb> ApiServer<DB> {
+    pub fn new(settings: &Settings<DB>) -> Self {
         Self {
             meta: settings.metadata.clone(),
             storage: settings.storage.as_ref().unwrap().object_store.clone(),
@@ -59,17 +67,17 @@ impl ApiServer {
             .into_axum_router()
             .route(
                 "/api/shard/{shard_id}/download",
-                axum::routing::get(download_shard).with_state(myself),
+                axum::routing::get(download_shard::<DB>).with_state(myself),
             )
             .route(
                 "/api/index/{index_id}/download",
-                axum::routing::get(download_index).with_state(myself2),
+                axum::routing::get(download_index::<DB>).with_state(myself2),
             )
     }
 }
 
 #[tonic::async_trait]
-impl NidxApi for ApiServer {
+impl<DB: MetadataDb> NidxApi for ApiServer<DB> {
     async fn get_shard(&self, request: Request<GetShardRequest>) -> Result<Response<noderesources::Shard>> {
         let request = request.into_inner();
         let shard_id = request
@@ -239,7 +247,10 @@ impl Write for ChannelWriter {
     }
 }
 
-async fn download_shard(State(server): State<ApiServer>, Path(shard_id): Path<Uuid>) -> impl IntoResponse {
+async fn download_shard<DB: MetadataDb>(
+    State(server): State<ApiServer<DB>>,
+    Path(shard_id): Path<Uuid>,
+) -> impl IntoResponse {
     let shard = Shard::get(&server.meta.pool, shard_id).await;
     if let Err(e) = shard {
         return axum::response::Response::builder()
@@ -251,7 +262,10 @@ async fn download_shard(State(server): State<ApiServer>, Path(shard_id): Path<Uu
     download_export(server, shard_id, None, shard_id.to_string()).await
 }
 
-async fn download_index(State(server): State<ApiServer>, Path(index_id): Path<i64>) -> impl IntoResponse {
+async fn download_index<DB: MetadataDb>(
+    State(server): State<ApiServer<DB>>,
+    Path(index_id): Path<i64>,
+) -> impl IntoResponse {
     let index = match Index::get(&server.meta.pool, index_id.into()).await {
         Ok(index) => index,
         Err(e) => {
@@ -265,8 +279,8 @@ async fn download_index(State(server): State<ApiServer>, Path(index_id): Path<i6
     download_export(server, index.shard_id, Some(index.id), index_id.to_string()).await
 }
 
-async fn download_export(
-    server: ApiServer,
+async fn download_export<DB: MetadataDb>(
+    server: ApiServer<DB>,
     shard_id: Uuid,
     index_id: Option<IndexId>,
     filename: String,

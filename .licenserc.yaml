@@ -112,6 +112,7 @@ header:
       - "**/py.typed"
       - "**/pyproject.toml"
       - "nidx/migrations/*.sql"
+      - "nidx/migrations_sqlite/*.sql"
       - "nidx/**/.pdm-build/**"
       - "nucliadb_telemetry/src/nucliadb_telemetry/tests/grpc/*"
     comment: on-failure

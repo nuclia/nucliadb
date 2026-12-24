@@ -13,8 +13,12 @@
 // limitations under the License.
 //
 
+use std::future::Future;
+
 use nidx_types::Seq;
-use sqlx::{self, Executor, Postgres};
+use sqlx::{self, Acquire, QueryBuilder};
+
+use super::{MetadataDb, with_db};
 
 pub struct IndexRequest {
     seq: i64,
@@ -25,33 +29,54 @@ impl IndexRequest {
         self.seq.into()
     }
 
-    pub async fn create(meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<IndexRequest> {
-        let seq = sqlx::query_scalar!("INSERT INTO index_requests DEFAULT VALUES RETURNING seq",)
-            .fetch_one(meta)
-            .await?;
-        Ok(IndexRequest { seq })
+    pub fn create<'a, 'c, DB: MetadataDb>(
+        meta: impl Acquire<'c, Database = DB> + Send + 'a,
+    ) -> impl Future<Output = sqlx::Result<IndexRequest>> + Send + 'a {
+        async move {
+            let seq: i64 = with_db!(DB, meta, |Db, conn| {
+                let mut qb = QueryBuilder::<Db>::new("INSERT INTO index_requests (received_at) VALUES (");
+                Db::push_now(&mut qb);
+                qb.push(") RETURNING seq");
+                qb.build_query_scalar().fetch_one(conn).await?
+            });
+            Ok(IndexRequest { seq })
+        }
     }
 
-    pub async fn delete(&self, meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<()> {
-        sqlx::query!("DELETE FROM index_requests WHERE seq = $1", self.seq)
-            .execute(meta)
-            .await?;
-        Ok(())
+    pub fn delete<'a, 'c, DB: MetadataDb>(
+        &'a self,
+        meta: impl Acquire<'c, Database = DB> + Send + 'a,
+    ) -> impl Future<Output = sqlx::Result<()>> + Send + 'a {
+        async move {
+            with_db!(DB, meta, |_Db, conn| {
+                sqlx::query("DELETE FROM index_requests WHERE seq = $1")
+                    .bind(self.seq)
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        }
     }
 
-    pub async fn delete_old(meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<()> {
-        sqlx::query!("DELETE FROM index_requests WHERE received_at < NOW() - INTERVAL '1 minute'")
-            .execute(meta)
-            .await?;
-        Ok(())
+    pub fn delete_old<'a, 'c, DB: MetadataDb>(
+        meta: impl Acquire<'c, Database = DB> + Send + 'a,
+    ) -> impl Future<Output = sqlx::Result<()>> + Send + 'a {
+        async move {
+            with_db!(DB, meta, |Db, conn| {
+                let mut qb = QueryBuilder::<Db>::new("DELETE FROM index_requests WHERE received_at < ");
+                Db::push_now_offset(&mut qb, -60);
+                qb.build().execute(conn).await?;
+                Ok(())
+            })
+        }
     }
 
-    pub async fn last_ack_seq(meta: impl Executor<'_, Database = Postgres>) -> sqlx::Result<i64> {
-        sqlx::query_scalar!(
-            "SELECT COALESCE(MIN(seq) - 1, (SELECT last_value FROM index_requests_seq_seq)) AS \"seq!\"
-             FROM index_requests WHERE received_at > NOW() - INTERVAL '1 minute'"
-        )
-        .fetch_one(meta)
-        .await
+    pub fn last_ack_seq<'a, 'c, DB: MetadataDb>(
+        meta: impl Acquire<'c, Database = DB> + Send + 'a,
+    ) -> impl Future<Output = sqlx::Result<i64>> + Send + 'a {
+        async move {
+            let mut conn = meta.acquire().await?;
+            DB::last_ack_seq(&mut *conn).await
+        }
     }
 }

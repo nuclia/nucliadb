@@ -26,6 +26,8 @@ mod searcher_cluster;
 mod security_search;
 mod shards;
 mod shards_api;
+#[cfg(feature = "sqlite")]
+mod sqlite;
 mod suggest;
 mod synced_searcher;
 mod vector_normalization;

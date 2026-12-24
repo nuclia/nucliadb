@@ -23,7 +23,7 @@ use tokio::{
 };
 use tracing::*;
 
-use crate::{NidxMetadata, metrics, settings::EnvSettings, telemetry};
+use crate::{NidxMetadata, metadata::MetadataDb, metrics, settings::EnvSettings, telemetry};
 
 #[derive(Debug, Serialize, Deserialize, clap::Subcommand)]
 pub enum ControlRequest {
@@ -77,15 +77,15 @@ impl From<anyhow::Result<()>> for ControlResponse {
     }
 }
 
-pub struct ControlServer {
-    meta: NidxMetadata,
+pub struct ControlServer<DB: MetadataDb = sqlx::Postgres> {
+    meta: NidxMetadata<DB>,
     searcher_synced: Option<bool>,
     nats_client: Option<async_nats::Client>,
     check_database: bool,
 }
 
-impl ControlServer {
-    pub fn new(meta: NidxMetadata, has_searcher: bool, nats_client: Option<async_nats::Client>) -> Self {
+impl<DB: MetadataDb> ControlServer<DB> {
+    pub fn new(meta: NidxMetadata<DB>, has_searcher: bool, nats_client: Option<async_nats::Client>) -> Self {
         Self {
             meta,
             searcher_synced: has_searcher.then_some(false),

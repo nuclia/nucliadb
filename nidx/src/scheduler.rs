@@ -22,7 +22,7 @@ mod vector_merge;
 
 use crate::{
     NidxMetadata, Settings,
-    metadata::{IndexRequest, MergeJob},
+    metadata::{IndexRequest, MergeJob, MetadataDb},
 };
 use async_nats::jetstream::consumer::PullConsumer;
 use audit_task::{NatsSendReport, audit_kb_storage};
@@ -38,8 +38,8 @@ use tokio::{task::JoinSet, time::sleep};
 use tokio_util::sync::CancellationToken;
 use tracing::*;
 
-pub async fn run(
-    settings: Settings,
+pub async fn run<DB: MetadataDb>(
+    settings: Settings<DB>,
     shutdown: CancellationToken,
     nats_client: Option<async_nats::Client>,
 ) -> anyhow::Result<()> {
@@ -81,10 +81,15 @@ impl GetAckFloor for NatsAckFloor {
     }
 }
 
-#[derive(Clone)]
-struct PgAckFloor(NidxMetadata);
+struct PgAckFloor<DB: MetadataDb = sqlx::Postgres>(NidxMetadata<DB>);
 
-impl GetAckFloor for PgAckFloor {
+impl<DB: MetadataDb> Clone for PgAckFloor<DB> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<DB: MetadataDb> GetAckFloor for PgAckFloor<DB> {
     async fn get(&mut self) -> anyhow::Result<i64> {
         Ok(IndexRequest::last_ack_seq(&self.0.pool).await?)
     }
@@ -95,10 +100,10 @@ impl GetAckFloor for PgAckFloor {
     }
 }
 
-pub async fn run_tasks(
-    meta: NidxMetadata,
+pub async fn run_tasks<DB: MetadataDb>(
+    meta: NidxMetadata<DB>,
     storage: Arc<DynObjectStore>,
-    settings: Settings,
+    settings: Settings<DB>,
     mut ack_floor: impl GetAckFloor + Clone + Send + 'static,
 ) -> anyhow::Result<()> {
     let mut tasks = JoinSet::new();
@@ -213,28 +218,15 @@ pub async fn run_tasks(
 }
 
 /// Re-enqueues jobs that have been stuck for a while without ack'ing
-pub async fn retry_jobs(meta: &NidxMetadata) -> anyhow::Result<()> {
+pub async fn retry_jobs<DB: MetadataDb>(meta: &NidxMetadata<DB>) -> anyhow::Result<()> {
     // Requeue failed jobs (with retries left)
-    let retry_jobs = sqlx::query_as!(
-        MergeJob,
-        "UPDATE merge_jobs
-         SET started_at = NULL, running_at = NULL, retries = retries + 1
-         WHERE running_at < NOW() - INTERVAL '1 minute' AND retries < 4 RETURNING *"
-    )
-    .fetch_all(&meta.pool)
-    .await?;
+    let retry_jobs = MergeJob::requeue_stuck(&meta.pool).await?;
     for j in retry_jobs {
         debug!(j.id, j.retries, "Retrying job");
     }
 
     // Delete failed jobs (no retries left)
-    let failed_jobs = sqlx::query_as!(
-        MergeJob,
-        "DELETE FROM merge_jobs
-         WHERE running_at < NOW() - INTERVAL '1 minute' AND retries >= 4 RETURNING *"
-    )
-    .fetch_all(&meta.pool)
-    .await?;
+    let failed_jobs = MergeJob::delete_failed(&meta.pool).await?;
     for j in failed_jobs {
         error!(j.id, "Failed job");
     }

@@ -33,13 +33,13 @@ use tracing::*;
 
 use crate::{
     NidxMetadata, Settings,
-    metadata::{Deletion, Index, IndexKind, MergeJob, NewSegment, Segment},
+    metadata::{Deletion, Index, IndexKind, MergeJob, MetadataDb, NewSegment, Segment},
     metrics::{IndexKindLabels, OperationStatusLabels, worker::*},
     segment_store::{download_segment, pack_and_upload},
     utilization_tracker::UtilizationTracker,
 };
 
-pub async fn run(settings: Settings, shutdown: CancellationToken) -> anyhow::Result<()> {
+pub async fn run<DB: MetadataDb>(settings: Settings<DB>, shutdown: CancellationToken) -> anyhow::Result<()> {
     let storage = settings.storage.as_ref().unwrap().object_store.clone();
     let meta = settings.metadata.clone();
 
@@ -119,8 +119,8 @@ impl<T: for<'de> Deserialize<'de>> OpenIndexMetadata<T> for MergeInputs {
     }
 }
 
-pub async fn run_job(
-    meta: &NidxMetadata,
+pub async fn run_job<DB: MetadataDb>(
+    meta: &NidxMetadata<DB>,
     job: &MergeJob,
     storage: Arc<DynObjectStore>,
     work_path: &Path,
@@ -196,15 +196,15 @@ pub async fn run_job(
 
         // Record new segment and delete old ones
         let mut tx = meta.transaction().await?;
-        segment.mark_ready(&mut *tx, size as i64).await?;
+        segment.mark_ready(&mut tx, size as i64).await?;
         tx
     };
 
     // Delete old segments
-    Segment::mark_many_for_deletion(&mut *tx, &segment_ids).await?;
+    Segment::mark_many_for_deletion(&mut tx, &segment_ids).await?;
 
     // Delete task if successful.
-    job.finish(&mut *tx).await?;
+    job.finish(&mut tx).await?;
     tx.commit().await?;
 
     Index::updated_many(&meta.pool, &[index.id]).await?;
