@@ -38,12 +38,14 @@ there is no need for explicit bulk-delete helpers here.
 """
 
 import dataclasses
+import uuid
 from collections.abc import Collection
 from typing import Any, Sequence
 
 import psycopg.sql
 from google.protobuf.message import Message
 
+from nucliadb.common.datamanagers.resources import _to_rid
 from nucliadb.common.datamanagers.utils import _pg_cursor, observer
 from nucliadb.common.maindb.driver import Transaction
 from nucliadb.common.models_utils import from_proto, to_proto
@@ -274,7 +276,9 @@ async def get_fields_data(
     Unlike `get_all_field_ids`, generic title/summary rows are included, as
     their status is stored here (their value lives in the resource basic).
 
-    Every requested rid is in the result, with an empty list if it has no fields.
+    Every requested rid is in the result, keyed as given by the caller (rids
+    may come in any form PG accepts, e.g. with hyphens), with an empty list if
+    it has no fields.
     """
     if not rids:
         return {}
@@ -295,6 +299,7 @@ async def get_fields_data(
         await cur.execute(query, params)
         rows = await cur.fetchall()
 
+    requested = {_to_rid(uuid.UUID(rid)): rid for rid in rids}
     fields_data: dict[str, list[FieldData]] = {rid: [] for rid in rids}
     for row in rows:
         rid, field_type, field_id, *extra = row
@@ -304,7 +309,7 @@ async def get_fields_data(
         if raw_status is not None:
             status = wpb2.FieldStatus()
             status.ParseFromString(bytes(raw_status))
-        fields_data.setdefault(rid.hex, []).append(
+        fields_data[requested[_to_rid(rid)]].append(
             FieldData(
                 field_type=to_proto.field_type(field_type),
                 field_id=field_id,

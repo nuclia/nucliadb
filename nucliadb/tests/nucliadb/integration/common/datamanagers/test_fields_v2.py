@@ -17,6 +17,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 #
+import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import psycopg
@@ -360,6 +361,29 @@ async def test_resource_get_fields_loads_values_and_statuses_in_one_query(
 
             # Everything was served from the bulk-loaded cache
             assert _queries(execute) == 1
+
+
+@pytest.mark.asyncio
+async def test_bulk_loading_with_non_hex_rid(maindb_driver: Driver, kbid: str, rid: str) -> None:
+    # PG accepts other UUID forms, e.g. a rid typed by a user in a URL
+    other_form = str(uuid.UUID(rid)).upper()
+    async with maindb_driver.rw_transaction() as txn:
+        await resources.set(txn, kbid=kbid, rid=rid, basic=rpb2.Basic(title="My title"))
+        await fields.set(txn, kbid=kbid, rid=rid, field_type=TEXT, field_id="body", value=b"x")
+        await txn.commit()
+
+    async with maindb_driver.ro_transaction() as txn:
+        basics = await resources.get_basics(txn, kbid=kbid, rids=[other_form])
+        assert basics[other_form].title == "My title"
+
+        fields_data = await fields.get_fields_data(txn, kbid=kbid, rids=[other_form])
+        assert [(f.field_type, f.field_id) for f in fields_data[other_form]] == [
+            (rpb2.FieldType.TEXT, "body")
+        ]
+
+        resource = Resource(txn, MagicMock(), kbid=kbid, uuid=other_form, basic=basics[other_form])
+        loaded = await resource.get_fields(load_values=False, load_status=True)
+        assert (rpb2.FieldType.TEXT, "body") in loaded
 
 
 @pytest.mark.asyncio
