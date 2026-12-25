@@ -320,6 +320,45 @@ async def get_fields_data(
     return fields_data
 
 
+@observer.wrap({"type": "field", "op": "get_values"})
+async def get_values(
+    txn: Transaction,
+    *,
+    kbid: str,
+    field_ids: Collection[tuple[str, rpb2.FieldType.ValueType, str]],
+) -> dict[tuple[str, rpb2.FieldType.ValueType, str], bytes]:
+    """Get the raw values of a set of fields, identified by (rid, field type,
+    field id), in a single query. Fields that don't exist or have no value are
+    not in the result."""
+    if not field_ids:
+        return {}
+
+    rids, field_types, keys = [], [], []
+    for rid, field_type, key in field_ids:
+        rids.append(rid)
+        field_types.append(_to_abbr(field_type))
+        keys.append(key)
+
+    async with _pg_cursor(txn) as cur:
+        await cur.execute(
+            """
+            SELECT f.rid, f.field_type, f.field_id, f.value
+            FROM kb_fields f
+            JOIN unnest(%(rids)s::uuid[], %(field_types)s::text[], %(keys)s::text[])
+                AS w(rid, field_type, field_id)
+              ON f.rid = w.rid AND f.field_type = w.field_type AND f.field_id = w.field_id
+            WHERE f.kbid = %(kbid)s AND f.value IS NOT NULL
+            """,
+            {"kbid": kbid, "rids": rids, "field_types": field_types, "keys": keys},
+        )
+        rows = await cur.fetchall()
+
+    return {
+        (rid.hex, to_proto.field_type(field_type), field_id): bytes(value)
+        for rid, field_type, field_id, value in rows
+    }
+
+
 @observer.wrap({"type": "field", "op": "get_all_field_ids"})
 async def get_all_field_ids(
     txn: Transaction,

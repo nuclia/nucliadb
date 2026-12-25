@@ -68,8 +68,10 @@ from nucliadb.models.internal.augment import (
 )
 from nucliadb.search.api.v1.router import KB_PREFIX, api
 from nucliadb.search.augmentor import augmentor
+from nucliadb.search.augmentor.loader import AugmentLoader
 from nucliadb.search.search.cache import request_caches
 from nucliadb.search.search.metrics import query_parser_observer
+from nucliadb.search.settings import settings as search_settings
 from nucliadb_models.augment import (
     AugmentedConversationField,
     AugmentedConversationMessage,
@@ -133,8 +135,13 @@ async def augment_endpoint(
 
     with request_caches():
         max_ops = asyncio.Semaphore(resource_read_settings.augment_max_concurrent_operations)
+        # loads maindb data in bulk, shared by both rounds so the 2nd one only
+        # loads what's new
+        loader = AugmentLoader(kbid, batch_size=search_settings.resources_prefetch_batch_size)
 
-        first_augmented = await augmentor.augment(kbid, augmentations, concurrency_control=max_ops)
+        first_augmented = await augmentor.augment(
+            kbid, augmentations, concurrency_control=max_ops, loader=loader
+        )
         response = build_augment_response(item, first_augmented)
 
         # 2nd round trip to augmentor
@@ -147,7 +154,9 @@ async def augment_endpoint(
         #
         augmentations = parse_second_augments(item, first_augmented)
         if len(augmentations) > 0:
-            second_augmented = await augmentor.augment(kbid, augmentations, concurrency_control=max_ops)
+            second_augmented = await augmentor.augment(
+                kbid, augmentations, concurrency_control=max_ops, loader=loader
+            )
             merge_second_augment(item, response, second_augmented)
 
     if audit is not None:

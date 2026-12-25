@@ -253,6 +253,10 @@ class Conversation(Field[PBConversation]):
             self._splits_metadata = pb
         return self._splits_metadata
 
+    def cache_splits_metadata(self, payload: SplitsMetadata) -> None:
+        if self._splits_metadata is None:
+            self._splits_metadata = payload
+
     async def set_splits_metadata(self, payload: SplitsMetadata) -> None:
         await datamanagers.conversations.set_splits_metadata(
             self.resource.txn,
