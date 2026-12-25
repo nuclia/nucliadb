@@ -17,8 +17,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 #
-import asyncio
-
 from fastapi import HTTPException, Path
 from fastapi.responses import StreamingResponse
 from fastapi_versioning import version
@@ -30,11 +28,8 @@ from nucliadb.common.cluster.settings import in_standalone_mode
 from nucliadb.common.context.fastapi import get_app_context
 from nucliadb.common.datamanagers.exceptions import KnowledgeBoxNotFound
 from nucliadb.common.http_clients import processing
-from nucliadb.common.maindb.utils import get_driver
 from nucliadb.common.models_utils import from_proto
-from nucliadb.ingest.orm.knowledgebox import KnowledgeBox
 from nucliadb.models.responses import HTTPClientError
-from nucliadb.reader import SERVICE_NAME
 from nucliadb.reader.api.v1.router import KB_PREFIX, api
 from nucliadb.reader.reader.notifications import kb_notifications_stream
 from nucliadb_models.configuration import SearchConfiguration
@@ -55,7 +50,7 @@ from nucliadb_protos.writer_pb2 import (
     ListEntitiesGroupsResponse,
 )
 from nucliadb_utils.authentication import requires
-from nucliadb_utils.utilities import get_ingest, get_storage
+from nucliadb_utils.utilities import get_ingest
 
 
 @api.get(
@@ -289,34 +284,17 @@ async def processing_status(
     async with processing.ProcessingHTTPClient() as client:
         results = await client.requests(cursor=cursor, scheduled=scheduled, kbid=kbid, limit=limit)
 
-    storage = await get_storage(service_name=SERVICE_NAME)
-    driver = get_driver()
+    rids = [result.resource_id for result in results.results]
+    async with datamanagers.with_ro_transaction() as txn:
+        basics = await datamanagers.resources.get_basics(txn, kbid=kbid, rids=rids)
 
-    async with driver.ro_transaction() as txn:
-        kb = KnowledgeBox(txn, storage, kbid)
-
-        max_simultaneous = asyncio.Semaphore(10)
-
-        async def _composition(
-            result: processing.RequestsResult,
-        ) -> processing.RequestsResult | None:
-            async with max_simultaneous:
-                resource = await kb.get(result.resource_id)
-                if resource is None:
-                    return None
-
-                basic = await resource.get_basic()
-                if basic is None:
-                    return None
-
-                result.title = basic.title
-                return result
-
-        result_items = [
-            item
-            for item in await asyncio.gather(*[_composition(result) for result in results.results])
-            if item is not None
-        ]
+    result_items = []
+    for result in results.results:
+        basic = basics.get(result.resource_id)
+        if basic is None:
+            continue
+        result.title = basic.title
+        result_items.append(result)
 
     # overwrite result with only resources that exist in the database.
     results.results = result_items

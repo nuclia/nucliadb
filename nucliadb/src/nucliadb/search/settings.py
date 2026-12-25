@@ -45,5 +45,13 @@ class Settings(DriverSettings):
         description="The timeout in seconds for the Predict reranker",
     )
 
+    resources_prefetch_batch_size: int = Field(
+        default=20,
+        title="Resources prefetch batch size",
+        description=(
+            "Number of resources loaded per query when prefetching resources to hydrate search results"
+        ),
+    )
+
 
 settings = Settings()
