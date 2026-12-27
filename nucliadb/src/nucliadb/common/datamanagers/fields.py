@@ -299,7 +299,9 @@ async def get_fields_data(
         await cur.execute(query, params)
         rows = await cur.fetchall()
 
-    requested = {_to_rid(uuid.UUID(rid)): rid for rid in rids}
+    requested: dict[str, list[str]] = {}
+    for rid in dict.fromkeys(rids):
+        requested.setdefault(_to_rid(uuid.UUID(rid)), []).append(rid)
     fields_data: dict[str, list[FieldData]] = {rid: [] for rid in rids}
     for row in rows:
         rid, field_type, field_id, *extra = row
@@ -309,14 +311,15 @@ async def get_fields_data(
         if raw_status is not None:
             status = wpb2.FieldStatus()
             status.ParseFromString(bytes(raw_status))
-        fields_data[requested[_to_rid(rid)]].append(
-            FieldData(
-                field_type=to_proto.field_type(field_type),
-                field_id=field_id,
-                value=bytes(raw_value) if raw_value is not None else None,
-                status=status,
+        for requested_rid in requested[_to_rid(rid)]:
+            fields_data[requested_rid].append(
+                FieldData(
+                    field_type=to_proto.field_type(field_type),
+                    field_id=field_id,
+                    value=bytes(raw_value) if raw_value is not None else None,
+                    status=status,
+                )
             )
-        )
     return fields_data
 
 
