@@ -359,7 +359,9 @@ async def get_basics(txn: Transaction, *, kbid: str, rids: list[str]) -> dict[st
     are not in the result."""
     if not rids:
         return {}
-    requested = {_to_rid(uuid.UUID(rid)): rid for rid in rids}
+    requested: dict[str, list[str]] = {}
+    for rid in rids:
+        requested.setdefault(_to_rid(uuid.UUID(rid)), []).append(rid)
     async with _pg_cursor(txn) as cur:
         await cur.execute(
             "SELECT rid, basic FROM kb_resources "
@@ -370,7 +372,8 @@ async def get_basics(txn: Transaction, *, kbid: str, rids: list[str]) -> dict[st
         async for rid, raw_basic in cur:
             pb = resources_pb2.Basic()
             pb.ParseFromString(bytes(raw_basic))
-            basics[requested[_to_rid(rid)]] = pb
+            for requested_rid in requested[_to_rid(rid)]:
+                basics[requested_rid] = pb
         return basics
 
 
