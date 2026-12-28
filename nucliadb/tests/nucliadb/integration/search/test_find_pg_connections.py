@@ -20,105 +20,23 @@
 """Measure how many PG connections a /find request uses when hydrating
 resources with many fields. Run with `-s` to see the report."""
 
-import contextlib
-import dataclasses
-import re
-from collections import Counter
-from collections.abc import AsyncGenerator, Iterator
-from typing import Any
-from unittest.mock import patch
-
-import psycopg
 import pytest
 from httpx import AsyncClient
 
-from nucliadb.common.maindb.pg import PGDriver
 from nucliadb.ingest.settings import DriverSettings
 from nucliadb_protos.resources_pb2 import FieldType
 from nucliadb_protos.writer_pb2 import BrokerMessage
 from nucliadb_protos.writer_pb2_grpc import WriterStub
 from tests.utils import inject_message
 from tests.utils.broker_messages import BrokerMessageBuilder
+from tests.utils.pg_connections import print_report, track_pg_connections, with_large_pool
 
 N_RESOURCES = 10
-LARGE_POOL_SIZE = 200
 
 
 @pytest.fixture(scope="function")
 def pg_maindb_settings(pg_maindb_settings: DriverSettings) -> DriverSettings:
-    # The default test pool (10) would cap what we observe. Make it big enough
-    # so we measure the real connection demand of the request.
-    return pg_maindb_settings.model_copy(
-        update={
-            "driver_pg_connection_pool_max_size": LARGE_POOL_SIZE,
-            "driver_pg_connection_pool_acquire_timeout_ms": 5000,
-        }
-    )
-
-
-@dataclasses.dataclass
-class PGConnectionStats:
-    checkouts: int = 0
-    in_flight: int = 0
-    peak_in_flight: int = 0
-    held: int = 0
-    peak_held: int = 0
-    queries: Counter[str] = dataclasses.field(default_factory=Counter)
-
-
-def _normalize_query(query: Any) -> str:
-    if not isinstance(query, str):
-        return f"<{type(query).__name__}>"
-    if query == "":
-        return "<empty query: psycopg_pool check_connection on checkout>"
-    single_line_query = re.sub(r"\s+", " ", query).strip()
-    return single_line_query[:100]
-
-
-@contextlib.contextmanager
-def track_pg_connections() -> Iterator[PGConnectionStats]:
-    stats = PGConnectionStats()
-    original_get_connection = PGDriver._get_connection
-    original_execute = psycopg.AsyncCursor.execute
-
-    @contextlib.asynccontextmanager
-    async def tracked_get_connection(self: PGDriver) -> AsyncGenerator[psycopg.AsyncConnection]:
-        # in_flight counts tasks waiting for or holding a connection, which is
-        # the demand the request puts on the pool, independently of its size
-        stats.in_flight += 1
-        stats.peak_in_flight = max(stats.peak_in_flight, stats.in_flight)
-        try:
-            async with original_get_connection(self) as conn:
-                stats.checkouts += 1
-                stats.held += 1
-                stats.peak_held = max(stats.peak_held, stats.held)
-                try:
-                    yield conn
-                finally:
-                    stats.held -= 1
-        finally:
-            stats.in_flight -= 1
-
-    async def tracked_execute(self: psycopg.AsyncCursor, query: Any, *args: Any, **kwargs: Any) -> Any:
-        stats.queries[_normalize_query(query)] += 1
-        return await original_execute(self, query, *args, **kwargs)
-
-    with (
-        patch.object(PGDriver, "_get_connection", tracked_get_connection),
-        patch.object(psycopg.AsyncCursor, "execute", tracked_execute),
-    ):
-        yield stats
-
-
-def print_report(title: str, stats: PGConnectionStats) -> None:
-    print(f"\n===== {title} =====")
-    print(f"total connection checkouts:            {stats.checkouts}")
-    print(f"peak concurrent demand (wait or held): {stats.peak_in_flight}")
-    print(f"peak concurrent connections held:      {stats.peak_held}")
-    print(f"total queries:                         {sum(stats.queries.values())}")
-    print("top queries:")
-    for query, count in stats.queries.most_common(10):
-        print(f"  {count:>6}  {query}")
+    return with_large_pool(pg_maindb_settings)
 
 
 async def create_resource_with_many_fields(

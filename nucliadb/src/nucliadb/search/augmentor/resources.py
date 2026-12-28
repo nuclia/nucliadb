@@ -69,17 +69,7 @@ async def db_augment_resource(
 ) -> AugmentedResource:
     select = dedup_resource_select(select)
 
-    requested_resource_columns: set[datamanagers.resources.ResourceColumn] = set()
-    for prop in select:
-        if isinstance(prop, (ResourceTitle, ResourceSummary, ResourceClassificationLabels)):
-            requested_resource_columns.add("basic")
-        elif isinstance(prop, ResourceOrigin):
-            requested_resource_columns.add("origin")
-        elif isinstance(prop, ResourceExtra):
-            requested_resource_columns.add("extra")
-        elif isinstance(prop, ResourceSecurity):
-            requested_resource_columns.add("security")
-
+    requested_resource_columns = resource_columns(select)
     resource_data = None
     if requested_resource_columns:
         resource_data = await resource.get_data(columns=tuple(requested_resource_columns))
@@ -131,6 +121,21 @@ async def db_augment_resource(
     return augmented
 
 
+def resource_columns(select: list[ResourceProp]) -> set[datamanagers.resources.ResourceColumn]:
+    """Resource columns needed to augment a resource with `select`"""
+    columns: set[datamanagers.resources.ResourceColumn] = set()
+    for prop in select:
+        if isinstance(prop, (ResourceTitle, ResourceSummary, ResourceClassificationLabels)):
+            columns.add("basic")
+        elif isinstance(prop, ResourceOrigin):
+            columns.add("origin")
+        elif isinstance(prop, ResourceExtra):
+            columns.add("extra")
+        elif isinstance(prop, ResourceSecurity):
+            columns.add("security")
+    return columns
+
+
 def dedup_resource_select(select: list[ResourceProp]) -> list[ResourceProp]:
     # there's no resource prop with fields that need special treatement to
     # merge, just get by unique prop id
@@ -141,10 +146,11 @@ def dedup_resource_select(select: list[ResourceProp]) -> list[ResourceProp]:
 
 
 async def get_basic(resource: Resource) -> resources_pb2.Basic | None:
-    # HACK: resource.get_basic() always returns a pb, even if it's not in the
-    # DB. Here we really want to know if there's basic or not
-    basic = await datamanagers.resources.get_basic(resource.txn, kbid=resource.kbid, rid=resource.uuid)
-    return basic
+    # resource.get_basic() always returns a pb, even if it's not in the DB.
+    # Here we really want to know if there's basic or not. Resources are loaded
+    # with their basic, so this doesn't query the DB
+    resource_data = await resource.get_data(columns=("basic",))
+    return resource_data.basic if resource_data is not None else None
 
 
 async def classification_labels(resource: Resource) -> dict[str, set[str]] | None:

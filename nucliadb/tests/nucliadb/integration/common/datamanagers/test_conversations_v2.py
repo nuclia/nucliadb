@@ -270,6 +270,33 @@ async def test_set_and_get_splits_metadata(
 
 
 @pytest.mark.asyncio
+async def test_get_many_splits_metadata(
+    maindb_driver: Driver, kbid: str, rid: str, field_id: str
+) -> None:
+    async with maindb_driver.rw_transaction() as txn:
+        await fields.set(txn, kbid=kbid, rid=rid, field_type="c", field_id="other", value=b"")
+        await conversations.set_splits_metadata(
+            txn, kbid=kbid, rid=rid, field_id=field_id, splits_metadata=make_splits_metadata("s1")
+        )
+        await conversations.set_splits_metadata(
+            txn, kbid=kbid, rid=rid, field_id="other", splits_metadata=make_splits_metadata("s2")
+        )
+        await conversations.set_page(
+            txn, kbid=kbid, rid=rid, field_id=field_id, page=1, value=make_conversation("msg")
+        )
+        await txn.commit()
+
+    async with maindb_driver.ro_transaction() as txn:
+        result = await conversations.get_many_splits_metadata(
+            txn, kbid=kbid, field_ids=[(rid, field_id), (rid, "missing")]
+        )
+
+    # only the requested conversations with splits metadata, and never pages
+    assert list(result) == [(rid, field_id)]
+    assert set(result[(rid, field_id)].metadata) == {"s1"}
+
+
+@pytest.mark.asyncio
 async def test_get_splits_metadata_returns_none_when_not_set(
     maindb_driver: Driver, kbid: str, rid: str, field_id: str
 ) -> None:

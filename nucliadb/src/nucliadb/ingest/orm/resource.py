@@ -173,7 +173,15 @@ class Resource:
             self._loaded_resource_columns.add("security")
         self.modified = True
 
-    def _cache_resource_data(self, resource_data: datamanagers.resources.ResourceData) -> None:
+    def columns_to_load(
+        self, columns: Collection[datamanagers.resources.ResourceColumn]
+    ) -> set[datamanagers.resources.ResourceColumn]:
+        """Of the requested resource columns, the ones not loaded yet"""
+        return set(columns) - self._loaded_resource_columns
+
+    def cache_resource_data(self, resource_data: datamanagers.resources.ResourceData) -> None:
+        """Cache resource columns fetched elsewhere (e.g. in bulk), so `get_data`
+        doesn't query them again"""
         if resource_data.basic is not datamanagers.resources.UNSET:
             self.basic = resource_data.basic
             self._loaded_resource_columns.add("basic")
@@ -217,7 +225,7 @@ class Resource:
             )
             if resource_data is None:
                 return None
-            self._cache_resource_data(resource_data)
+            self.cache_resource_data(resource_data)
 
         return self._resource_data_from_cache(columns)
 
