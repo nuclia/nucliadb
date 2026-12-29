@@ -19,6 +19,7 @@
 
 import contextlib
 import logging
+from collections.abc import Collection, Iterable
 
 from nucliadb.common.cache import (
     extracted_text_cache,
@@ -32,6 +33,8 @@ from nucliadb.ingest.fields.base import Field
 from nucliadb.ingest.orm.knowledgebox import KnowledgeBox as KnowledgeBoxORM
 from nucliadb.ingest.orm.resource import Resource as ResourceORM
 from nucliadb.search import SERVICE_NAME
+from nucliadb.search.settings import settings
+from nucliadb_protos.resources_pb2 import FieldType
 from nucliadb_protos.utils_pb2 import ExtractedText
 from nucliadb_utils.utilities import get_storage
 
@@ -51,6 +54,31 @@ async def get_resource(kbid: str, uuid: str) -> ResourceORM | None:
             return await kb.get(uuid)
 
     return await resource_cache.get(kbid, uuid)
+
+
+async def prefetch_resources(
+    kbid: str,
+    rids: Iterable[str],
+    *,
+    load_fields: bool = False,
+    field_values_for: Collection[FieldType.ValueType] = (),
+    field_statuses_for: Collection[FieldType.ValueType] = (),
+) -> None:
+    """Load the resources (and optionally their fields) of a request in bulk,
+    so later `get_resource` calls don't query the DB one by one. No-op if the
+    request has no resource cache.
+    """
+    resource_cache = get_resource_cache()
+    if resource_cache is None:
+        return
+    await resource_cache.prefetch(
+        kbid,
+        list(rids),
+        load_fields=load_fields,
+        field_values_for=field_values_for,
+        field_statuses_for=field_statuses_for,
+        batch_size=settings.resources_prefetch_batch_size,
+    )
 
 
 async def get_field(kbid: str, field_id: FieldId) -> Field | None:

@@ -112,6 +112,9 @@ class Field(Generic[PbType]):
         self.id: str = id
         self.resource = resource
 
+        self._status: FieldStatus | None = None
+        self._status_loaded = False
+
         self.locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     @property
@@ -168,6 +171,14 @@ class Field(Generic[PbType]):
             self.value = self.pbklass()
             self.value.ParseFromString(payload)
         return self.value
+
+    def cache_raw_value(self, payload: bytes) -> None:
+        """Cache a value fetched in bulk, so `get_value` doesn't query the DB.
+        Already cached values are kept."""
+        if self.value is None:
+            value = self.pbklass()
+            value.ParseFromString(payload)
+            self.value = value
 
     async def db_set_value(self, payload: Any):
         await datamanagers.fields.set(
@@ -286,6 +297,8 @@ class Field(Generic[PbType]):
             pass
 
     async def get_status(self) -> FieldStatus | None:
+        if self._status_loaded:
+            return self._status
         return await datamanagers.fields.get_status(
             self.resource.txn,
             kbid=self.kbid,
@@ -293,6 +306,11 @@ class Field(Generic[PbType]):
             field_type=self.type,
             field_id=self.id,
         )
+
+    def cache_status(self, status: FieldStatus | None) -> None:
+        """Cache a status fetched in bulk, so `get_status` doesn't query the DB."""
+        self._status = status
+        self._status_loaded = True
 
     async def set_status(self, status: FieldStatus) -> None:
         await datamanagers.fields.set_status(
@@ -303,6 +321,8 @@ class Field(Generic[PbType]):
             field_id=self.id,
             status=status,
         )
+        if self._status_loaded:
+            self._status = status
 
     async def get_question_answers(self, force=False) -> FieldQuestionAnswers | None:
         if self.question_answers is None or force:

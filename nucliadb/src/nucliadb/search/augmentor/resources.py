@@ -25,6 +25,7 @@ from nucliadb.common import datamanagers
 from nucliadb.common.models_utils import from_proto
 from nucliadb.ingest.orm.resource import Resource
 from nucliadb.ingest.serialize import (
+    get_fields_to_load,
     serialize_resource,
 )
 from nucliadb.models.internal.augment import (
@@ -178,6 +179,15 @@ async def augment_resources_deep(
         # will be set to True for all KBs in the future.
         opts.show.remove(ResourceProperties.EXTRACTED)
         opts.extracted.clear()
+
+    fields_to_load = get_fields_to_load(opts.show, opts.field_type_filter, opts.extracted)
+    await cache.prefetch_resources(
+        kbid,
+        given,
+        load_fields=fields_to_load.fields,
+        field_values_for=fields_to_load.values_for,
+        field_statuses_for=fields_to_load.statuses_for,
+    )
 
     ops = []
     for rid in given:

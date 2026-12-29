@@ -19,13 +19,14 @@
 #
 
 import asyncio
+from dataclasses import dataclass
 from typing import Any, assert_never
 
 import nucliadb_models as models
 from nucliadb.common import datamanagers
 from nucliadb.common.maindb.driver import Transaction
 from nucliadb.common.maindb.utils import get_driver
-from nucliadb.common.models_utils import from_proto
+from nucliadb.common.models_utils import from_proto, to_proto
 from nucliadb.common.settings import resource_read_settings
 from nucliadb.ingest.fields.base import Field
 from nucliadb.ingest.fields.conversation import Conversation
@@ -65,6 +66,7 @@ from nucliadb_models.resource import (
 )
 from nucliadb_models.search import ResourceProperties
 from nucliadb_protos import writer_pb2
+from nucliadb_protos.resources_pb2 import FieldType
 from nucliadb_protos.writer_pb2 import FieldStatus
 from nucliadb_utils.utilities import get_storage
 
@@ -149,6 +151,33 @@ async def get_orm_resource(
     return orm_resource
 
 
+@dataclass
+class FieldsToLoad:
+    fields: bool
+    # Field types whose values/statuses are needed
+    values_for: set[FieldType.ValueType]
+    statuses_for: set[FieldType.ValueType]
+
+
+def get_fields_to_load(
+    show: list[ResourceProperties],
+    field_type_filter: list[FieldTypeName],
+    extracted: list[ExtractedDataTypeName],
+) -> FieldsToLoad:
+    """Which field data `serialize_resource` needs to load from the DB. Only
+    fields of the types in `field_type_filter` are serialized, so we only need
+    values and statuses for those."""
+    include_values = ResourceProperties.VALUES in show
+    include_extracted_data = ResourceProperties.EXTRACTED in show and extracted != []
+    include_errors = ResourceProperties.ERRORS in show
+    field_types = {to_proto.field_type_name(field_type) for field_type in field_type_filter}
+    return FieldsToLoad(
+        fields=bool(field_type_filter and (include_values or include_extracted_data)) or include_errors,
+        values_for=field_types if include_values else set(),
+        statuses_for=field_types if include_errors else set(),
+    )
+
+
 async def serialize_resource(
     orm_resource: ORMResource,
     show: list[ResourceProperties],
@@ -163,13 +192,19 @@ async def serialize_resource(
     include_extracted_data = ResourceProperties.EXTRACTED in show and extracted != []
     include_errors = ResourceProperties.ERRORS in show
 
-    should_serialize_fields = (
-        field_type_filter and (include_values or include_extracted_data)
-    ) or include_errors
+    fields_to_load = get_fields_to_load(show, field_type_filter, extracted)
+    should_serialize_fields = fields_to_load.fields
 
     fields_task = None
     if should_serialize_fields:
-        fields_task = asyncio.create_task(orm_resource.get_fields())
+        # Values and statuses are loaded in bulk to avoid one query per field
+        fields_task = asyncio.create_task(
+            orm_resource.get_fields(
+                load_values=bool(fields_to_load.values_for),
+                load_status=bool(fields_to_load.statuses_for),
+                field_types=fields_to_load.values_for | fields_to_load.statuses_for,
+            )
+        )
 
     await serialize_resource_metadata(orm_resource, resource, show)
 

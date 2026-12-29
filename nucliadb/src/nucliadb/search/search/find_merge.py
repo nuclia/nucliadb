@@ -32,6 +32,7 @@ from nucliadb.search.augmentor.models import (
     TextBlockHydrationOptions,
 )
 from nucliadb.search.augmentor.resources import augment_resources_deep
+from nucliadb.search.search import cache
 from nucliadb.search.search.cut import cut_page
 from nucliadb.search.search.merge import merge_relations_results
 from nucliadb.search.search.metrics import merge_observer
@@ -177,6 +178,7 @@ async def hydrate_and_rerank(
     text_blocks_by_id: dict[str, TextBlockMatch] = {}  # useful for faster access to text blocks later
     resources_to_hydrate = set()
     text_block_id_to_hydrate = set()
+    resources_to_prefetch = set()
 
     for text_block in text_blocks:
         rid = text_block.paragraph_id.rid
@@ -198,8 +200,13 @@ async def hydrate_and_rerank(
             pass
         else:
             text_block_id_to_hydrate.add(paragraph_id)
+            resources_to_prefetch.add(rid)
 
-    # hydrate only the strictly needed before rerank
+    # hydrate only the strictly needed before rerank. Resources (of both
+    # paragraphs and resources to hydrate) are loaded in bulk first, otherwise
+    # the concurrent hydrations would load them one by one
+    resources_to_prefetch.update(resources_to_hydrate)
+    await cache.prefetch_resources(kbid, resources_to_prefetch)
     ops = [
         augment_paragraphs(
             kbid,

@@ -193,6 +193,13 @@ class Conversation(Field[PBConversation]):
             )
         return self.metadata
 
+    def cache_raw_value(self, payload: bytes) -> None:
+        # The kb_fields value of a conversation is its metadata, pages are stored apart
+        if self.metadata is None:
+            metadata = FieldConversation()
+            metadata.ParseFromString(payload)
+            self.metadata = metadata
+
     async def db_get_value(self, page: int = 1):
         if page == 0:
             raise ValueError("Conversation pages start at index 1")
