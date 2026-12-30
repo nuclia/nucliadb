@@ -18,16 +18,11 @@
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 #
 
-import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import assert_never
 
-from nucliadb.search.predict import (
-    PREDICT_METRIC_BUCKETS,
-    ProxiedPredictAPIError,
-    SendToPredictError,
-)
+from nucliadb.search.predict import PREDICT_METRIC_BUCKETS
 from nucliadb.search.search.query_parser import models as parser_models
 from nucliadb.search.settings import settings
 from nucliadb.search.utilities import get_predict
@@ -37,8 +32,6 @@ from nucliadb_models.search import (
     KnowledgeboxFindResults,
 )
 from nucliadb_telemetry.metrics import Observer
-
-logger = logging.getLogger(__name__)
 
 reranker_observer = Observer(
     "reranker",
@@ -156,30 +149,15 @@ class PredictReranker(Reranker):
             user_id="",  # TODO
             context=context,
         )
-        try:
-            response = await predict.rerank(
-                options.kbid, request, timeout=settings.predict_reranker_timeout
+        response = await predict.rerank(options.kbid, request, timeout=settings.predict_reranker_timeout)
+        reranked = [
+            RankedItem(
+                id=id,
+                score=score,
+                score_type=SCORE_TYPE.RERANKER,
             )
-        except (SendToPredictError, ProxiedPredictAPIError):
-            logger.info("Predict reranker failed, falling back to original order", exc_info=True)
-            # predict failed, we can't rerank
-            reranked = [
-                RankedItem(
-                    id=item.id,
-                    score=item.score,
-                    score_type=item.score_type,
-                )
-                for item in items
-            ]
-        else:
-            reranked = [
-                RankedItem(
-                    id=id,
-                    score=score,
-                    score_type=SCORE_TYPE.RERANKER,
-                )
-                for id, score in response.context_scores.items()
-            ]
+            for id, score in response.context_scores.items()
+        ]
         sort_by_score(reranked)
         best = reranked
         return best
