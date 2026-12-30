@@ -289,6 +289,16 @@ async def test_retrieve_handles_predict_errors(
 
     # Predict API errors are proxied to the client
     with patch.object(
+        predict, "rerank", side_effect=ProxiedPredictAPIError(status=429, detail="Too many requests")
+    ):
+        resp = await nucliadb_reader.post(
+            f"/kb/{kbid}/retrieve",
+            json={"query": {"query": "wonder"}, "reranker": "predict"},
+        )
+        assert resp.status_code == 429
+        assert resp.json()["detail"] == "Too many requests"
+
+    with patch.object(
         predict, "query", side_effect=ProxiedPredictAPIError(status=412, detail="Invalid query")
     ):
         resp = await nucliadb_reader.post(f"/kb/{kbid}/retrieve", json={"query": {"query": "wonder"}})

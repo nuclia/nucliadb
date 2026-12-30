@@ -25,7 +25,7 @@ import pytest
 from httpx import AsyncClient
 from pytest_mock import MockerFixture
 
-from nucliadb.search.predict import DummyPredictEngine, PredictTimeoutError
+from nucliadb.search.predict import DummyPredictEngine, PredictTimeoutError, ProxiedPredictAPIError
 from nucliadb.search.search.rank_fusion import ReciprocalRankFusion
 from nucliadb.search.utilities import get_predict
 from nucliadb_models.search import FindOptions
@@ -670,3 +670,17 @@ async def test_find_handles_predict_timeout_error(
         )
         assert resp.status_code == 503
         resp.json()["detail"] == "Service currently unavailable, please try later"
+
+    # Predict API errors on reranking are proxied to the client instead of silently falling back
+    with patch.object(
+        predict, "rerank", side_effect=ProxiedPredictAPIError(status=429, detail="Too many requests")
+    ):
+        resp = await nucliadb_reader.post(
+            f"/kb/{kbid}/find",
+            json={
+                "query": "wonder",
+                "reranker": "predict",
+            },
+        )
+        assert resp.status_code == 429
+        assert resp.json()["detail"] == "Too many requests"

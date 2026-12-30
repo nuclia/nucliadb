@@ -159,8 +159,15 @@ async def test_predict_reranker_dont_call_predict_with_empty_results():
         assert reranked[0].score_type == SCORE_TYPE.RERANKER
 
 
-@pytest.mark.parametrize("error", [SendToPredictError(), ProxiedPredictAPIError(status=500)])
-async def test_predict_reranker_handles_predict_failures(
+@pytest.mark.parametrize(
+    "error",
+    [
+        SendToPredictError(),
+        ProxiedPredictAPIError(status=429, detail="Too many requests"),
+        ProxiedPredictAPIError(status=500, detail="Internal error"),
+    ],
+)
+async def test_predict_reranker_propagates_predict_failures(
     error: Exception,
 ):
     predict = AsyncMock()
@@ -174,17 +181,14 @@ async def test_predict_reranker_handles_predict_failures(
         await reranker.rerank(items=[], options=Mock())
         assert get_predict.call_count == 0
 
-        reranked = await reranker.rerank(
-            items=[
-                RerankableItem(id="1", score=1, score_type=SCORE_TYPE.BM25, content="bla bla"),
-                RerankableItem(id="2", score=0.6, score_type=SCORE_TYPE.VECTOR, content="bla bla"),
-                RerankableItem(id="3", score=1.5, score_type=SCORE_TYPE.BOTH, content="bla bla"),
-            ],
-            options=RerankingOptions(kbid="kbid", query="my query"),
-        )
+        with pytest.raises(type(error)) as exc_info:
+            await reranker.rerank(
+                items=[
+                    RerankableItem(id="1", score=1, score_type=SCORE_TYPE.BM25, content="bla bla"),
+                    RerankableItem(id="2", score=0.6, score_type=SCORE_TYPE.VECTOR, content="bla bla"),
+                    RerankableItem(id="3", score=1.5, score_type=SCORE_TYPE.BOTH, content="bla bla"),
+                ],
+                options=RerankingOptions(kbid="kbid", query="my query"),
+            )
+        assert exc_info.value is error
         assert get_predict.call_count == 1
-
-        assert len(reranked) == 3
-        assert reranked[0] == RankedItem(id="3", score=1.5, score_type=SCORE_TYPE.BOTH)
-        assert reranked[1] == RankedItem(id="1", score=1, score_type=SCORE_TYPE.BM25)
-        assert reranked[2] == RankedItem(id="2", score=0.6, score_type=SCORE_TYPE.VECTOR)
