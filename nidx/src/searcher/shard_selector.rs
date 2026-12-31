@@ -29,8 +29,15 @@ use uuid::Uuid;
 
 /// Trait for listing the active nodes in a cluster and identifying ourselves
 pub trait ListNodes: Send + Sync {
+    /// Identities of the active nodes. Shards are assigned to nodes based on these, so
+    /// they must be consistent across all nodes and include `this_node`.
     fn list_nodes(&self) -> Vec<String>;
+    /// Identity of this node, as it appears in `list_nodes`
     fn this_node(&self) -> String;
+    /// Address (host:port) to connect to a node, or `None` if it's no longer available
+    fn node_address(&self, node: &str) -> Option<String> {
+        Some(node.to_string())
+    }
 }
 
 /// Implementation of `ListNodes` for single node clusters, e.g: standalone/binding
@@ -179,10 +186,13 @@ impl ListNodes for KubernetesCluster {
 }
 
 /// Implementation of `ListNodes` for kubernetes clusters using a StatefulSet
+///
+/// Nodes are identified by pod name, which is stable across restarts, so a pod keeps the
+/// same shards when it comes back. The pod IP is only used to connect to them.
 #[derive(Clone)]
 pub struct StsKubernetesCluster {
     pods: kube::runtime::reflector::store::Store<Pod>,
-    my_address: String,
+    my_name: String,
 }
 
 impl StsKubernetesCluster {
@@ -190,7 +200,8 @@ impl StsKubernetesCluster {
         namespace: String,
         shutdown: CancellationToken,
     ) -> anyhow::Result<(Self, impl Future<Output = anyhow::Result<()>>)> {
-        let my_address = Self::pod_address(&std::env::var("HOSTNAME")?);
+        // In kubernetes, the hostname of a pod is its name
+        let my_name = std::env::var("HOSTNAME")?;
 
         // Create a store that keeps an updated view of `nidx-searcher` pods
         let client = kube::Client::try_default().await?;
@@ -224,7 +235,7 @@ impl StsKubernetesCluster {
                             .state()
                             .iter()
                             .filter(|pod| Self::pod_ready(pod))
-                            .filter_map(|pod| pod.metadata.name.as_ref().map(Self::pod_address))
+                            .filter_map(|pod| pod.metadata.name.clone())
                             .collect();
                         if new_pods != prev_pods {
                             info!(?prev_pods, ?new_pods, "Kubernetes detected cluster topology change");
@@ -239,7 +250,7 @@ impl StsKubernetesCluster {
         Ok((
             Self {
                 pods: store_reader,
-                my_address,
+                my_name,
             },
             task,
         ))
@@ -292,20 +303,27 @@ impl ListNodes for StsKubernetesCluster {
             .state()
             .iter()
             .filter(|pod| Self::pod_ready(pod))
-            .filter_map(|pod| pod.status.as_ref().map(|s| s.pod_ip.as_ref().map(Self::pod_address)))
-            .flatten()
+            .filter_map(|pod| pod.metadata.name.clone())
             .collect();
 
         // Always include ourselves, even if we are not ready
-        if !ready_pods.contains(&self.my_address) {
-            ready_pods.push(self.my_address.clone());
+        if !ready_pods.contains(&self.my_name) {
+            ready_pods.push(self.my_name.clone());
         }
 
         ready_pods
     }
 
     fn this_node(&self) -> String {
-        self.my_address.clone()
+        self.my_name.clone()
+    }
+
+    fn node_address(&self, node: &str) -> Option<String> {
+        self.pods
+            .state()
+            .iter()
+            .find(|pod| pod.metadata.name.as_deref() == Some(node))
+            .and_then(|pod| pod.status.as_ref()?.pod_ip.as_ref().map(Self::pod_address))
     }
 }
 
@@ -361,11 +379,11 @@ impl ShardSelector {
 
         nodes
             .into_iter()
-            .map(|n| {
+            .filter_map(|n| {
                 if n == self.nodes.this_node() {
-                    SearcherNode::This
+                    Some(SearcherNode::This)
                 } else {
-                    SearcherNode::Remote(n)
+                    self.nodes.node_address(&n).map(SearcherNode::Remote)
                 }
             })
             .collect()
@@ -376,5 +394,113 @@ impl ShardSelector {
         nodes.truncate(self.num_replicas);
 
         nodes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use k8s_openapi::api::core::v1::{ContainerStatus, PodStatus};
+    use kube::runtime::{reflector, watcher};
+
+    fn pod(name: &str, ip: &str, ready: bool) -> Pod {
+        let mut pod = Pod::default();
+        pod.metadata.name = Some(name.to_string());
+        pod.metadata.namespace = Some("nucliadb".to_string());
+        pod.status = Some(PodStatus {
+            phase: Some("Running".to_string()),
+            pod_ip: Some(ip.to_string()),
+            container_statuses: Some(vec![ContainerStatus {
+                ready,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        pod
+    }
+
+    /// The view that `my_name` has of a cluster with these pods
+    fn sts_cluster(my_name: &str, pods: &[Pod]) -> Arc<StsKubernetesCluster> {
+        let (store, mut writer) = reflector::store();
+        for pod in pods {
+            writer.apply_watcher_event(&watcher::Event::Apply(pod.clone()));
+        }
+        Arc::new(StsKubernetesCluster {
+            pods: store,
+            my_name: my_name.to_string(),
+        })
+    }
+
+    #[test]
+    fn test_sts_node_is_listed_once() {
+        for ready in [false, true] {
+            let cluster = sts_cluster(
+                "nidx-searcher-0",
+                &[
+                    pod("nidx-searcher-0", "10.0.0.1", ready),
+                    pod("nidx-searcher-1", "10.0.0.2", true),
+                ],
+            );
+            let mut nodes = cluster.list_nodes();
+            nodes.sort();
+            assert_eq!(nodes, vec!["nidx-searcher-0", "nidx-searcher-1"]);
+            assert!(nodes.contains(&cluster.this_node()));
+        }
+    }
+
+    #[test]
+    fn test_sts_all_replicas_are_assigned() {
+        let pods = [
+            pod("nidx-searcher-0", "10.0.0.1", true),
+            pod("nidx-searcher-1", "10.0.0.2", true),
+            pod("nidx-searcher-2", "10.0.0.3", true),
+        ];
+        let shards: Vec<_> = (0..100).map(|_| Uuid::new_v4()).collect();
+
+        for (num_pods, num_replicas) in [(2, 2), (3, 2)] {
+            let pods = &pods[..num_pods];
+            let assigned: usize = pods
+                .iter()
+                .map(|p| {
+                    let cluster = sts_cluster(p.metadata.name.as_ref().unwrap(), pods);
+                    ShardSelector::new(cluster, num_replicas)
+                        .select_shards(shards.clone())
+                        .len()
+                })
+                .sum();
+            assert_eq!(assigned, shards.len() * num_replicas);
+        }
+    }
+
+    #[test]
+    fn test_sts_assignment_survives_ip_change() {
+        let shards: Vec<_> = (0..100).map(|_| Uuid::new_v4()).collect();
+        let select = |ip: &str| {
+            let cluster = sts_cluster(
+                "nidx-searcher-0",
+                &[
+                    pod("nidx-searcher-0", ip, true),
+                    pod("nidx-searcher-1", "10.0.0.2", true),
+                    pod("nidx-searcher-2", "10.0.0.3", true),
+                ],
+            );
+            ShardSelector::new(cluster, 2).select_shards(shards.clone())
+        };
+        assert_eq!(select("10.0.0.1"), select("10.0.0.9"));
+    }
+
+    #[test]
+    fn test_sts_remote_nodes_use_pod_ip() {
+        let cluster = sts_cluster(
+            "nidx-searcher-0",
+            &[
+                pod("nidx-searcher-0", "10.0.0.1", true),
+                pod("nidx-searcher-1", "10.0.0.2", true),
+            ],
+        );
+        let nodes = ShardSelector::new(cluster, 2).nodes_for_shard(&Uuid::new_v4());
+        assert_eq!(nodes.len(), 2);
+        assert!(nodes.contains(&SearcherNode::This));
+        assert!(nodes.contains(&SearcherNode::Remote("10.0.0.2:10001".to_string())));
     }
 }
